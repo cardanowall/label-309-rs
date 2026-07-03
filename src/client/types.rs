@@ -84,6 +84,24 @@ impl PoeStatus {
             PoeStatus::Other(s) => s,
         }
     }
+
+    /// Fold the engine-vocabulary statuses onto the wire vocabulary: `submitted`
+    /// reports as [`Confirming`](Self::Confirming) and `permanent_failure` as
+    /// [`Failed`](Self::Failed). The wire statuses and any unknown value pass
+    /// through unchanged.
+    ///
+    /// Most responses already carry wire statuses; the raw engine names surface
+    /// only on paths that echo a stored engine row (e.g. the publish dedup hit),
+    /// so a caller comparing statuses normalizes first. The event-stream APIs
+    /// normalize on the caller's behalf.
+    #[must_use]
+    pub fn normalized(self) -> PoeStatus {
+        match self {
+            PoeStatus::Submitted => PoeStatus::Confirming,
+            PoeStatus::PermanentFailure => PoeStatus::Failed,
+            other => other,
+        }
+    }
 }
 
 impl std::fmt::Display for PoeStatus {

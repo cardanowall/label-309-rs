@@ -22,7 +22,7 @@ use crate::client::account::AccountNamespace;
 use crate::client::http::NamespaceConfig;
 use crate::client::poe::PoeNamespace;
 use crate::client::records::RecordsNamespace;
-use crate::client::transport::{ClientTransport, ReqwestClientTransport};
+use crate::client::transport::{ClientTransport, ReqwestClientTransport, StreamingTransport};
 
 /// Raised synchronously from the client constructor when the config cannot be
 /// resolved into a usable gateway target.
@@ -84,19 +84,28 @@ pub struct Label309Client {
     api_key: Option<String>,
     base_url: String,
     transport: Box<dyn ClientTransport>,
+    stream_transport: Option<Box<dyn StreamingTransport>>,
 }
 
 impl Label309Client {
-    /// Construct a client from a config, using the production reqwest transport.
+    /// Construct a client from a config, using the production reqwest transport
+    /// (which serves both the buffered calls and the event-stream APIs).
     ///
     /// # Errors
     ///
     /// Returns [`InvalidClientConfigError`] when `base_url` is missing or empty.
     pub fn new(config: Label309ClientConfig) -> Result<Self, InvalidClientConfigError> {
-        Self::with_transport(config, Box::new(ReqwestClientTransport::new()))
+        Self::with_transports(
+            config,
+            Box::new(ReqwestClientTransport::new()),
+            Box::new(ReqwestClientTransport::new()),
+        )
     }
 
-    /// Construct a client with a caller-supplied transport (e.g. a test stub).
+    /// Construct a client with a caller-supplied buffered transport (e.g. a test
+    /// stub) and no streaming transport: the event-stream APIs return
+    /// [`PoeEventsError::StreamingUnsupported`](crate::client::PoeEventsError::StreamingUnsupported).
+    /// Use [`with_transports`](Self::with_transports) to supply both.
     ///
     /// # Errors
     ///
@@ -110,7 +119,24 @@ impl Label309Client {
             api_key: config.api_key,
             base_url,
             transport,
+            stream_transport: None,
         })
+    }
+
+    /// Construct a client with caller-supplied buffered AND streaming
+    /// transports, enabling the event-stream APIs over a custom stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidClientConfigError`] when `base_url` is missing or empty.
+    pub fn with_transports(
+        config: Label309ClientConfig,
+        transport: Box<dyn ClientTransport>,
+        stream_transport: Box<dyn StreamingTransport>,
+    ) -> Result<Self, InvalidClientConfigError> {
+        let mut client = Self::with_transport(config, transport)?;
+        client.stream_transport = Some(stream_transport);
+        Ok(client)
     }
 
     /// The resolved gateway base URL (one trailing slash stripped).
@@ -125,6 +151,7 @@ impl Label309Client {
             api_key: self.api_key.clone(),
             base_url: self.base_url.clone(),
             transport: self.transport.as_ref(),
+            stream_transport: self.stream_transport.as_deref(),
         }
     }
 

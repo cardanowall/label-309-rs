@@ -35,6 +35,7 @@ pub mod certificate;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod cose;
+pub mod estimate;
 pub mod hash;
 pub mod hex;
 pub mod ids;

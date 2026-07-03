@@ -9,6 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > release. Pre-1.0 versions do not carry the stability guarantees of
 > [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-07-03
+
+### Added
+
+- `PoeNamespace::events` and `PoeNamespace::wait` — follow the gateway's `GET /poe/events/{poe_id}` SSE stream until the record reaches the requested state (`PoeWaitTarget::Submitted | Confirmed`). Spec-correct SSE parsing (buffered id commits, 64 KiB line / 256 KiB event caps), reconnect backoff with `last-event-id` resume, `Retry-After` floors, and status normalization; a failed record yields `PoeWaitError::Failed` with the snapshot, a deadline yields `TimedOut` with the last snapshot. The wait deadline bounds every connection attempt, including a silent open connection.
+- `StreamingTransport` — an opt-in streaming seam alongside the unchanged `ClientTransport`, with a default implementation for the built-in reqwest transport and `Label309Client::with_transports` to supply both explicitly.
+- `estimate` module — exact upper-bound record-size arithmetic for item, Merkle, and sealed record shapes, for quoting before the final record bytes exist. Saturating end to end; pinned to the same cross-SDK parity constants as the TypeScript and Python implementations.
+
+### Changed
+
+- `NamespaceConfig` gains a `stream_transport` field; code constructing it as a struct literal must add the new field. `Label309Client::with_transport` keeps its signature — clients built that way return `StreamingUnsupported` for streaming subscriptions.
+
 ## [0.8.0] - 2026-07-02
 
 ### Breaking

@@ -287,6 +287,166 @@ fn read_body_capped(
     Ok(out)
 }
 
+/// One opened streaming response: the HTTP status, the two error-mapping
+/// headers, and the raw body reader.
+///
+/// Unlike [`ClientResponse`], the body is NOT buffered: the caller reads it
+/// incrementally (an SSE consumer parses frames as they arrive and bounds its
+/// own memory). On a non-2xx status the body is still returned so the caller
+/// can read a bounded error document.
+pub struct StreamingResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// The `X-Request-Id` / `Retry-After` headers the error mapping reads.
+    pub headers: ResponseHeaders,
+    /// The response body as an incremental reader.
+    pub body: Box<dyn std::io::Read>,
+}
+
+/// Options for opening one streaming connection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamOpenOptions {
+    /// A cap on the TOTAL lifetime of this connection, applied on top of the
+    /// transport's own backstop (the effective bound is the smaller of the
+    /// two). A deadline-bounded consumer passes its remaining budget here so a
+    /// connection that is open but silent cannot hold a blocking read past the
+    /// consumer's deadline. `None` leaves only the transport backstop.
+    pub total_timeout: Option<std::time::Duration>,
+}
+
+/// A transport that can hold a long-lived streaming response open.
+///
+/// The buffered [`ClientTransport`] cannot serve a server-sent-event stream: it
+/// reads the whole body before returning, and an SSE body never ends. This
+/// separate seam opens a `GET` and hands back the body as a reader; the
+/// production implementation is [`ReqwestClientTransport`], and tests substitute
+/// a scripted reader.
+pub trait StreamingTransport {
+    /// Open one streaming `GET` and return the status, headers, and body reader.
+    ///
+    /// An implementation must honour [`StreamOpenOptions::total_timeout`] as a
+    /// bound on the connection's whole lifetime (connect + reads), so a
+    /// deadline-bounded caller is never blocked materially past its budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns the egress [`OutboundError`] for a deny-host short circuit, a
+    /// protocol rejection, or a connection-level transport failure. A non-2xx
+    /// HTTP status is NOT an error here — the caller decides its retry policy.
+    fn open_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        options: &StreamOpenOptions,
+    ) -> Result<StreamingResponse, OutboundError>;
+}
+
+/// The initial-connect timeout for a streaming connection. The connect must not
+/// hang, so it is bounded independently of the total connection lifetime.
+const STREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The maximum lifetime of a single streaming connection. Blocking `reqwest`
+/// exposes no idle/read timeout, so a peer that is alive at the TCP layer but
+/// silent at the application layer would otherwise block a read indefinitely. A
+/// bounded TOTAL `.timeout()` backstops that: the connection is force-closed
+/// after this interval and the SSE consumer reconnects losslessly via its
+/// `Last-Event-ID` resume (the gateway also pings every 30 seconds, well within
+/// this window).
+const STREAM_MAX_CONNECTION: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The TCP keep-alive interval for a streaming connection: probes detect a
+/// silently half-open socket (peer gone without a FIN) so the blocking read
+/// errors out and the consumer reconnects, rather than blocking until the total
+/// connection lifetime expires.
+const STREAM_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl StreamingTransport for ReqwestClientTransport {
+    fn open_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        options: &StreamOpenOptions,
+    ) -> Result<StreamingResponse, OutboundError> {
+        // Re-apply the buffered egress's pre-flight at this second sink: the
+        // protocol allowlist and the deny-host short circuit run before any
+        // connection is attempted, so the streaming seam cannot reach a host the
+        // buffered seam would refuse.
+        let parsed = url::Url::parse(url).map_err(|_| OutboundError::UnsupportedProtocol {
+            protocol: String::new(),
+            url: url.to_string(),
+        })?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(OutboundError::UnsupportedProtocol {
+                protocol: format!("{scheme}:"),
+                url: url.to_string(),
+            });
+        }
+        if let Some(host) = parsed.host_str() {
+            if crate::verifier::fetch::matches_deny_list(host, &self.deny_hosts) {
+                return Err(OutboundError::DenyHost {
+                    host: host.to_lowercase(),
+                    url: url.to_string(),
+                });
+            }
+        }
+
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(STREAM_CONNECT_TIMEOUT)
+            // Bound the TOTAL connection lifetime: blocking reqwest has no
+            // idle/read timeout, so this caps how long a stalled-but-alive peer
+            // can hold the connection before it is force-closed and the consumer
+            // reconnects. The caller's remaining deadline budget tightens the
+            // bound further, so a deadline-bounded wait is never held to the
+            // full backstop by a silent peer.
+            .timeout(
+                options
+                    .total_timeout
+                    .map_or(STREAM_MAX_CONNECTION, |t| t.min(STREAM_MAX_CONNECTION)),
+            )
+            .tcp_keepalive(STREAM_TCP_KEEPALIVE)
+            // Never follow redirects: the deny-host guard checks only the
+            // original URL, so an un-rechecked `Location` hop could pivot into a
+            // blocked host. A 3xx surfaces as a non-2xx status to the caller.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| OutboundError::Transport {
+                url: url.to_string(),
+                message: e.to_string(),
+            })?;
+
+        let mut request = client.get(url);
+        for (k, v) in headers {
+            request = request.header(k.as_str(), v.as_str());
+        }
+        let response = request.send().map_err(|e| OutboundError::Transport {
+            url: url.to_string(),
+            message: e.to_string(),
+        })?;
+
+        let status = response.status().as_u16();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let retry_after_seconds = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        Ok(StreamingResponse {
+            status,
+            headers: ResponseHeaders {
+                request_id,
+                retry_after_seconds,
+            },
+            body: Box::new(response),
+        })
+    }
+}
+
 impl ClientTransport for ReqwestClientTransport {
     fn send(
         &self,

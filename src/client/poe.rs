@@ -14,6 +14,10 @@
 //! and siblings) that compose hashing, sealing, Merkle commitment, optional
 //! signing, uploads, and publish into a single call.
 
+use crate::client::events::{
+    wait_for_poe, PoeEventStream, PoeEventsError, PoeEventsOptions, PoeStatusSnapshot,
+    PoeWaitError, PoeWaitInput,
+};
 use crate::client::http::{
     decode, json_headers, multipart_headers, send, ClientError, NamespaceConfig,
 };
@@ -308,6 +312,49 @@ impl<'t> PoeNamespace<'t> {
         input: &PublishMerkleInput<'_>,
     ) -> Result<PublishMerkleResponse, PublishHelperError> {
         publish_merkle(&self.config, input)
+    }
+
+    /// Subscribe to a record's lifecycle event stream
+    /// (`GET /poe/events/{poe_id}`).
+    ///
+    /// The subscription delivers the initial `state` snapshot and every
+    /// subsequent lifecycle event, reconnecting with jittered backoff and
+    /// `Last-Event-ID` resume across disconnects. Keep-alive frames never
+    /// surface. No connection is opened until the first
+    /// [`next_event`](PoeEventStream::next_event) pull.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoeEventsError::StreamingUnsupported`] when the client was
+    /// constructed without a streaming transport.
+    pub fn events(
+        &self,
+        poe_id: &str,
+        options: PoeEventsOptions,
+    ) -> Result<PoeEventStream<'t>, PoeEventsError> {
+        PoeEventStream::open(&self.config, poe_id, options)
+    }
+
+    /// Block until the record reaches the target lifecycle state, a terminal
+    /// failure, or the timeout, and return its final snapshot.
+    ///
+    /// A `confirmed` record satisfies both targets. Statuses are normalized
+    /// before comparison ([`PoeStatus::normalized`](crate::client::PoeStatus::normalized)),
+    /// so a raw engine `submitted` counts toward
+    /// [`PoeWaitTarget::Submitted`](crate::client::PoeWaitTarget::Submitted).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoeWaitError::Failed`] (carrying the last snapshot) when the
+    /// record fails terminally, [`PoeWaitError::TimedOut`] (carrying the last
+    /// snapshot seen, if any) when the timeout elapses first, and
+    /// [`PoeWaitError::Events`] on a non-retryable stream failure.
+    pub fn wait(
+        &self,
+        poe_id: &str,
+        input: &PoeWaitInput,
+    ) -> Result<PoeStatusSnapshot, PoeWaitError> {
+        wait_for_poe(&self.config, poe_id, input)
     }
 }
 

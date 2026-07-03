@@ -277,3 +277,4 @@ include!("client_parts/error_mapping.rs");
 include!("client_parts/namespaces.rs");
 include!("client_parts/off_host_sign.rs");
 include!("client_parts/resumable.rs");
+include!("client_parts/events.rs");

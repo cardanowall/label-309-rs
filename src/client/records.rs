@@ -216,7 +216,9 @@ fn encode_query_component(value: &str) -> String {
 /// Percent-encode a path segment the way the reference's `encodeURIComponent`
 /// does for the characters that occur in a tx hash (hex). Hex digits never
 /// require escaping, but a defensive encoder keeps a non-hex caller safe.
-fn encode_path_segment(segment: &str) -> String {
+/// Shared with the PoE event stream, whose URL embeds a caller-supplied record
+/// id the same way.
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         let unreserved = byte.is_ascii_alphanumeric()

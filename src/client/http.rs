@@ -6,7 +6,7 @@
 //! logic lives here once.
 
 use crate::client::errors::{parse_http_error, Label309HttpError, ParseHttpErrorArgs};
-use crate::client::transport::{ClientResponse, ClientTransport, RequestBody};
+use crate::client::transport::{ClientResponse, ClientTransport, RequestBody, StreamingTransport};
 use crate::verifier::fetch::{HttpMethod, OutboundError};
 
 /// The error a namespace call returns: a typed HTTP error from the gateway, or a
@@ -29,7 +29,7 @@ pub enum ClientError {
 }
 
 /// The resolved per-namespace configuration: the opaque bearer key, the gateway
-/// base URL (trailing slash stripped), and the shared transport.
+/// base URL (trailing slash stripped), and the shared transports.
 pub struct NamespaceConfig<'t> {
     /// The opaque bearer key, forwarded as `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
@@ -37,6 +37,10 @@ pub struct NamespaceConfig<'t> {
     pub base_url: String,
     /// The shared outbound transport.
     pub transport: &'t dyn ClientTransport,
+    /// The streaming transport behind the event-stream APIs, when the client was
+    /// constructed with one. `None` makes those APIs return
+    /// [`PoeEventsError::StreamingUnsupported`](crate::client::PoeEventsError::StreamingUnsupported).
+    pub stream_transport: Option<&'t dyn StreamingTransport>,
 }
 
 /// JSON request headers: `content-type` + `accept` + optional bearer +
