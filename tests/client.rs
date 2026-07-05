@@ -17,13 +17,14 @@ mod common;
 use std::sync::Mutex;
 
 use cardanowall::client::{
-    parse_http_error, AccountBalance, ClientError, ClientResponse, ClientTransport, HttpErrorKind,
-    InvalidClientConfigError, Label309Client, Label309ClientConfig, Label309HttpError, MerkleLeaf,
-    ParseHttpErrorArgs, PublishBatchEntry, PublishBatchInput, PublishBatchResultEntry,
-    PublishContentInput, PublishInput, PublishMerkleInput, PublishPrehashedInput,
-    PublishSealedInput, QuoteInput, RecordSignature, RecordsListInput, RequestBody,
-    ResponseHeaders, ResumableSource, ResumableUploadError, ResumableUploadInput, SealedKemChoice,
-    Signer, SignerError, SupportedHashAlg, UploadsInput,
+    parse_http_error, seal_prepare_with_rng, AccountBalance, ClientError, ClientResponse,
+    ClientTransport, HttpErrorKind, InvalidClientConfigError, Label309Client, Label309ClientConfig,
+    Label309HttpError, MerkleLeaf, ParseHttpErrorArgs, PreparedSeal, PublishBatchEntry,
+    PublishBatchInput, PublishBatchResultEntry, PublishContentInput, PublishInput,
+    PublishMerkleInput, PublishPrehashedInput, PublishSealedInput, QuoteInput, RecordSignature,
+    RecordsListInput, RequestBody, ResponseHeaders, ResumableSource, ResumableUploadError,
+    ResumableUploadInput, SealPrepareError, SealPrepareInput, SealPrepareItem, SealedKemChoice,
+    Signer, SignerError, SubmitSealedInput, SupportedHashAlg, UploadReceipt, UploadsInput,
 };
 use cardanowall::verifier::fetch::{HttpMethod, OutboundError};
 
@@ -244,6 +245,17 @@ fn problem_body(overrides: serde_json::Value) -> serde_json::Value {
     base
 }
 
+/// A far-future price lock, so an internally-quoting helper never triggers
+/// its stale-quote refresh mid-test.
+fn fresh_quote_body(amount: &str) -> serde_json::Value {
+    serde_json::json!({
+        "quote_id": QUOTE_ID,
+        "amount": amount,
+        "currency": "USD",
+        "expires_at": "2100-01-01T00:00:00Z",
+    })
+}
+
 fn publish_success_body() -> serde_json::Value {
     serde_json::json!({
         "id": "poe_06bqrjg0csvqfanaqexvqexvqc",
@@ -275,6 +287,7 @@ fn records_list_body(
 include!("client_parts/request_parity.rs");
 include!("client_parts/error_mapping.rs");
 include!("client_parts/namespaces.rs");
+include!("client_parts/sealed_two_phase.rs");
 include!("client_parts/off_host_sign.rs");
 include!("client_parts/resumable.rs");
 include!("client_parts/events.rs");

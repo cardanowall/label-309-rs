@@ -33,6 +33,7 @@ pub mod poe;
 pub mod publish;
 pub mod records;
 pub mod resumable;
+pub mod sealed;
 pub mod transport;
 pub mod types;
 
@@ -54,13 +55,19 @@ pub use off_host_sign::{
 };
 pub use poe::PoeNamespace;
 pub use publish::{
-    publish_content, publish_merkle, publish_prehashed, publish_sealed, PartialUploadError,
-    PublishError, PublishHelperError, Signer, SignerError,
+    publish_content, publish_merkle, publish_prehashed, PartialUploadError, PublishError,
+    PublishHelperError, Signer, SignerError,
 };
 pub use records::RecordsNamespace;
 pub use resumable::{
     abandon_session, upload_resumable, ResumableUploadError, DEFAULT_RESUMABLE_CHUNK_BYTES,
     DEFAULT_RESUMABLE_THRESHOLD_BYTES,
+};
+pub use sealed::{
+    encode_sealed_record, publish_sealed, quote_prepared_seal, seal_prepare, seal_prepare_with_rng,
+    sealed_record, submit_sealed, PreparedSeal, PreparedSealItem, PreparedSealJsonError,
+    QuotePreparedSealInput, SealPrepareError, SealPrepareInput, SealPrepareItem, SealedSubmission,
+    SubmitSealedError, SubmitSealedInput, UploadReceipt, PREPARED_SEAL_JSON_VERSION,
 };
 pub use transport::{
     ClientResponse, ClientTransport, MultipartField, RequestBody, ReqwestClientTransport,

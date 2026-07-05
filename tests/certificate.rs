@@ -152,3 +152,66 @@ fn inclusion_certificate_kat_reproduces_root_cose_and_ietf_bytes() {
         );
     }
 }
+
+/// The certificate's `verification` block declares the standard-spec'd issuer
+/// independence: validating the claim never requires trusting the issuing
+/// service, and the concrete independent re-verification tools are advertised.
+/// The parity twins reproduce these exact values.
+#[test]
+fn inclusion_certificate_verification_block_asserts_issuer_independence() {
+    let leaves: Vec<[u8; 32]> = (0u8..3).map(|i| cardanowall::hash::sha256(&[i])).collect();
+    let root = merkle_root(&leaves).expect("merkle root");
+    let anchor = CertificateAnchor {
+        chain: "cardano".to_string(),
+        network: "mainnet".to_string(),
+        tx_hash: "ab".repeat(32),
+        metadata_label: 309,
+        block_time: 1_700_000_000,
+        block_height: None,
+        slot: None,
+        confirmations_at_generation: None,
+        explorer_urls: None,
+    };
+    let merkle = CertificateMerkle {
+        tree_alg: "rfc9162-sha256".to_string(),
+        root,
+        tree_size: leaves.len(),
+        leaves_list_uri: None,
+        leaves_list_url: None,
+    };
+    let target = CertificateTarget {
+        leaf: leaves[1],
+        leaf_alg: Some("sha2-256".to_string()),
+        label: None,
+    };
+    let cert = build_inclusion_certificate(
+        &anchor,
+        &merkle,
+        &leaves,
+        &[target],
+        Some("2026-06-16T12:00:00.000Z"),
+    )
+    .expect("certificate builds");
+
+    let verification = &cert.verification;
+    // Independently verifiable: the proof recomputes from public data, so the
+    // issuer is never a trusted party.
+    assert!(!verification.requires_issuer_trust);
+    // The exact independent-tool list every conforming producer must emit.
+    assert_eq!(
+        verification.independent_tools,
+        vec![
+            "cardanowall certificate verify <file>".to_string(),
+            "cardanowall merkle verify (per item)".to_string(),
+            "any RFC 9162 / COSE verifiable-data-structure verifier".to_string(),
+        ]
+    );
+    // Time is asserted by the chain via public explorers, never by the issuer.
+    assert_eq!(
+        verification.time_asserted_by,
+        "Cardano blockchain (block time), via public explorers"
+    );
+    // The method names the RFC 9162 recompute-and-compare procedure.
+    assert!(verification.method.contains("RFC 9162"));
+    assert!(verification.method.contains("recompute the Merkle root"));
+}

@@ -165,8 +165,9 @@ pub struct InclusionCertificateVerification {
     pub method: String,
     /// The independent tools that re-verify the certificate without the issuer.
     pub independent_tools: Vec<String>,
-    /// Always `false`: verification needs no trust in the issuer.
-    pub requires_trust_in_cardanowall: bool,
+    /// Whether validating the claim requires trusting the issuing service;
+    /// always emitted as `false` — the proof recomputes from public data.
+    pub requires_issuer_trust: bool,
     /// Who asserts the certificate's time value (the chain).
     pub time_asserted_by: String,
 }

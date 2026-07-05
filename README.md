@@ -35,21 +35,18 @@ SDK.
 
 ## Install
 
-Pre-1.0 and not yet published to crates.io. Build from the workspace, or depend
-on it by path/git:
+Add it from crates.io:
 
 ```toml
-# Cargo.toml — by git, until published
 [dependencies]
-cardanowall = { git = "https://github.com/cardanowall/label-309-rs" }
+cardanowall = "0.10"
 ```
 
-Once published to crates.io the line will be:
+Or track the source repository directly:
 
 ```toml
-# once published
 [dependencies]
-cardanowall = "0.1"
+cardanowall = { git = "https://github.com/cardanowall/label-309-rs" }
 ```
 
 The crate requires the OS CSPRNG for the secure-by-default sealed-PoE wrap and
@@ -74,19 +71,19 @@ without holding the whole input in memory.
 ### Validate a record structurally (pure, no I/O)
 
 ```rust
-use cardanowall::poe_standard::{validate_poe_record, ValidateResult};
+use cardanowall::poe_standard::{validate_poe_record, ValidateResult, ValidatorOptions};
 
 // `record_bytes` is the canonical-CBOR record, reassembled from the
 // label-309 bytes-chunk array (records are tag-259-wrapped on the wire).
-match validate_poe_record(&record_bytes) {
-    ValidateResult::Valid { record, issues } => {
-        // `issues` may carry warnings/info; the record is structurally sound.
-        println!("valid record, {} issue(s)", issues.len());
+match validate_poe_record(&record_bytes, &ValidatorOptions::default()) {
+    ValidateResult::Ok { record, warnings, info } => {
+        // The record is structurally sound; warnings and info never fail it.
+        println!("valid record, {} warning(s), {} info", warnings.len(), info.len());
         let _ = record;
     }
-    ValidateResult::Invalid { issues } => {
+    ValidateResult::Fail { issues } => {
         for issue in issues {
-            eprintln!("{}: {}", issue.code.as_str(), issue.message);
+            eprintln!("{}: {}", issue.code.code(), issue.message);
         }
     }
 }
@@ -95,7 +92,7 @@ match validate_poe_record(&record_bytes) {
 ### Verify a transaction end to end (public verifier)
 
 ```rust
-use cardanowall::verifier::{verify_tx, ExitCode, Verdict, VerifyTxInput};
+use cardanowall::verifier::{verify_tx, Verdict, VerifyTxInput};
 
 let mut input = VerifyTxInput::new("aabbccdd…");        // lowercase tx hash, no 0x
 input.cardano_gateway_chain = Some(vec![
@@ -103,18 +100,19 @@ input.cardano_gateway_chain = Some(vec![
 ]);
 
 let report = verify_tx(&input);
+let exit = report.verdict.exit_code();                  // 0 valid, 1 failed, 2 unverifiable, 3 pending
 match report.verdict {
-    Verdict::Valid => println!("valid, exit {}", report.exit_code.as_u8()),
-    Verdict::Pending => println!("not yet final: {} confirmations", report.num_confirmations),
-    Verdict::Failed => eprintln!("failed, exit {}", report.exit_code.as_u8()),
+    Verdict::Valid => println!("valid, exit {exit}"),
+    Verdict::Pending => println!("not yet final: {:?} confirmations", report.confirmation_depth),
+    Verdict::Unverifiable => eprintln!("could not verify (network/policy), exit {exit}"),
+    Verdict::Failed => eprintln!("failed, exit {exit}"),
 }
-assert!(matches!(report.exit_code, ExitCode::Ok | ExitCode::InsufficientDepth | ExitCode::Integrity | ExitCode::Network));
 ```
 
 `verify_tx` never panics: a malformed record, a missing label-309 entry, or a
 gateway failure each produce a `VerifyReport` with the corresponding verdict and
-exit code (`0` ok, `1` integrity, `2` network, `3` insufficient depth). The
-report carries a per-call HTTP audit trail in `report.http_calls`.
+process exit code (`0` valid, `1` failed, `2` unverifiable, `3` pending). The
+report carries a per-call HTTP audit trail in `report.audit_trail`.
 
 ### Recipient verifier: decrypt a sealed PoE
 
@@ -126,9 +124,10 @@ use cardanowall::verifier::{verify_tx, Decryption, Verdict, VerifyTxInput};
 
 let mut input = VerifyTxInput::new("aabbccdd…");
 input.cardano_gateway_chain = Some(vec!["https://api.koios.rest/api/v1".to_string()]);
+// The decryption keyring is global to the run: each credential is tried against
+// every sealed item, so there is no per-item index to supply.
 input.decryption = Some(vec![Decryption::Recipient {
-    item_index: 0,
-    recipient_secret_key: recipient_x25519_or_xwing_secret, // Vec<u8>
+    recipient_secret_key: recipient_x25519_or_xwing_secret, // Vec<u8>: X25519 scalar or X-Wing seed
 }]);
 
 let report = verify_tx(&input);
@@ -148,7 +147,7 @@ let seed = [0u8; 32];                       // the 32-byte master identity seed
 let signer = signer_from_seed(&seed)?;       // SeedDeriveError on wrong length
 let pubkey = signer.signer_pubkey();         // raw 32-byte Ed25519 public key
 let signature = signer.sign(&sig_structure_bytes)?; // 64-byte Ed25519 signature
-# Ok::<(), cardanowall::seed_derive::SeedDeriveError>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 `seed_derive::derive_ed25519_keypair`, `derive_x25519_keypair`, and
@@ -179,20 +178,108 @@ let record = client.records().get("aabbccdd…")?;  // RecordResource, by tx has
 that implements the Label 309 surface. A missing or empty `base_url` is the one
 illegal config and raises `InvalidClientConfigError` from the constructor.
 
+### Publish a proof
+
+Publishing runs through the gateway, which owns the whole priced pipeline —
+quote, storage upload, Cardano submission. The `poe` namespace exposes it as a
+handful of one-call helpers; the SDK builds the canonical-CBOR record
+client-side and never holds a chain key.
+
+For a hash-only anchor, `client.poe().publish_content(...)` /
+`publish_prehashed(...)` take a `quote_id` from `client.poe().quote(...)`. The
+sealed-PoE and Merkle helpers below quote **internally** from an exact-width
+record-size estimate, so there is no quote id to thread through.
+
+#### Sealed PoE — two phases with crash-safe resume
+
+Sealing is randomized and the ciphertext upload is paid work, so a naive
+encrypt-then-publish call re-encrypts and re-pays on every retry. The two-phase
+surface splits at that seam: `seal_prepare` is pure and offline and yields a
+portable artifact you can persist; `submit_sealed` does the online quote →
+upload → publish and, on any failure after an upload committed, hands back the
+finished `UploadReceipt`s to resume from.
+
+```rust
+use cardanowall::client::{
+    seal_prepare, PreparedSeal, SealPrepareInput, SealPrepareItem, SubmitSealedInput,
+};
+
+// Phase 1 — pure, offline: hash + encrypt every item to the recipient set.
+let content = b"contract v3".to_vec();
+let prepared = seal_prepare(&SealPrepareInput::new(
+    vec![SealPrepareItem::new(&content)],
+    vec![recipient],                          // 1216-byte X-Wing key (or 32-byte X25519)
+))?;
+
+// The artifact is portable: persist it as canonical `prepared_seal_json_v1`, so
+// a crash before the upload never forces a re-encrypt.
+let json = prepared.to_json();
+let prepared = PreparedSeal::from_json(&json)?;   // reloads + verifies the fingerprint
+
+// Phase 2 — online: quote internally, cap the spend, upload, publish. On a
+// failure after any paid upload, resume with the receipts the error carries —
+// the already-uploaded ciphertext is never paid for twice.
+let submission = match client.poe().submit_sealed(
+    &SubmitSealedInput::new(&prepared).with_max_usd_micros(2_000_000), // ≤ $2.00
+) {
+    Ok(submission) => submission,
+    Err(err) => client.poe().submit_sealed(
+        &SubmitSealedInput::new(&prepared)
+            .with_max_usd_micros(2_000_000)
+            .with_uploaded(err.uploads),
+    )?,
+};
+
+println!(
+    "published {} ({} record bytes on chain)",
+    submission.response.id,
+    submission.record_bytes.len(),
+);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`client.poe().quote_prepared_seal(...)` prices a prepared seal without uploading
+anything (a UI price preview), and `client.poe().publish_sealed(...)` is the
+one-shot wrapper for when nothing needs to survive a crash. For an air-gapped
+flow, `sealed_record` / `encode_sealed_record` assemble and encode the record
+from prepared material plus the uploaded URIs with no network at all.
+
+#### Merkle batch
+
+`publish_merkle` commits N leaf hashes under one RFC 9162 root, uploads the
+canonical leaves-list, and binds the root + leaf count. It quotes internally and
+enforces the price cap; the response carries the exact published record bytes.
+
+```rust
+use cardanowall::client::{MerkleLeaf, PublishMerkleInput};
+
+let leaves = vec![
+    MerkleLeaf::Hex("11".repeat(32)),         // 64-hex leaf digests
+    MerkleLeaf::Hex("22".repeat(32)),
+];
+let published = client.poe().publish_merkle(
+    &PublishMerkleInput::new(leaves)
+        .with_leaf_alg("sha2-256")            // advisory: how the leaves were hashed
+        .with_max_usd_micros(1_000_000),      // ≤ $1.00
+)?;
+println!("root {} over {} leaves", published.root, published.leaf_count);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## API overview
 
-| Module                                   | Surface                                                                                                                                                                                                       |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hash`                                   | `sha256`, `blake2b256`, `dual_hash`, `dual_hash_stream`; `SHA2_256_ID`, `BLAKE2B_256_ID`                                                                                                                      |
-| `poe_standard`                           | `validate_poe_record`, `encode_poe_record`, `encode_record_body_for_signing`, `chunk_bytes` / `bytes_chunk_array_concat`, `chunk_uri` / `reconstruct_chunked_uri`; `PoeRecord`, `ValidateResult`, `ErrorCode` |
-| `verifier`                               | `verify_tx`, `VerifyTxInput`, `VerifyReport`, `Verdict`, `ExitCode`, `Profile`, `Decryption`; `verify_record_signatures`, `extract_label_309_metadata`, `resolve_cardano_tx`, `verify_report_to_dict`         |
-| `client`                                 | `Label309Client`, `Label309ClientConfig`; namespaces `poe()` / `records()` / `inbox()` / `account()`; `Signer`, off-host signing helpers, `HttpError`, `ProblemDetails`                                       |
-| `seed_derive`                            | `signer_from_seed`, `derive_ed25519_keypair`, `derive_x25519_keypair`, `derive_mlkem768x25519_keypair`, `derive_bookmark_key`                                                                                 |
-| `sealed_poe`                             | `ecies_sealed_poe_wrap_secure`, `ecies_sealed_poe_unwrap`, `ecies_sealed_poe_trial_decrypt`, envelope/slots/kem/aead                                                                                          |
-| `recipient`                              | `encode_age_x25519_recipient`, `encode_age_xwing_recipient`, `parse_age_recipient`, bech32 helpers                                                                                                            |
-| `merkle`                                 | `merkle_root`, `merkle_inclusion_proof`, `verify_inclusion`, `encode_leaves_list` / `decode_leaves_list`                                                                                                      |
-| `kdf`                                    | `hkdf_sha256`                                                                                                                                                                                                 |
-| `cbor`, `cose`, `hex`, `ids`, `webhooks` | canonical CBOR, COSE_Sign1, hex, wire identifiers, webhook signature verification                                                                                                                             |
+| Module                                   | Surface                                                                                                                                                                                                                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hash`                                   | `sha256`, `blake2b256`, `dual_hash`, `dual_hash_stream`; `SHA2_256_ID`, `BLAKE2B_256_ID`                                                                                                                                                                                 |
+| `poe_standard`                           | `validate_poe_record`, `encode_poe_record`, `encode_record_body_for_signing`, `chunk_bytes` / `bytes_chunk_array_concat`, `chunk_uri` / `reconstruct_chunked_uri`; `PoeRecord`, `ValidateResult`, `ValidatorOptions`, `ErrorCode`                                        |
+| `verifier`                               | `verify_tx`, `VerifyTxInput`, `VerifyReport`, `Verdict`, `Profile`, `Decryption`; `verify_record_signatures`, `extract_label_309_metadata`, `resolve_cardano_tx`, `verify_report_to_dict`                                                                                |
+| `client`                                 | `Label309Client`, `Label309ClientConfig`; namespaces `poe()` / `records()` / `account()`; publish helpers (`publish_content` / `publish_merkle` / two-phase `seal_prepare` + `submit_sealed`), `Signer`, off-host signing helpers, `Label309HttpError`, `ProblemDetails` |
+| `seed_derive`                            | `signer_from_seed`, `derive_ed25519_keypair`, `derive_x25519_keypair`, `derive_mlkem768x25519_keypair`, `derive_bookmark_key`                                                                                                                                            |
+| `sealed_poe`                             | `ecies_sealed_poe_wrap_secure`, `ecies_sealed_poe_unwrap`, `ecies_sealed_poe_trial_decrypt`, envelope/slots/kem/aead                                                                                                                                                     |
+| `recipient`                              | `encode_age_x25519_recipient`, `encode_age_xwing_recipient`, `parse_age_recipient`, bech32 helpers                                                                                                                                                                       |
+| `merkle`                                 | `merkle_root`, `merkle_inclusion_proof`, `verify_inclusion`, `encode_leaves_list` / `decode_leaves_list`                                                                                                                                                                 |
+| `kdf`                                    | `hkdf_sha256`                                                                                                                                                                                                                                                            |
+| `cbor`, `cose`, `hex`, `ids`, `webhooks` | canonical CBOR, COSE_Sign1, hex, wire identifiers, webhook signature verification                                                                                                                                                                                        |
 
 The crate denies `unsafe_code` and missing docs; `cargo doc` is the exhaustive,
 always-current reference.

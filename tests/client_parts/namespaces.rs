@@ -709,32 +709,31 @@ fn publish_prehashed_rejects_wrong_length_digest() {
 fn publish_sealed_encrypts_uploads_and_publishes_with_ar_uri() {
     let ar_uri = format!("ar://{}", "C".repeat(43));
     let uploads_body = serde_json::json!({
-        "uploads": [{ "idx": 0, "ok": true, "uri": ar_uri, "sha256": "00".repeat(32), "bytes": 42 }],
+        "uploads": [{ "idx": 0, "ok": true, "uri": ar_uri.clone(), "sha256": "00".repeat(32), "bytes": 42 }],
     });
     let transport = Box::new(MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("1")),
         StubResponse::json(200, uploads_body),
         StubResponse::json(202, publish_success_body()),
     ]));
     let (client, ptr) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     let recipient = vec![0x07_u8; 32];
-    client
+    let submission = client
         .poe()
-        .publish_sealed(&PublishSealedInput {
-            content: b"secret".to_vec(),
-            recipients: vec![recipient],
-            quote_id: QUOTE_ID.to_string(),
-            hash_alg: None,
-            kem: Some(SealedKemChoice::X25519),
-            signer: None,
-            idempotency_key: None,
-            chunk_bytes: None,
-        })
+        .publish_sealed(
+            &PublishSealedInput::new(vec![SealPrepareItem::new(b"secret")], vec![recipient])
+                .with_kem(SealedKemChoice::X25519),
+        )
         .unwrap();
-    // Two calls: uploads then publish.
-    assert_eq!(mock(ptr).call_count(), 2);
-    let publish_req = mock(ptr).nth(1);
+    // Three calls: the internal quote, then uploads, then publish.
+    assert_eq!(mock(ptr).call_count(), 3);
+    assert_eq!(submission.uris, vec![ar_uri]);
+    assert_eq!(submission.uploads.len(), 1);
+    let publish_req = mock(ptr).nth(2);
     let sent: serde_json::Value = serde_json::from_str(publish_req.body.as_json()).unwrap();
     let record_bytes = hex::decode(sent["record"].as_str().unwrap()).unwrap();
+    // The submission archives the exact bytes that were posted.
+    assert_eq!(submission.record_bytes, record_bytes);
     // Decode the posted record with the independent CBOR oracle and assert the
     // sealed envelope's wire shape directly.
     let record: ciborium::Value = ciborium::from_reader(record_bytes.as_slice()).unwrap();
@@ -767,41 +766,34 @@ fn publish_sealed_encrypts_uploads_and_publishes_with_ar_uri() {
 #[test]
 fn publish_sealed_rejects_empty_and_wrong_length_recipients() {
     let transport = Box::new(MockTransport::single(StubResponse::json(202, publish_success_body())));
-    let (client, _) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
-    let empty = client.poe().publish_sealed(&PublishSealedInput {
-        content: b"x".to_vec(),
-        recipients: vec![],
-        quote_id: QUOTE_ID.to_string(),
-        hash_alg: None,
-        kem: None,
-        signer: None,
-        idempotency_key: None,
-        chunk_bytes: None,
-    });
+    let (client, ptr) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
+    let empty = client
+        .poe()
+        .publish_sealed(&PublishSealedInput::new(
+            vec![SealPrepareItem::new(b"x")],
+            vec![],
+        ))
+        .unwrap_err();
+    assert!(empty.uploads.is_empty());
     assert!(matches!(
-        empty.unwrap_err(),
-        cardanowall::client::PublishHelperError::Validation(
-            cardanowall::client::PublishError::InvalidRecipient
-        )
+        empty.source,
+        cardanowall::client::PublishHelperError::Prepare(SealPrepareError::InvalidRecipient)
     ));
+    // The refusal is pre-network: nothing was quoted or uploaded.
+    assert_eq!(mock(ptr).call_count(), 0);
 
     let transport = Box::new(MockTransport::single(StubResponse::json(202, publish_success_body())));
     let (client, _) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
-    let wrong = client.poe().publish_sealed(&PublishSealedInput {
-        content: b"x".to_vec(),
-        recipients: vec![vec![0u8; 31]],
-        quote_id: QUOTE_ID.to_string(),
-        hash_alg: None,
-        kem: Some(SealedKemChoice::X25519),
-        signer: None,
-        idempotency_key: None,
-        chunk_bytes: None,
-    });
-    assert!(matches!(
-        wrong.unwrap_err(),
-        cardanowall::client::PublishHelperError::Validation(
-            cardanowall::client::PublishError::InvalidRecipient
+    let wrong = client
+        .poe()
+        .publish_sealed(
+            &PublishSealedInput::new(vec![SealPrepareItem::new(b"x")], vec![vec![0u8; 31]])
+                .with_kem(SealedKemChoice::X25519),
         )
+        .unwrap_err();
+    assert!(matches!(
+        wrong.source,
+        cardanowall::client::PublishHelperError::Prepare(SealPrepareError::InvalidRecipient)
     ));
 }
 
@@ -815,22 +807,21 @@ fn publish_sealed_escalates_partial_upload_failure() {
     let uploads_body = serde_json::json!({
         "uploads": [{ "idx": 0, "ok": false, "error": { "code": "storage-provider-rejected", "detail": "arweave timeout" } }],
     });
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, uploads_body)));
+    let transport = Box::new(MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("1")),
+        StubResponse::json(200, uploads_body),
+    ]));
     let (client, _) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     let err = client
         .poe()
-        .publish_sealed(&PublishSealedInput {
-            content: b"x".to_vec(),
-            recipients: vec![vec![0x07; 32]],
-            quote_id: QUOTE_ID.to_string(),
-            hash_alg: None,
-            kem: Some(SealedKemChoice::X25519),
-            signer: None,
-            idempotency_key: None,
-            chunk_bytes: None,
-        })
+        .publish_sealed(
+            &PublishSealedInput::new(vec![SealPrepareItem::new(b"x")], vec![vec![0x07; 32]])
+                .with_kem(SealedKemChoice::X25519),
+        )
         .unwrap_err();
-    match err {
+    // The only upload failed, so no receipt exists to resume from.
+    assert!(err.uploads.is_empty());
+    match err.source {
         cardanowall::client::PublishHelperError::PartialUpload(p) => {
             // The index-0 contract the CLI relies on is preserved.
             assert_eq!(p.failed_indices(), vec![0]);
@@ -857,6 +848,7 @@ fn publish_merkle_binds_root_and_leaf_count() {
         "uploads": [{ "idx": 0, "ok": true, "uri": ar_uri.clone(), "sha256": "00".repeat(32), "bytes": 42 }],
     });
     let transport = Box::new(MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("1")),
         StubResponse::json(200, uploads_body),
         StubResponse::json(202, publish_success_body()),
     ]));
@@ -864,22 +856,24 @@ fn publish_merkle_binds_root_and_leaf_count() {
     let signer = InMemorySigner::from_seed([0x42; 32]);
     let out = client
         .poe()
-        .publish_merkle(&PublishMerkleInput {
-            leaves: leaves.iter().map(|l| MerkleLeaf::Bytes(l.to_vec())).collect(),
-            quote_id: QUOTE_ID.to_string(),
-            hash_alg: None,
-            signer: Some(&signer),
-            idempotency_key: None,
-            chunk_bytes: None,
-        })
+        .publish_merkle(
+            &PublishMerkleInput::new(
+                leaves.iter().map(|l| MerkleLeaf::Bytes(l.to_vec())).collect(),
+            )
+            .with_signer(&signer),
+        )
         .unwrap();
     assert_eq!(out.leaf_count, 4);
     assert_eq!(out.root, hex::encode(expected_root));
     assert_eq!(out.ar_uri, ar_uri);
 
-    let publish_req = mock(ptr).nth(1);
+    // Three calls: the internal quote, then uploads, then publish.
+    assert_eq!(mock(ptr).call_count(), 3);
+    let publish_req = mock(ptr).nth(2);
     let sent: serde_json::Value = serde_json::from_str(publish_req.body.as_json()).unwrap();
     let record_bytes = hex::decode(sent["record"].as_str().unwrap()).unwrap();
+    // The response archives the exact bytes that were posted.
+    assert_eq!(out.record_bytes, record_bytes);
     let record = match validate_poe_record(&record_bytes, &ValidatorOptions::default()) {
         cardanowall::poe_standard::ValidateResult::Ok { record, .. } => *record,
         other => panic!("validation failed: {other:?}"),
@@ -896,14 +890,7 @@ fn publish_merkle_rejects_empty_leaves() {
     let (client, _) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     let err = client
         .poe()
-        .publish_merkle(&PublishMerkleInput {
-            leaves: vec![],
-            quote_id: QUOTE_ID.to_string(),
-            hash_alg: None,
-            signer: None,
-            idempotency_key: None,
-            chunk_bytes: None,
-        })
+        .publish_merkle(&PublishMerkleInput::new(vec![]))
         .unwrap_err();
     assert!(matches!(
         err,

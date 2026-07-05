@@ -143,7 +143,7 @@ pub fn build_inclusion_certificate(
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            requires_trust_in_cardanowall: false,
+            requires_issuer_trust: false,
             time_asserted_by: CERTIFICATE_TIME_ASSERTED_BY.to_string(),
         },
     })

@@ -22,9 +22,13 @@ use crate::client::http::{
     decode, json_headers, multipart_headers, send, ClientError, NamespaceConfig,
 };
 use crate::client::publish::{
-    publish_content, publish_merkle, publish_prehashed, publish_sealed, PublishHelperError,
+    post_quote, publish_content, publish_merkle, publish_prehashed, PublishHelperError,
 };
 use crate::client::resumable::{abandon_session, upload_resumable, ResumableUploadError};
+use crate::client::sealed::{
+    publish_sealed, quote_prepared_seal, submit_sealed, QuotePreparedSealInput, SealedSubmission,
+    SubmitSealedError, SubmitSealedInput,
+};
 use crate::client::transport::{MultipartField, RequestBody};
 use crate::client::types::{
     PublishBatchInput, PublishBatchResponse, PublishContentInput, PublishInput, PublishMerkleInput,
@@ -59,21 +63,7 @@ impl<'t> PoeNamespace<'t> {
     /// [`HttpErrorKind::ServiceUnavailable`](crate::client::HttpErrorKind::ServiceUnavailable)
     /// when the gateway cannot price the quote).
     pub fn quote(&self, input: &QuoteInput) -> Result<QuoteResponse, ClientError> {
-        let body = serde_json::json!({
-            "record_bytes": input.record_bytes,
-            "recipient_count": input.recipient_count,
-            "file_bytes_total": input.file_bytes_total,
-        });
-        let url = format!("{}/poe/quote", self.config.base_url);
-        let headers = json_headers(self.config.api_key.as_deref(), None);
-        let response = send(
-            self.config.transport,
-            &url,
-            HttpMethod::Post,
-            &headers,
-            &RequestBody::Json(serde_json::to_string(&body).expect("quote body serialises")),
-        )?;
-        decode(&response.body)
+        post_quote(&self.config, input)
     }
 
     /// Upload 1..32 binary files to a storage backend.
@@ -287,26 +277,55 @@ impl<'t> PoeNamespace<'t> {
         publish_prehashed(&self.config, input)
     }
 
-    /// High-level sealed-PoE publish: encrypt, upload, and submit.
+    /// One-shot sealed-PoE publish: seal, quote, upload, and submit
+    /// ([`seal_prepare`](crate::client::sealed::seal_prepare) +
+    /// [`submit_sealed`](Self::submit_sealed) in one call).
     ///
     /// # Errors
     ///
-    /// Returns [`PublishHelperError`] on validation, crypto, signer,
-    /// partial-upload, or HTTP failure.
+    /// Returns [`SubmitSealedError`]; a failure after any completed upload
+    /// carries the finished receipts.
     pub fn publish_sealed(
         &self,
         input: &PublishSealedInput<'_>,
-    ) -> Result<PublishResponse, PublishHelperError> {
+    ) -> Result<SealedSubmission, SubmitSealedError> {
         publish_sealed(&self.config, input)
     }
 
-    /// High-level Merkle-batch publish: commit N leaves under one root, upload
-    /// the leaves-list, and submit.
+    /// Price a prepared seal without uploading anything — the two-phase
+    /// flow's price preview.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PublishHelperError`] on a signer-shape or HTTP failure.
+    pub fn quote_prepared_seal(
+        &self,
+        input: &QuotePreparedSealInput<'_>,
+    ) -> Result<QuoteResponse, PublishHelperError> {
+        quote_prepared_seal(&self.config, input)
+    }
+
+    /// Submit a prepared seal: quote → price cap → per-item uploads (skipping
+    /// validated receipts) → quote refresh → encode → publish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubmitSealedError`]; a failure after any completed upload
+    /// carries the finished receipts for resume.
+    pub fn submit_sealed(
+        &self,
+        input: &SubmitSealedInput<'_>,
+    ) -> Result<SealedSubmission, SubmitSealedError> {
+        submit_sealed(&self.config, input)
+    }
+
+    /// High-level Merkle-batch publish: commit N leaves under one root, quote
+    /// internally, upload the leaves-list, and submit.
     ///
     /// # Errors
     ///
     /// Returns [`PublishHelperError`] on validation, crypto, signer,
-    /// partial-upload, or HTTP failure.
+    /// partial-upload, price-cap, or HTTP failure.
     pub fn publish_merkle(
         &self,
         input: &PublishMerkleInput<'_>,

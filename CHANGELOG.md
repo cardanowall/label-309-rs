@@ -9,6 +9,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > release. Pre-1.0 versions do not carry the stability guarantees of
 > [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-07-05
+
+### Breaking
+
+- The sealed helper is now two-phase and the one-shot loses `quote_id`. `publish_sealed` takes a multi-item `PublishSealedInput` (`PublishSealedInput::new(items, recipients).with_max_usd_micros(..)`) and quotes the exact size internally under an optional USD cap; there is no separate quote step and no `quote_id`. `publish_merkle` likewise quotes internally (`PublishMerkleInput::new(..).with_leaf_alg(..).with_max_usd_micros(..)`, no `quote_id`) and its response carries the published record bytes. The new and reworked input structs are `#[non_exhaustive]` with builder constructors.
+- The inclusion-certificate `verification.requires_trust_in_cardanowall` field is renamed `requires_issuer_trust`.
+
+### Added
+
+- Two-phase sealed publishing in `client::sealed`. `seal_prepare` encrypts every item offline and returns the portable, fingerprinted `prepared_seal_json_v1` artifact (`to_json` / `from_json`); `submit_sealed` runs the online half (internal exact-size quote, refresh-if-stale, upload, publish). It returns `Err(SubmitSealedError)` carrying validated `UploadReceipt`s after a paid upload, so a retry resumes via `.with_uploaded(..)` without re-encrypting or re-paying storage. `quote_prepared_seal` previews the price; `sealed_record` / `encode_sealed_record` are the air-gap seams. `SealedSubmission` returns the record bytes, URIs, receipts, and quote.
+- `publish_merkle` carries an optional `leaf_alg` through to the leaves list.
+
+### Changed
+
+- `PreparedSeal::from_json` accepts only the exact canonical serialization of `prepared_seal_json_v1`; non-canonical encodings (a null optional member, a duplicate key, reordered keys) are rejected identically across the three SDKs.
+
 ## [0.9.0] - 2026-07-03
 
 ### Added

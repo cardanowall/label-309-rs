@@ -930,29 +930,113 @@ pub struct PublishPrehashedInput<'a> {
     pub idempotency_key: Option<String>,
 }
 
-/// Input to `client.poe.publish_sealed(...)`.
+/// Input to `client.poe.publish_sealed(...)` — the one-shot sealed publish
+/// (`seal_prepare` + `submit_sealed` in one call).
+///
+/// The helper quotes internally from the exact-width record-size estimate;
+/// there is no caller-supplied quote id. Flows that must survive a crash
+/// (persist the prepared artifact, resume uploads from receipts) use the
+/// two-phase [`crate::client::sealed`] surface instead.
+#[non_exhaustive]
 pub struct PublishSealedInput<'a> {
-    /// The content bytes to seal.
-    pub content: Vec<u8>,
+    /// The plaintext items to seal (1..=N). Every item is sealed to the same
+    /// recipient set under the same KEM; the published record carries one
+    /// content item per input item.
+    pub items: Vec<crate::client::sealed::SealPrepareItem<'a>>,
     /// The recipient public keys (32 B for x25519, 1216 B for the hybrid KEM).
     pub recipients: Vec<Vec<u8>>,
-    /// The quote id returned by `/poe/quote`.
-    pub quote_id: String,
     /// The plaintext-bind hash algorithm (defaults to SHA-256).
     pub hash_alg: Option<SupportedHashAlg>,
-    /// The KEM the envelope is built under (defaults to the X-Wing hybrid).
+    /// The KEM the envelopes are built under (defaults to the X-Wing hybrid).
     pub kem: Option<SealedKemChoice>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
-    /// Optional idempotency key.
+    /// Refuse to publish when the quoted price exceeds this many USD
+    /// micro-cents (1 USD = 1,000,000).
+    pub max_usd_micros: Option<u64>,
+    /// The 64-hex transaction hash of the record this one supersedes.
+    pub supersedes: Option<String>,
+    /// Optional idempotency key for the publish call. Ciphertext uploads use
+    /// their own deterministic per-item keys.
     pub idempotency_key: Option<String>,
-    /// The intended chunk size in bytes for the ciphertext upload. `None` uses
+    /// The intended chunk size in bytes for the ciphertext uploads. `None` uses
     /// the resumable helper's default. A ciphertext over the resumable threshold
     /// uploads in resumable chunks (so a multi-GB sealed blob over a flaky link
     /// resumes instead of restarting); a ciphertext at or under it rides the
     /// single-shot path unchanged. The server's `max_chunk_bytes` always clamps
     /// this down when it is tighter.
     pub chunk_bytes: Option<u64>,
+}
+
+impl<'a> PublishSealedInput<'a> {
+    /// Construct the input over its required fields; every option keeps its
+    /// default until set.
+    #[must_use]
+    pub fn new(
+        items: Vec<crate::client::sealed::SealPrepareItem<'a>>,
+        recipients: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            items,
+            recipients,
+            hash_alg: None,
+            kem: None,
+            signer: None,
+            max_usd_micros: None,
+            supersedes: None,
+            idempotency_key: None,
+            chunk_bytes: None,
+        }
+    }
+
+    /// Select the plaintext-bind hash algorithm.
+    #[must_use]
+    pub fn with_hash_alg(mut self, hash_alg: SupportedHashAlg) -> Self {
+        self.hash_alg = Some(hash_alg);
+        self
+    }
+
+    /// Select the KEM the envelopes are built under.
+    #[must_use]
+    pub fn with_kem(mut self, kem: SealedKemChoice) -> Self {
+        self.kem = Some(kem);
+        self
+    }
+
+    /// Sign the record with this signer.
+    #[must_use]
+    pub fn with_signer(mut self, signer: &'a dyn crate::client::publish::Signer) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Set the price cap in USD micro-cents.
+    #[must_use]
+    pub fn with_max_usd_micros(mut self, max_usd_micros: u64) -> Self {
+        self.max_usd_micros = Some(max_usd_micros);
+        self
+    }
+
+    /// Mark the record as superseding an earlier transaction.
+    #[must_use]
+    pub fn with_supersedes(mut self, supersedes: impl Into<String>) -> Self {
+        self.supersedes = Some(supersedes.into());
+        self
+    }
+
+    /// Set the publish idempotency key.
+    #[must_use]
+    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+
+    /// Set the intended upload chunk size in bytes.
+    #[must_use]
+    pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Self {
+        self.chunk_bytes = Some(chunk_bytes);
+        self
+    }
 }
 
 /// A leaf hash for `client.poe.publish_merkle(...)`: raw bytes or hex.
@@ -965,16 +1049,26 @@ pub enum MerkleLeaf {
 }
 
 /// Input to `client.poe.publish_merkle(...)`.
+///
+/// The helper quotes internally from the exact-width record-size estimate;
+/// there is no caller-supplied quote id.
+#[non_exhaustive]
 pub struct PublishMerkleInput<'a> {
     /// The leaf hashes (raw 32-byte digests or hex).
     pub leaves: Vec<MerkleLeaf>,
-    /// The quote id returned by `/poe/quote`.
-    pub quote_id: String,
     /// The leaf-hash algorithm (only SHA-256 is supported).
     pub hash_alg: Option<SupportedHashAlg>,
+    /// The advisory `leaf_alg` written into the uploaded leaves-list, naming
+    /// how the leaves were computed (e.g. `sha2-256`). Omitted when the
+    /// leaves carry no such claim (pass-through digests computed elsewhere).
+    pub leaf_alg: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
-    /// Optional idempotency key.
+    /// Refuse to publish when the quoted price exceeds this many USD
+    /// micro-cents (1 USD = 1,000,000).
+    pub max_usd_micros: Option<u64>,
+    /// Optional idempotency key for the publish call. The leaves-list upload
+    /// uses its own deterministic key derived from the leaves-list bytes.
     pub idempotency_key: Option<String>,
     /// The intended chunk size in bytes for the leaves-list upload. `None` uses
     /// the resumable helper's default. A leaves-list over the resumable threshold
@@ -982,6 +1076,65 @@ pub struct PublishMerkleInput<'a> {
     /// unchanged. The server's `max_chunk_bytes` always clamps this down when it
     /// is tighter.
     pub chunk_bytes: Option<u64>,
+}
+
+impl<'a> PublishMerkleInput<'a> {
+    /// Construct the input over the leaf set; every option keeps its default
+    /// until set.
+    #[must_use]
+    pub fn new(leaves: Vec<MerkleLeaf>) -> Self {
+        Self {
+            leaves,
+            hash_alg: None,
+            leaf_alg: None,
+            signer: None,
+            max_usd_micros: None,
+            idempotency_key: None,
+            chunk_bytes: None,
+        }
+    }
+
+    /// Select the leaf-hash algorithm.
+    #[must_use]
+    pub fn with_hash_alg(mut self, hash_alg: SupportedHashAlg) -> Self {
+        self.hash_alg = Some(hash_alg);
+        self
+    }
+
+    /// Record the advisory `leaf_alg` in the uploaded leaves-list.
+    #[must_use]
+    pub fn with_leaf_alg(mut self, leaf_alg: impl Into<String>) -> Self {
+        self.leaf_alg = Some(leaf_alg.into());
+        self
+    }
+
+    /// Sign the record with this signer.
+    #[must_use]
+    pub fn with_signer(mut self, signer: &'a dyn crate::client::publish::Signer) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Set the price cap in USD micro-cents.
+    #[must_use]
+    pub fn with_max_usd_micros(mut self, max_usd_micros: u64) -> Self {
+        self.max_usd_micros = Some(max_usd_micros);
+        self
+    }
+
+    /// Set the publish idempotency key.
+    #[must_use]
+    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+
+    /// Set the intended upload chunk size in bytes.
+    #[must_use]
+    pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Self {
+        self.chunk_bytes = Some(chunk_bytes);
+        self
+    }
 }
 
 /// The response to `client.poe.publish_merkle(...)`.
@@ -999,6 +1152,9 @@ pub struct PublishMerkleResponse {
     pub leaf_count: u64,
     /// The `ar://<tx>` URI of the uploaded leaves-list.
     pub ar_uri: String,
+    /// The exact canonical-CBOR record bytes that were published — archive
+    /// them (e.g. as `record_hex` in a receipt).
+    pub record_bytes: Vec<u8>,
     /// Account balance after the debit (decimal string).
     pub balance_after_usd_micros: String,
 }
