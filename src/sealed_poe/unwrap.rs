@@ -99,7 +99,7 @@ impl UnwrapFailureReason {
 }
 
 /// The outcome of [`ecies_sealed_poe_unwrap`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UnwrapResult {
     /// The plaintext was recovered.
     Matched {
@@ -111,6 +111,26 @@ pub enum UnwrapResult {
         /// The failure reason.
         reason: UnwrapFailureReason,
     },
+}
+
+// A hand-written `Debug` never prints the recovered plaintext — the confidential
+// payload the sealed envelope exists to protect — showing only its length.
+impl std::fmt::Debug for UnwrapResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnwrapResult::Matched { plaintext } => f
+                .debug_struct("UnwrapResult::Matched")
+                .field(
+                    "plaintext",
+                    &format!("<redacted; {} byte(s)>", plaintext.len()),
+                )
+                .finish(),
+            UnwrapResult::NotMatched { reason } => f
+                .debug_struct("UnwrapResult::NotMatched")
+                .field("reason", reason)
+                .finish(),
+        }
+    }
 }
 
 impl UnwrapResult {
@@ -135,12 +155,33 @@ impl UnwrapResult {
 /// trial-decrypt loop scans them in order). Either list MAY be empty when the
 /// recipient holds no key for that KEM; a bundle whose selected list is empty
 /// is a clean non-match without touching any KEM primitive.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RecipientKeyBundle {
     /// X25519 private keys, newest first.
     pub x25519_private_keys: Vec<Vec<u8>>,
     /// X-Wing secret seeds, newest first.
     pub mlkem768x25519_secret_seeds: Vec<Vec<u8>>,
+}
+
+// A hand-written `Debug` never prints the held private keys or decapsulation
+// seeds — only the per-KEM key counts, so a bundle stays useful to log without
+// leaking key material.
+impl std::fmt::Debug for RecipientKeyBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecipientKeyBundle")
+            .field(
+                "x25519_private_keys",
+                &format!("<redacted; {} key(s)>", self.x25519_private_keys.len()),
+            )
+            .field(
+                "mlkem768x25519_secret_seeds",
+                &format!(
+                    "<redacted; {} seed(s)>",
+                    self.mlkem768x25519_secret_seeds.len()
+                ),
+            )
+            .finish()
+    }
 }
 
 /// The recipient-key selection for an unwrap.
@@ -189,7 +230,7 @@ pub struct PrivsAttempted {
 }
 
 /// The outcome of [`ecies_sealed_poe_trial_decrypt`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TrialDecryptResult {
     /// A slot was accepted: its CEK passed the per-slot fold (KEM validity,
     /// wrap-open, and the `slots_mac` check).
@@ -202,6 +243,21 @@ pub enum TrialDecryptResult {
     /// No slot was accepted under any supplied private key — the record is
     /// not addressed to (or not trustworthy for) any of them.
     NoMatch,
+}
+
+// A hand-written `Debug` never prints the recovered CEK: the accepted-slot index
+// is shown, but the content-encryption key is shown only as a placeholder.
+impl std::fmt::Debug for TrialDecryptResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrialDecryptResult::Match { slot_idx, .. } => f
+                .debug_struct("TrialDecryptResult::Match")
+                .field("slot_idx", slot_idx)
+                .field("cek", &"<redacted>")
+                .finish(),
+            TrialDecryptResult::NoMatch => f.write_str("TrialDecryptResult::NoMatch"),
+        }
+    }
 }
 
 /// Select the secret-key list a bundle contributes for the envelope's KEM.

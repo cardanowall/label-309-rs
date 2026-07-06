@@ -8,7 +8,7 @@
 
 use cardanowall::client::{
     encode_sealed_record, seal_prepare_with_rng, PreparedSeal, SealPrepareInput, SealPrepareItem,
-    SealedKemChoice,
+    SealedKemChoice, SupportedHashAlg,
 };
 use cardanowall::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
 
@@ -50,7 +50,21 @@ fn run_vector(name: &str) {
         Some("counter-u8")
     );
     let rng_start = vector["deterministic_rng"]["start"].as_u64().unwrap();
-    assert_eq!(vector["hash_alg"].as_str(), Some("sha2-256"));
+
+    // A fixture pins its hash claim either as a single `hash_alg` (the default
+    // single-hash vectors) or a plural `hash_algs` array (the co-hash vector);
+    // both drive the same multi-hash prepare path.
+    let parse_alg = |name: &str| match name {
+        "sha2-256" => SupportedHashAlg::Sha2_256,
+        "blake2b-256" => SupportedHashAlg::Blake2b256,
+        other => panic!("unknown hash alg {other:?}"),
+    };
+    let hash_algs: Vec<SupportedHashAlg> =
+        if let Some(arr) = vector.get("hash_algs").and_then(|v| v.as_array()) {
+            arr.iter().map(|v| parse_alg(v.as_str().unwrap())).collect()
+        } else {
+            vec![parse_alg(vector["hash_alg"].as_str().unwrap())]
+        };
 
     // Recipient keys derive from the pinned seeds — both are in the fixture
     // so a twin without the derivation helpers can use the keys directly.
@@ -90,7 +104,8 @@ fn run_vector(name: &str) {
         plaintexts.iter().map(|p| SealPrepareItem::new(p)).collect(),
         recipients,
     )
-    .with_kem(kem);
+    .with_kem(kem)
+    .with_hash_algs(hash_algs);
     let mut rng = counter_rng(rng_start);
     let prepared = seal_prepare_with_rng(&input, &mut rng).unwrap();
 
@@ -152,4 +167,14 @@ fn multi_item_classical_vector_is_pinned() {
 #[test]
 fn multi_item_hybrid_shuffle_vector_is_pinned() {
     run_vector("multi-item-hybrid.json");
+}
+
+/// One hybrid item co-hashed under sha2-256 AND blake2b-256: the only vector
+/// that drives the multi-hash sealed prepare path. Co-hashing changes the
+/// item's `hashes` map (two entries), the slots MAC (the hash map binds into
+/// it), the record bytes, and the prepared fingerprint — so a divergence in any
+/// of them surfaces here and in the mirrored TypeScript / Python twins.
+#[test]
+fn single_item_cohash_hybrid_vector_is_pinned() {
+    run_vector("single-item-cohash-mlkem768x25519.json");
 }

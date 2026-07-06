@@ -64,10 +64,16 @@ pub use resumable::{
     DEFAULT_RESUMABLE_THRESHOLD_BYTES,
 };
 pub use sealed::{
-    encode_sealed_record, publish_sealed, quote_prepared_seal, seal_prepare, seal_prepare_with_rng,
-    sealed_record, submit_sealed, PreparedSeal, PreparedSealItem, PreparedSealJsonError,
-    QuotePreparedSealInput, SealPrepareError, SealPrepareInput, SealPrepareItem, SealedSubmission,
-    SubmitSealedError, SubmitSealedInput, UploadReceipt, PREPARED_SEAL_JSON_VERSION,
+    encode_passphrase_sealed_record, encode_sealed_record, passphrase_seal_prepare,
+    passphrase_seal_prepare_with_rng, passphrase_sealed_record, publish_passphrase_sealed,
+    publish_sealed, quote_prepared_passphrase_seal, quote_prepared_seal, seal_prepare,
+    seal_prepare_with_rng, sealed_record, submit_passphrase_sealed, submit_sealed,
+    PassphraseKdfParams, PassphraseSealPrepareInput, PreparedPassphraseItem,
+    PreparedPassphraseSeal, PreparedSeal, PreparedSealItem, PreparedSealJsonError,
+    PublishPassphraseSealedInput, QuotePreparedPassphraseSealInput, QuotePreparedSealInput,
+    SealPrepareError, SealPrepareInput, SealPrepareItem, SealedSubmission,
+    SubmitPassphraseSealedInput, SubmitSealedError, SubmitSealedInput, UploadReceipt,
+    PREPARED_SEAL_JSON_VERSION,
 };
 pub use transport::{
     ClientResponse, ClientTransport, MultipartField, RequestBody, ReqwestClientTransport,

@@ -59,19 +59,23 @@ use std::collections::BTreeMap;
 use crate::client::http::NamespaceConfig;
 use crate::client::publish::{
     arweave_uri_placeholder, assert_signer, encode_record, enforce_max_usd_micros, hash_content,
-    post_publish, post_quote, quote_is_fresh, refresh_quote_if_stale, upload_blob,
-    PublishHelperError, Signer,
+    parse_supersedes_hex as parse_supersedes_bytes, post_publish, post_quote, quote_is_fresh,
+    refresh_quote_if_stale, resolve_hash_algs, upload_blob, PublishHelperError, Signer,
 };
 use crate::client::types::{
     PublishResponse, PublishSealedInput, QuoteInput, QuoteResponse, SealedKemChoice,
     SupportedHashAlg,
 };
-use crate::estimate::{ItemShape, RecordShape};
+use crate::estimate::{ItemShape, RecordShape, COSE_SIGN1_PATH1_BYTES};
 use crate::hash::sha256;
-use crate::poe_standard::{EncScheme1, EncryptionEnvelope, ItemEntry, PoeRecord, Slot};
+use crate::poe_standard::{
+    encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, PassphraseBlock, PoeRecord,
+    SigEntry, Slot,
+};
 use crate::sealed_poe::{
-    ecies_sealed_poe_wrap_secure, ecies_sealed_poe_wrap_with_rng, Mlkem768X25519Slot, RandomSource,
-    SealedEnvelope, SealedKem, SealedSlots, WrapArgs, X25519Slot, AEAD_CHACHA20_POLY1305_STREAM64K,
+    ecies_sealed_poe_wrap_secure, ecies_sealed_poe_wrap_with_rng, passphrase_sealed_poe_seal,
+    Mlkem768X25519Slot, PassphraseSealArgs, RandomSource, SealedEnvelope, SealedKem, SealedSlots,
+    WrapArgs, X25519Slot, AEAD_CHACHA20_POLY1305_STREAM64K, PASSPHRASE_KDF_ARGON2ID,
 };
 
 /// The version literal of the portable prepared-seal serialization.
@@ -90,7 +94,6 @@ const SLOT_WRAP_LENGTH: usize = 48;
 const SLOT_EPK_LENGTH: usize = 32;
 const SLOT_KEM_CT_LENGTH: usize = 1120;
 const DIGEST_LENGTH: usize = 32;
-const SUPERSEDES_HEX_LENGTH: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -119,6 +122,15 @@ pub enum SealPrepareError {
     /// `supersedes` was not the 64-hex hash of the superseded transaction.
     #[error("INVALID_SUPERSEDES: supersedes must be the 64-hex transaction hash")]
     InvalidSupersedes,
+    /// A storage URI is not a well-formed member of the record's fetch set —
+    /// the same `ar://<43-char txid>` / `ipfs://<CID>` grammar the canonical
+    /// record validator enforces. Validated at assembly so a producer never
+    /// emits a record local validation would reject on its content URIs.
+    #[error("INVALID_URI: {uri} is not a valid ar:// or ipfs:// fetch-set uri")]
+    InvalidUri {
+        /// The rejected URI.
+        uri: String,
+    },
     /// The sealed-PoE wrap or another cryptographic step failed.
     #[error("CRYPTO_FAILURE: {0}")]
     Crypto(String),
@@ -133,6 +145,7 @@ impl SealPrepareError {
             SealPrepareError::InvalidRecipient => "INVALID_RECIPIENT",
             SealPrepareError::UriCountMismatch { .. } => "URI_COUNT_MISMATCH",
             SealPrepareError::InvalidSupersedes => "INVALID_SUPERSEDES",
+            SealPrepareError::InvalidUri { .. } => "INVALID_URI",
             SealPrepareError::Crypto(_) => "CRYPTO_FAILURE",
         }
     }
@@ -222,8 +235,10 @@ pub struct SealPrepareInput<'a> {
     /// The KEM every item's envelope is built under (one KEM for the whole
     /// prepared set — mixing is forbidden). Defaults to the X-Wing hybrid.
     pub kem: Option<SealedKemChoice>,
-    /// The plaintext-bind hash algorithm. Defaults to SHA-256.
-    pub hash_alg: Option<SupportedHashAlg>,
+    /// The plaintext-bind hash algorithms. Empty defaults to a single SHA-256
+    /// entry; several algorithms co-hash each item into a multi-entry `hashes`
+    /// map, bound into the envelope's slots MAC.
+    pub hash_algs: Vec<SupportedHashAlg>,
 }
 
 impl<'a> SealPrepareInput<'a> {
@@ -235,7 +250,7 @@ impl<'a> SealPrepareInput<'a> {
             items,
             recipients,
             kem: None,
-            hash_alg: None,
+            hash_algs: Vec::new(),
         }
     }
 
@@ -246,10 +261,18 @@ impl<'a> SealPrepareInput<'a> {
         self
     }
 
-    /// Select the plaintext-bind hash algorithm.
+    /// Add a plaintext-bind hash algorithm (repeatable: each call co-hashes one
+    /// more algorithm into every item's `hashes` map).
     #[must_use]
     pub fn with_hash_alg(mut self, hash_alg: SupportedHashAlg) -> Self {
-        self.hash_alg = Some(hash_alg);
+        self.hash_algs.push(hash_alg);
+        self
+    }
+
+    /// Set the full plaintext-bind hash-algorithm set (replacing any prior).
+    #[must_use]
+    pub fn with_hash_algs(mut self, hash_algs: Vec<SupportedHashAlg>) -> Self {
+        self.hash_algs = hash_algs;
         self
     }
 }
@@ -963,15 +986,18 @@ fn prepare(
     if input.recipients.iter().any(|r| r.len() != expected_len) {
         return Err(SealPrepareError::InvalidRecipient);
     }
-    let hash_alg = input.hash_alg.unwrap_or(SupportedHashAlg::Sha2_256);
+    let hash_algs = resolve_hash_algs(None, &input.hash_algs);
 
     let mut items = Vec::with_capacity(input.items.len());
     for item in &input.items {
-        let digest = hash_content(item.content, hash_alg);
-        // The item's hash claim is an input to the wrap: its digest is bound
+        // The item's hash claim is an input to the wrap: every digest is bound
         // into the slot-set MAC, so the envelope commits to exactly the
-        // `hashes` map this record will carry.
-        let hashes: BTreeMap<String, Vec<u8>> = [(hash_alg.as_str().to_string(), digest)].into();
+        // `hashes` map this record will carry. A single algorithm produces the
+        // same one-entry map (and identical bytes) as before co-hashing.
+        let hashes: BTreeMap<String, Vec<u8>> = hash_algs
+            .iter()
+            .map(|alg| (alg.as_str().to_string(), hash_content(item.content, *alg)))
+            .collect();
         let args = WrapArgs {
             plaintext: item.content,
             recipient_public_keys: &input.recipients,
@@ -1027,6 +1053,7 @@ pub fn sealed_record(
             got: uris.len(),
         });
     }
+    validate_fetch_set_uris(uris)?;
     let supersedes = supersedes.map(parse_supersedes_hex).transpose()?;
     let items = prepared
         .items
@@ -1048,6 +1075,21 @@ pub fn sealed_record(
         supersedes,
         ..PoeRecord::default()
     })
+}
+
+/// Reject any storage URI that is not a well-formed fetch-set member before it
+/// is embedded as a record URI. This is the one seam every sealed URI — a fresh
+/// gateway upload, a resumed receipt, or an air-gapped caller's out-of-band
+/// URI — flows through on its way into the record, and it enforces the exact
+/// grammar the canonical validator uses, so no assembled record can carry a URI
+/// a downstream verifier would reject.
+fn validate_fetch_set_uris(uris: &[String]) -> Result<(), SealPrepareError> {
+    for uri in uris {
+        if !crate::poe_standard::is_fetch_set_uri(uri) {
+            return Err(SealPrepareError::InvalidUri { uri: uri.clone() });
+        }
+    }
+    Ok(())
 }
 
 /// Canonical-bytes twin of [`sealed_record`]: assemble the record and encode
@@ -1105,12 +1147,9 @@ fn build_envelope(env: &SealedEnvelope) -> EncryptionEnvelope {
 }
 
 /// Parse a supersedes value into the 32-byte transaction hash the record
-/// carries.
+/// carries, mapping a malformed value to [`SealPrepareError::InvalidSupersedes`].
 fn parse_supersedes_hex(value: &str) -> Result<Vec<u8>, SealPrepareError> {
-    if value.len() != SUPERSEDES_HEX_LENGTH {
-        return Err(SealPrepareError::InvalidSupersedes);
-    }
-    hex::decode(value).map_err(|_| SealPrepareError::InvalidSupersedes)
+    parse_supersedes_bytes(value).ok_or(SealPrepareError::InvalidSupersedes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,8 +1335,12 @@ pub fn submit_sealed(
 
 /// Validate resume receipts against the prepared material, keyed by item
 /// index. Every field must match — an unknown `item_id`, a digest or byte
-/// count that differs from the prepared ciphertext, an empty URI, or a
-/// duplicate receipt is rejected outright rather than skipped.
+/// count that differs from the prepared ciphertext, a URI that is not a valid
+/// Arweave `ar://<43-char txid>` (a sealed ciphertext is always stored on
+/// Arweave, so the receipt URI is fixed-width — this both rejects a
+/// hand-crafted URI that would fail canonical validation and keeps the
+/// pre-upload exact-size quote exact), or a duplicate receipt is rejected
+/// outright rather than skipped.
 fn validate_receipts(
     prepared: &PreparedSeal,
     uploaded: &[UploadReceipt],
@@ -1330,10 +1373,10 @@ fn validate_receipts(
                 item.ciphertext.len()
             )));
         }
-        if receipt.uri.is_empty() {
+        if !crate::poe_standard::is_arweave_tx_uri(&receipt.uri) {
             return Err(invalid(format!(
-                "receipt for {} carries an empty uri",
-                receipt.item_id
+                "receipt for {} carries {:?}, not a valid Arweave ar://<43-char txid> uri",
+                receipt.item_id, receipt.uri
             )));
         }
         if by_index.insert(index, receipt.clone()).is_some() {
@@ -1365,7 +1408,7 @@ pub fn publish_sealed(
 ) -> Result<SealedSubmission, SubmitSealedError> {
     let mut prepare_input = SealPrepareInput::new(input.items.clone(), input.recipients.clone());
     prepare_input.kem = input.kem;
-    prepare_input.hash_alg = input.hash_alg;
+    prepare_input.hash_algs = input.hash_algs.clone();
     let prepared = seal_prepare(&prepare_input).map_err(|e| SubmitSealedError {
         uploads: Vec::new(),
         source: e.into(),
@@ -1378,6 +1421,882 @@ pub fn publish_sealed(
     submit_input.idempotency_key = input.idempotency_key.clone();
     submit_input.chunk_bytes = input.chunk_bytes;
     submit_sealed(config, &submit_input)
+}
+
+// ===========================================================================
+// Passphrase sealed publishing (the shared-secret key path)
+// ===========================================================================
+//
+// A passphrase seal delivers the content key through an Argon2id-stretched
+// passphrase instead of per-recipient KEM slots, so its envelope carries a
+// `passphrase` block (`{alg, salt, params}`) and no `slots` / `slots_mac` /
+// `kem`; the key commitment lives inside the ciphertext blob. The two-phase
+// shape mirrors the recipient path exactly — a pure offline
+// [`passphrase_seal_prepare`], a [`quote_prepared_passphrase_seal`] price
+// preview, and an online [`submit_passphrase_sealed`] with resumable
+// [`UploadReceipt`]s — so a caller prepares and publishes a passphrase-sealed
+// record the same way it does a recipient-sealed one.
+
+/// The 16-byte Argon2id salt drawn per passphrase envelope — the registry
+/// floor, and the product default. A fresh salt per envelope is the sole
+/// cross-record separator for a reused passphrase.
+const PASSPHRASE_SALT_BYTES: usize = 16;
+/// The 24-byte content nonce drawn per passphrase envelope.
+const PASSPHRASE_NONCE_BYTES: usize = 24;
+/// The prefix of the deterministic per-item passphrase upload idempotency key.
+const PASSPHRASE_UPLOAD_KEY_PREFIX: &str = "pwseal1-";
+/// The domain tag the passphrase-seal fingerprint is computed over.
+const PASSPHRASE_FINGERPRINT_DOMAIN: &[u8] = b"prepared_passphrase_seal_v1";
+
+/// The Argon2id cost parameters a passphrase seal is built under.
+///
+/// The default is the product's producer default: the registry floors for
+/// memory (`m = 65536` KiB) and iterations (`t = 3`) plus the RFC 9106 §4
+/// recommended parallelism (`p = 4`). Every SDK uses the same default so a
+/// CLI-sealed passphrase record and a web-sealed one share work factors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassphraseKdfParams {
+    /// Argon2id memory cost in KiB (`>= 65536`).
+    pub m: u64,
+    /// Argon2id iteration count (`>= 3`).
+    pub t: u64,
+    /// Argon2id parallelism (`>= 1`).
+    pub p: u64,
+}
+
+impl Default for PassphraseKdfParams {
+    fn default() -> Self {
+        Self {
+            m: 65536,
+            t: 3,
+            p: 4,
+        }
+    }
+}
+
+/// Input to [`passphrase_seal_prepare`].
+#[non_exhaustive]
+pub struct PassphraseSealPrepareInput<'a> {
+    /// The plaintext items to seal (1..=N). Every item is sealed under the same
+    /// passphrase; the published record carries one content item per input item.
+    pub items: Vec<SealPrepareItem<'a>>,
+    /// The shared passphrase. Normalized under the pinned profile before the KDF.
+    pub passphrase: String,
+    /// The plaintext-bind hash algorithms. Empty defaults to a single SHA-256
+    /// entry; several algorithms co-hash each item into a multi-entry `hashes`
+    /// map, bound into the in-ciphertext key commitment.
+    pub hash_algs: Vec<SupportedHashAlg>,
+    /// The Argon2id cost parameters (defaults to [`PassphraseKdfParams::default`]).
+    pub params: PassphraseKdfParams,
+}
+
+impl<'a> PassphraseSealPrepareInput<'a> {
+    /// Construct the input over the items and shared passphrase; every option
+    /// keeps its default until set.
+    #[must_use]
+    pub fn new(items: Vec<SealPrepareItem<'a>>, passphrase: impl Into<String>) -> Self {
+        Self {
+            items,
+            passphrase: passphrase.into(),
+            hash_algs: Vec::new(),
+            params: PassphraseKdfParams::default(),
+        }
+    }
+
+    /// Add a plaintext-bind hash algorithm (repeatable: each call co-hashes one
+    /// more algorithm into every item's `hashes` map).
+    #[must_use]
+    pub fn with_hash_alg(mut self, hash_alg: SupportedHashAlg) -> Self {
+        self.hash_algs.push(hash_alg);
+        self
+    }
+
+    /// Set the full plaintext-bind hash-algorithm set (replacing any prior).
+    #[must_use]
+    pub fn with_hash_algs(mut self, hash_algs: Vec<SupportedHashAlg>) -> Self {
+        self.hash_algs = hash_algs;
+        self
+    }
+
+    /// Set the Argon2id cost parameters.
+    #[must_use]
+    pub fn with_params(mut self, params: PassphraseKdfParams) -> Self {
+        self.params = params;
+        self
+    }
+}
+
+/// One prepared passphrase item: the sealed form of one plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPassphraseItem {
+    /// Lowercase-hex SHA-256 of the ciphertext — the item's stable identity.
+    item_id: String,
+    /// The `commitment(32) || STREAM` ciphertext blob destined for storage.
+    ciphertext: Vec<u8>,
+    /// The item's content-hash map (algorithm identifier → digest bytes).
+    hashes: BTreeMap<String, Vec<u8>>,
+    /// The per-item Argon2id salt carried in the on-chain `passphrase` block.
+    salt: Vec<u8>,
+    /// The per-item 24-byte content nonce.
+    nonce: Vec<u8>,
+    /// The Argon2id cost parameters carried in the `passphrase` block.
+    params: PassphraseKdfParams,
+}
+
+impl PreparedPassphraseItem {
+    /// The item's stable identity: lowercase-hex SHA-256 of its ciphertext.
+    #[must_use]
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    /// The ciphertext blob destined for off-chain storage.
+    #[must_use]
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+
+    /// The item's content-hash map (algorithm identifier → digest bytes).
+    #[must_use]
+    pub fn hashes(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.hashes
+    }
+}
+
+/// The phase-1 artifact of a passphrase seal: every item sealed, nothing
+/// uploaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPassphraseSeal {
+    /// The prepared items, in input order.
+    items: Vec<PreparedPassphraseItem>,
+    /// Lowercase-hex SHA-256 fingerprint over the prepared items' identities.
+    prepared_sha256: String,
+}
+
+impl PreparedPassphraseSeal {
+    /// The prepared items, in input order.
+    #[must_use]
+    pub fn items(&self) -> &[PreparedPassphraseItem] {
+        &self.items
+    }
+
+    /// The lowercase-hex SHA-256 fingerprint over the prepared items — a stable
+    /// identity for the whole prepared set that seeds the upload keys.
+    #[must_use]
+    pub fn prepared_sha256(&self) -> &str {
+        &self.prepared_sha256
+    }
+
+    /// The deterministic idempotency key for the item's ciphertext upload:
+    /// `"pwseal1-" + prepared_sha256[..32] + "-" + item_index`. Deriving the key
+    /// from the artifact (not from upload-time randomness) lets a crash-and-retry
+    /// replay the original upload instead of paying for a second one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `item_index` is out of range for [`items`](Self::items).
+    #[must_use]
+    pub fn upload_idempotency_key(&self, item_index: usize) -> String {
+        assert!(
+            item_index < self.items.len(),
+            "item_index {item_index} out of range for {} prepared item(s)",
+            self.items.len()
+        );
+        format!(
+            "{PASSPHRASE_UPLOAD_KEY_PREFIX}{}-{item_index}",
+            &self.prepared_sha256[..UPLOAD_KEY_FINGERPRINT_CHARS]
+        )
+    }
+}
+
+/// Input to [`quote_prepared_passphrase_seal`].
+#[non_exhaustive]
+pub struct QuotePreparedPassphraseSealInput<'a> {
+    /// The prepared passphrase seal to price.
+    pub prepared: &'a PreparedPassphraseSeal,
+    /// The record-level signer the eventual submit will use, when any. Only its
+    /// presence affects the price.
+    pub signer: Option<&'a dyn Signer>,
+    /// The 64-hex transaction hash the eventual record will supersede, when any.
+    pub supersedes: Option<String>,
+}
+
+impl<'a> QuotePreparedPassphraseSealInput<'a> {
+    /// Construct the input over the prepared seal.
+    #[must_use]
+    pub fn new(prepared: &'a PreparedPassphraseSeal) -> Self {
+        Self {
+            prepared,
+            signer: None,
+            supersedes: None,
+        }
+    }
+
+    /// Price for a record carrying a signature from this signer.
+    #[must_use]
+    pub fn with_signer(mut self, signer: &'a dyn Signer) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Price for a record carrying a `supersedes` link.
+    #[must_use]
+    pub fn with_supersedes(mut self, supersedes: impl Into<String>) -> Self {
+        self.supersedes = Some(supersedes.into());
+        self
+    }
+}
+
+/// Input to [`submit_passphrase_sealed`].
+#[non_exhaustive]
+pub struct SubmitPassphraseSealedInput<'a> {
+    /// The prepared passphrase seal to submit.
+    pub prepared: &'a PreparedPassphraseSeal,
+    /// The optional record-level signer.
+    pub signer: Option<&'a dyn Signer>,
+    /// Refuse to publish when the quoted price exceeds this many USD micro-cents
+    /// (enforced against the initial and any refreshed quote).
+    pub max_usd_micros: Option<u64>,
+    /// An optional prior price preview (from [`quote_prepared_passphrase_seal`]);
+    /// a still-fresh preview is consumed as the price lock, a stale one replaced.
+    pub quote: Option<&'a QuoteResponse>,
+    /// The 64-hex transaction hash of the record this one supersedes.
+    pub supersedes: Option<String>,
+    /// Optional idempotency key for the publish call.
+    pub idempotency_key: Option<String>,
+    /// The intended chunk size in bytes for the ciphertext uploads. `None` uses
+    /// the resumable helper's default; the server's `max_chunk_bytes` clamps it.
+    pub chunk_bytes: Option<u64>,
+    /// Receipts from a previous attempt's completed uploads; a validated
+    /// receipt's item skips the upload.
+    pub uploaded: Vec<UploadReceipt>,
+}
+
+impl<'a> SubmitPassphraseSealedInput<'a> {
+    /// Construct the input over the prepared seal; every option keeps its
+    /// default until set.
+    #[must_use]
+    pub fn new(prepared: &'a PreparedPassphraseSeal) -> Self {
+        Self {
+            prepared,
+            signer: None,
+            max_usd_micros: None,
+            quote: None,
+            supersedes: None,
+            idempotency_key: None,
+            chunk_bytes: None,
+            uploaded: Vec::new(),
+        }
+    }
+
+    /// Sign the record with this signer.
+    #[must_use]
+    pub fn with_signer(mut self, signer: &'a dyn Signer) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Set the price cap in USD micro-cents.
+    #[must_use]
+    pub fn with_max_usd_micros(mut self, max_usd_micros: u64) -> Self {
+        self.max_usd_micros = Some(max_usd_micros);
+        self
+    }
+
+    /// Consume a prior price preview when it is still fresh.
+    #[must_use]
+    pub fn with_quote(mut self, quote: &'a QuoteResponse) -> Self {
+        self.quote = Some(quote);
+        self
+    }
+
+    /// Mark the record as superseding an earlier transaction.
+    #[must_use]
+    pub fn with_supersedes(mut self, supersedes: impl Into<String>) -> Self {
+        self.supersedes = Some(supersedes.into());
+        self
+    }
+
+    /// Set the publish idempotency key.
+    #[must_use]
+    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+
+    /// Set the intended upload chunk size in bytes.
+    #[must_use]
+    pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Self {
+        self.chunk_bytes = Some(chunk_bytes);
+        self
+    }
+
+    /// Resume from a previous attempt's upload receipts.
+    #[must_use]
+    pub fn with_uploaded(mut self, uploaded: Vec<UploadReceipt>) -> Self {
+        self.uploaded = uploaded;
+        self
+    }
+}
+
+/// Input to [`publish_passphrase_sealed`] — the one-shot passphrase publish
+/// ([`passphrase_seal_prepare`] + [`submit_passphrase_sealed`] in one call).
+#[non_exhaustive]
+pub struct PublishPassphraseSealedInput<'a> {
+    /// The plaintext items to seal (1..=N).
+    pub items: Vec<SealPrepareItem<'a>>,
+    /// The shared passphrase.
+    pub passphrase: String,
+    /// The plaintext-bind hash algorithms (empty defaults to a single SHA-256).
+    pub hash_algs: Vec<SupportedHashAlg>,
+    /// The Argon2id cost parameters (defaults to [`PassphraseKdfParams::default`]).
+    pub params: PassphraseKdfParams,
+    /// The optional record-level signer.
+    pub signer: Option<&'a dyn Signer>,
+    /// Refuse to publish when the quoted price exceeds this many USD micro-cents.
+    pub max_usd_micros: Option<u64>,
+    /// The 64-hex transaction hash of the record this one supersedes.
+    pub supersedes: Option<String>,
+    /// Optional idempotency key for the publish call.
+    pub idempotency_key: Option<String>,
+    /// The intended chunk size in bytes for the ciphertext uploads.
+    pub chunk_bytes: Option<u64>,
+}
+
+impl<'a> PublishPassphraseSealedInput<'a> {
+    /// Construct the input over the items and shared passphrase; every option
+    /// keeps its default until set.
+    #[must_use]
+    pub fn new(items: Vec<SealPrepareItem<'a>>, passphrase: impl Into<String>) -> Self {
+        Self {
+            items,
+            passphrase: passphrase.into(),
+            hash_algs: Vec::new(),
+            params: PassphraseKdfParams::default(),
+            signer: None,
+            max_usd_micros: None,
+            supersedes: None,
+            idempotency_key: None,
+            chunk_bytes: None,
+        }
+    }
+
+    /// Add a plaintext-bind hash algorithm (repeatable).
+    #[must_use]
+    pub fn with_hash_alg(mut self, hash_alg: SupportedHashAlg) -> Self {
+        self.hash_algs.push(hash_alg);
+        self
+    }
+
+    /// Set the full plaintext-bind hash-algorithm set (replacing any prior).
+    #[must_use]
+    pub fn with_hash_algs(mut self, hash_algs: Vec<SupportedHashAlg>) -> Self {
+        self.hash_algs = hash_algs;
+        self
+    }
+
+    /// Set the Argon2id cost parameters.
+    #[must_use]
+    pub fn with_params(mut self, params: PassphraseKdfParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// Sign the record with this signer.
+    #[must_use]
+    pub fn with_signer(mut self, signer: &'a dyn Signer) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Set the price cap in USD micro-cents.
+    #[must_use]
+    pub fn with_max_usd_micros(mut self, max_usd_micros: u64) -> Self {
+        self.max_usd_micros = Some(max_usd_micros);
+        self
+    }
+
+    /// Mark the record as superseding an earlier transaction.
+    #[must_use]
+    pub fn with_supersedes(mut self, supersedes: impl Into<String>) -> Self {
+        self.supersedes = Some(supersedes.into());
+        self
+    }
+
+    /// Set the publish idempotency key.
+    #[must_use]
+    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+
+    /// Set the intended upload chunk size in bytes.
+    #[must_use]
+    pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Self {
+        self.chunk_bytes = Some(chunk_bytes);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 — passphrase_seal_prepare
+// ---------------------------------------------------------------------------
+
+/// Seal every item under the shared passphrase, drawing every salt and nonce
+/// from the operating-system CSPRNG. Pure and offline: no I/O, no network.
+///
+/// # Errors
+///
+/// Returns [`SealPrepareError`] when the input carries no items or the
+/// cryptographic seal fails (a passphrase that normalizes to the empty string,
+/// below-floor Argon2id parameters, or an unavailable OS CSPRNG).
+pub fn passphrase_seal_prepare(
+    input: &PassphraseSealPrepareInput<'_>,
+) -> Result<PreparedPassphraseSeal, SealPrepareError> {
+    prepare_passphrase(input, None)
+}
+
+/// Deterministic twin of [`passphrase_seal_prepare`] for known-answer tests:
+/// every salt and nonce is drawn from the caller-supplied `rng`, in item order
+/// (salt before nonce per item).
+///
+/// # Security
+///
+/// `rng` carries the salt/nonce separation guarantee — a weak source yields
+/// predictable salts with no error. Production code calls
+/// [`passphrase_seal_prepare`].
+///
+/// # Errors
+///
+/// Returns the same [`SealPrepareError`] cases as [`passphrase_seal_prepare`].
+pub fn passphrase_seal_prepare_with_rng(
+    input: &PassphraseSealPrepareInput<'_>,
+    rng: RandomSource<'_>,
+) -> Result<PreparedPassphraseSeal, SealPrepareError> {
+    prepare_passphrase(input, Some(rng))
+}
+
+/// Fill `buf` from the supplied RNG, or the OS CSPRNG when none is given.
+fn draw_random(rng: &mut Option<RandomSource<'_>>, buf: &mut [u8]) -> Result<(), SealPrepareError> {
+    match rng.as_mut() {
+        Some(fill) => {
+            let f: &mut dyn FnMut(&mut [u8]) = &mut **fill;
+            f(buf);
+            Ok(())
+        }
+        None => getrandom::fill(buf).map_err(|e| {
+            SealPrepareError::Crypto(format!("operating-system CSPRNG is unavailable: {e}"))
+        }),
+    }
+}
+
+/// The shared passphrase-prepare path: `rng: None` sources secrets from the OS
+/// CSPRNG.
+fn prepare_passphrase(
+    input: &PassphraseSealPrepareInput<'_>,
+    mut rng: Option<RandomSource<'_>>,
+) -> Result<PreparedPassphraseSeal, SealPrepareError> {
+    if input.items.is_empty() {
+        return Err(SealPrepareError::NoItems);
+    }
+    let hash_algs = resolve_hash_algs(None, &input.hash_algs);
+    let params = input.params;
+
+    let mut items = Vec::with_capacity(input.items.len());
+    for item in &input.items {
+        let mut salt = vec![0u8; PASSPHRASE_SALT_BYTES];
+        let mut nonce = vec![0u8; PASSPHRASE_NONCE_BYTES];
+        draw_random(&mut rng, &mut salt)?;
+        draw_random(&mut rng, &mut nonce)?;
+        // Every digest is bound into the in-ciphertext key commitment, so the
+        // envelope commits to exactly the `hashes` map this record will carry.
+        let hashes: BTreeMap<String, Vec<u8>> = hash_algs
+            .iter()
+            .map(|alg| (alg.as_str().to_string(), hash_content(item.content, *alg)))
+            .collect();
+        let blob = passphrase_sealed_poe_seal(PassphraseSealArgs {
+            plaintext: item.content,
+            passphrase: &input.passphrase,
+            salt: &salt,
+            m: params.m,
+            t: params.t,
+            p: params.p,
+            nonce: &nonce,
+            hashes: &hashes,
+        })
+        .map_err(|e| SealPrepareError::Crypto(e.to_string()))?;
+        items.push(PreparedPassphraseItem {
+            item_id: hex::encode(sha256(&blob)),
+            ciphertext: blob,
+            hashes,
+            salt,
+            nonce,
+            params,
+        });
+    }
+
+    let prepared_sha256 = passphrase_fingerprint(&items);
+    Ok(PreparedPassphraseSeal {
+        items,
+        prepared_sha256,
+    })
+}
+
+/// The lowercase-hex SHA-256 fingerprint over the prepared items: the domain
+/// tag followed by each item's `item_id` in order. Each ciphertext (and thus
+/// its `item_id`) already binds the passphrase, salt, params, nonce, and
+/// hashes, so this is a complete content fingerprint of the prepared set.
+fn passphrase_fingerprint(items: &[PreparedPassphraseItem]) -> String {
+    let mut buf = Vec::with_capacity(PASSPHRASE_FINGERPRINT_DOMAIN.len() + items.len() * 64);
+    buf.extend_from_slice(PASSPHRASE_FINGERPRINT_DOMAIN);
+    for item in items {
+        buf.extend_from_slice(item.item_id.as_bytes());
+    }
+    hex::encode(sha256(&buf))
+}
+
+// ---------------------------------------------------------------------------
+// Pure assembly seams
+// ---------------------------------------------------------------------------
+
+/// Assemble the Label 309 record from prepared passphrase material and the
+/// uploaded storage URIs.
+///
+/// `uris` must carry exactly one storage URI per prepared item, in item order.
+/// `supersedes` is the 64-hex hash of the transaction this record replaces.
+///
+/// # Errors
+///
+/// Returns [`SealPrepareError::UriCountMismatch`] on a wrong URI count and
+/// [`SealPrepareError::InvalidSupersedes`] on a malformed supersedes hash.
+pub fn passphrase_sealed_record(
+    prepared: &PreparedPassphraseSeal,
+    uris: &[String],
+    supersedes: Option<&str>,
+) -> Result<PoeRecord, SealPrepareError> {
+    if uris.len() != prepared.items.len() {
+        return Err(SealPrepareError::UriCountMismatch {
+            expected: prepared.items.len(),
+            got: uris.len(),
+        });
+    }
+    validate_fetch_set_uris(uris)?;
+    let supersedes = supersedes.map(parse_supersedes_hex).transpose()?;
+    let items = prepared
+        .items
+        .iter()
+        .zip(uris)
+        .map(|(item, uri)| ItemEntry {
+            hashes: item
+                .hashes
+                .iter()
+                .map(|(alg, digest)| (alg.clone(), digest.clone()))
+                .collect(),
+            uris: Some(vec![uri.clone()]),
+            enc: Some(EncryptionEnvelope::Scheme1(EncScheme1 {
+                scheme: 1,
+                aead: AEAD_CHACHA20_POLY1305_STREAM64K.to_string(),
+                nonce: item.nonce.clone(),
+                kem: None,
+                slots: None,
+                slots_mac: None,
+                passphrase: Some(PassphraseBlock {
+                    alg: PASSPHRASE_KDF_ARGON2ID.to_string(),
+                    salt: item.salt.clone(),
+                    params: vec![
+                        ("m".to_string(), item.params.m),
+                        ("t".to_string(), item.params.t),
+                        ("p".to_string(), item.params.p),
+                    ],
+                }),
+            })),
+        })
+        .collect();
+    Ok(PoeRecord {
+        v: 1,
+        items: Some(items),
+        supersedes,
+        ..PoeRecord::default()
+    })
+}
+
+/// Canonical-bytes twin of [`passphrase_sealed_record`]: assemble and encode
+/// the record, attaching a path-1 COSE_Sign1 first when a signer is supplied.
+///
+/// # Errors
+///
+/// Returns [`PublishHelperError`] on an assembly, signer, or encoding failure.
+pub fn encode_passphrase_sealed_record(
+    prepared: &PreparedPassphraseSeal,
+    uris: &[String],
+    supersedes: Option<&str>,
+    signer: Option<&dyn Signer>,
+) -> Result<Vec<u8>, PublishHelperError> {
+    if let Some(signer) = signer {
+        assert_signer(signer)?;
+    }
+    let record = passphrase_sealed_record(prepared, uris, supersedes)?;
+    encode_record(&record, signer)
+}
+
+/// The byte counts a prepared passphrase seal is priced against.
+///
+/// Unlike the recipient path (whose slot count feeds a size estimate), a
+/// passphrase envelope is fixed-shape, so the record side is measured exactly:
+/// assemble the record over fixed-width `ar://` URI placeholders — plus a
+/// fixed-width path-1 signature placeholder when signed — and canonically
+/// encode it. A real `ar://` URI and a real path-1 COSE_Sign1 are both
+/// fixed-width, so the measured length is the exact published `record_bytes`.
+fn passphrase_quote_input(
+    prepared: &PreparedPassphraseSeal,
+    signed: bool,
+    supersedes: Option<&str>,
+) -> Result<QuoteInput, SealPrepareError> {
+    let placeholders: Vec<String> = prepared
+        .items
+        .iter()
+        .map(|_| arweave_uri_placeholder())
+        .collect();
+    let mut record = passphrase_sealed_record(prepared, &placeholders, supersedes)?;
+    if signed {
+        record.sigs = Some(vec![SigEntry {
+            cose_sign1: vec![0u8; COSE_SIGN1_PATH1_BYTES as usize],
+            cose_key: None,
+        }]);
+    }
+    let record_bytes = encode_poe_record(&record)
+        .map(|bytes| bytes.len() as u64)
+        .expect("a placeholder passphrase record always encodes");
+    Ok(QuoteInput {
+        record_bytes,
+        recipient_count: 0,
+        file_bytes_total: prepared
+            .items
+            .iter()
+            .map(|item| item.ciphertext.len() as u64)
+            .sum(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Quoting
+// ---------------------------------------------------------------------------
+
+/// Price a prepared passphrase seal without uploading anything — the preview
+/// UIs show before the user commits to storage.
+///
+/// # Errors
+///
+/// Returns [`PublishHelperError`] on a signer-shape, supersedes, or HTTP failure.
+pub fn quote_prepared_passphrase_seal(
+    config: &NamespaceConfig<'_>,
+    input: &QuotePreparedPassphraseSealInput<'_>,
+) -> Result<QuoteResponse, PublishHelperError> {
+    if let Some(signer) = input.signer {
+        assert_signer(signer)?;
+    }
+    let quote_input = passphrase_quote_input(
+        input.prepared,
+        input.signer.is_some(),
+        input.supersedes.as_deref(),
+    )?;
+    Ok(post_quote(config, &quote_input)?)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 — submit_passphrase_sealed
+// ---------------------------------------------------------------------------
+
+/// Submit a prepared passphrase seal: quote → price-cap check → per-item
+/// ciphertext upload (skipping items covered by validated receipts) → quote
+/// refresh if an upload outlived the price lock → encode (optionally sign) →
+/// publish.
+///
+/// # Errors
+///
+/// Returns [`SubmitSealedError`]; a failure after any upload completed carries
+/// the finished receipts for resume via [`SubmitPassphraseSealedInput::uploaded`].
+pub fn submit_passphrase_sealed(
+    config: &NamespaceConfig<'_>,
+    input: &SubmitPassphraseSealedInput<'_>,
+) -> Result<SealedSubmission, SubmitSealedError> {
+    let fail_early = |source: PublishHelperError| SubmitSealedError {
+        uploads: Vec::new(),
+        source,
+    };
+
+    // Everything that can be validated without the network fails before the
+    // quote is spent: the signer shape, the supersedes format, the receipts.
+    if let Some(signer) = input.signer {
+        assert_signer(signer).map_err(|e| fail_early(e.into()))?;
+    }
+    if let Some(supersedes) = input.supersedes.as_deref() {
+        parse_supersedes_hex(supersedes).map_err(|e| fail_early(e.into()))?;
+    }
+    let mut resumed =
+        validate_passphrase_receipts(input.prepared, &input.uploaded).map_err(fail_early)?;
+
+    let carry = |receipts: Vec<UploadReceipt>, source: PublishHelperError| SubmitSealedError {
+        uploads: receipts,
+        source,
+    };
+    let resumed_receipts =
+        |resumed: &BTreeMap<usize, UploadReceipt>| resumed.values().cloned().collect::<Vec<_>>();
+
+    let quote_input = passphrase_quote_input(
+        input.prepared,
+        input.signer.is_some(),
+        input.supersedes.as_deref(),
+    )
+    .map_err(|e| fail_early(e.into()))?;
+    let quote = match input.quote {
+        Some(preview) if quote_is_fresh(preview) => preview.clone(),
+        _ => post_quote(config, &quote_input)
+            .map_err(|e| carry(resumed_receipts(&resumed), e.into()))?,
+    };
+    enforce_max_usd_micros(input.max_usd_micros, &quote)
+        .map_err(|e| carry(resumed_receipts(&resumed), e))?;
+
+    let mut uploads: Vec<UploadReceipt> = Vec::with_capacity(input.prepared.items.len());
+    for (index, item) in input.prepared.items.iter().enumerate() {
+        if let Some(receipt) = resumed.remove(&index) {
+            uploads.push(receipt);
+            continue;
+        }
+        let key = input.prepared.upload_idempotency_key(index);
+        match upload_blob(
+            config,
+            item.ciphertext.clone(),
+            input.chunk_bytes,
+            Some(&key),
+        ) {
+            Ok(uri) => uploads.push(UploadReceipt {
+                item_id: item.item_id.clone(),
+                uri,
+                ciphertext_sha256: sha256(&item.ciphertext),
+                bytes: item.ciphertext.len() as u64,
+            }),
+            Err(source) => {
+                uploads.extend(resumed.into_values());
+                return Err(carry(uploads, source));
+            }
+        }
+    }
+
+    let quote = refresh_quote_if_stale(config, quote, &quote_input, input.max_usd_micros)
+        .map_err(|e| carry(uploads.clone(), e))?;
+
+    let uris: Vec<String> = uploads.iter().map(|r| r.uri.clone()).collect();
+    let record_bytes = encode_passphrase_sealed_record(
+        input.prepared,
+        &uris,
+        input.supersedes.as_deref(),
+        input.signer,
+    )
+    .map_err(|e| carry(uploads.clone(), e))?;
+    let response = post_publish(
+        config,
+        &record_bytes,
+        &quote.quote_id,
+        input.idempotency_key.as_deref(),
+    )
+    .map_err(|e| carry(uploads.clone(), e))?;
+
+    Ok(SealedSubmission {
+        response,
+        record_bytes,
+        uris,
+        uploads,
+        quote,
+    })
+}
+
+/// Validate resume receipts against the prepared passphrase material, keyed by
+/// item index. Every field must match — an unknown `item_id`, a digest or byte
+/// count that differs from the prepared ciphertext, a URI that is not a valid
+/// Arweave `ar://<43-char txid>` (a sealed ciphertext is always stored on
+/// Arweave, so the receipt URI is fixed-width — this both rejects a
+/// hand-crafted URI that would fail canonical validation and keeps the
+/// pre-upload exact-size quote exact), or a duplicate receipt is rejected
+/// outright rather than skipped.
+fn validate_passphrase_receipts(
+    prepared: &PreparedPassphraseSeal,
+    uploaded: &[UploadReceipt],
+) -> Result<BTreeMap<usize, UploadReceipt>, PublishHelperError> {
+    let mut by_index = BTreeMap::new();
+    for receipt in uploaded {
+        let invalid = |detail: String| PublishHelperError::InvalidUploadReceipt { detail };
+        let Some(index) = prepared
+            .items
+            .iter()
+            .position(|item| item.item_id == receipt.item_id)
+        else {
+            return Err(invalid(format!(
+                "item_id {} does not belong to the prepared passphrase seal",
+                receipt.item_id
+            )));
+        };
+        let item = &prepared.items[index];
+        if receipt.ciphertext_sha256 != sha256(&item.ciphertext) {
+            return Err(invalid(format!(
+                "receipt for {} has a ciphertext_sha256 that does not match the prepared ciphertext",
+                receipt.item_id
+            )));
+        }
+        if receipt.bytes != item.ciphertext.len() as u64 {
+            return Err(invalid(format!(
+                "receipt for {} declares {} byte(s), prepared ciphertext is {}",
+                receipt.item_id,
+                receipt.bytes,
+                item.ciphertext.len()
+            )));
+        }
+        if !crate::poe_standard::is_arweave_tx_uri(&receipt.uri) {
+            return Err(invalid(format!(
+                "receipt for {} carries {:?}, not a valid Arweave ar://<43-char txid> uri",
+                receipt.item_id, receipt.uri
+            )));
+        }
+        if by_index.insert(index, receipt.clone()).is_some() {
+            return Err(invalid(format!(
+                "duplicate receipt for {}",
+                receipt.item_id
+            )));
+        }
+    }
+    Ok(by_index)
+}
+
+// ---------------------------------------------------------------------------
+// One-shot wrapper
+// ---------------------------------------------------------------------------
+
+/// One-shot passphrase publish: [`passphrase_seal_prepare`] followed by
+/// [`submit_passphrase_sealed`].
+///
+/// # Errors
+///
+/// Returns [`SubmitSealedError`]; see [`submit_passphrase_sealed`].
+pub fn publish_passphrase_sealed(
+    config: &NamespaceConfig<'_>,
+    input: &PublishPassphraseSealedInput<'_>,
+) -> Result<SealedSubmission, SubmitSealedError> {
+    let mut prepare_input =
+        PassphraseSealPrepareInput::new(input.items.clone(), input.passphrase.clone());
+    prepare_input.hash_algs = input.hash_algs.clone();
+    prepare_input.params = input.params;
+    let prepared = passphrase_seal_prepare(&prepare_input).map_err(|e| SubmitSealedError {
+        uploads: Vec::new(),
+        source: e.into(),
+    })?;
+
+    let mut submit_input = SubmitPassphraseSealedInput::new(&prepared);
+    submit_input.signer = input.signer;
+    submit_input.max_usd_micros = input.max_usd_micros;
+    submit_input.supersedes = input.supersedes.clone();
+    submit_input.idempotency_key = input.idempotency_key.clone();
+    submit_input.chunk_bytes = input.chunk_bytes;
+    submit_passphrase_sealed(config, &submit_input)
 }
 
 // ---------------------------------------------------------------------------

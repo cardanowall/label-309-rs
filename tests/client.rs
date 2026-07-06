@@ -17,14 +17,17 @@ mod common;
 use std::sync::Mutex;
 
 use cardanowall::client::{
-    parse_http_error, seal_prepare_with_rng, AccountBalance, ClientError, ClientResponse,
-    ClientTransport, HttpErrorKind, InvalidClientConfigError, Label309Client, Label309ClientConfig,
-    Label309HttpError, MerkleLeaf, ParseHttpErrorArgs, PreparedSeal, PublishBatchEntry,
-    PublishBatchInput, PublishBatchResultEntry, PublishContentInput, PublishInput,
-    PublishMerkleInput, PublishPrehashedInput, PublishSealedInput, QuoteInput, RecordSignature,
-    RecordsListInput, RequestBody, ResponseHeaders, ResumableSource, ResumableUploadError,
-    ResumableUploadInput, SealPrepareError, SealPrepareInput, SealPrepareItem, SealedKemChoice,
-    Signer, SignerError, SubmitSealedInput, SupportedHashAlg, UploadReceipt, UploadsInput,
+    encode_passphrase_sealed_record, parse_http_error, passphrase_seal_prepare,
+    passphrase_seal_prepare_with_rng, passphrase_sealed_record, seal_prepare_with_rng,
+    AccountBalance, ClientError, ClientResponse, ClientTransport, HttpErrorKind,
+    InvalidClientConfigError, Label309Client, Label309ClientConfig, Label309HttpError, MerkleLeaf,
+    ParseHttpErrorArgs, PassphraseSealPrepareInput, PreparedPassphraseSeal, PreparedSeal,
+    PublishBatchEntry, PublishBatchInput, PublishBatchResultEntry, PublishContentInput,
+    PublishInput, PublishMerkleInput, PublishPrehashedInput, PublishSealedInput, QuoteInput,
+    QuotePreparedPassphraseSealInput, RecordSignature, RecordsListInput, RequestBody,
+    ResponseHeaders, ResumableSource, ResumableUploadError, ResumableUploadInput, SealPrepareError,
+    SealPrepareInput, SealPrepareItem, SealedKemChoice, Signer, SignerError,
+    SubmitPassphraseSealedInput, SubmitSealedInput, SupportedHashAlg, UploadReceipt, UploadsInput,
 };
 use cardanowall::verifier::fetch::{HttpMethod, OutboundError};
 

@@ -346,7 +346,11 @@ const KEM_ID_BYTES: u64 = 14;
 /// (`{1: -8, 4: <32-byte kid>}`, encoded as a 40-byte byte string), an empty
 /// unprotected header (`0xa0`), a null detached payload (`0xf6`), and the 64-byte
 /// Ed25519 signature (encoded as a 66-byte byte string): `1 + 40 + 1 + 1 + 66`.
-const COSE_SIGN1_PATH1_BYTES: u64 = 109;
+///
+/// Exposed crate-wide so a build-and-measure quote path (e.g. the passphrase
+/// sealed helper) can charge a signed record its exact `sigs[0]` width from a
+/// single source of truth.
+pub(crate) const COSE_SIGN1_PATH1_BYTES: u64 = 109;
 
 #[cfg(test)]
 mod tests {

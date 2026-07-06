@@ -668,10 +668,11 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
     }
 
     // Two receipts for the SAME item are rejected as a duplicate, also before
-    // any network call.
+    // any network call. The URI is a valid Arweave txid so the rejection is the
+    // duplicate — not the receipt-URI grammar.
     let valid = UploadReceipt {
         item_id: prepared.items()[0].item_id().to_string(),
-        uri: "ar://x".to_string(),
+        uri: format!("ar://{}", "x".repeat(43)),
         ciphertext_sha256: good_digest,
         bytes: prepared.items()[0].ciphertext().len() as u64,
     };
@@ -1025,4 +1026,492 @@ fn publish_merkle_re_caps_after_a_stale_quote_refresh() {
     ));
     // The refusal is post-upload (quote, upload, requote) but pre-publish.
     assert_eq!(mock(ptr).call_count(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-hash (co-hash) sealed prepare
+// ---------------------------------------------------------------------------
+
+/// Co-hashing an item under two algorithms puts both digests in the record's
+/// `hashes` map AND binds them into the slots MAC: the recipient recovers the
+/// plaintext only when the exact two-entry map is presented, so a spliced
+/// single-hash claim fails the header. This is the property the co-hash CLI /
+/// SDK flags rely on.
+#[test]
+fn seal_prepare_cohash_binds_every_digest_into_the_slots_mac() {
+    use cardanowall::sealed_poe::{ecies_sealed_poe_unwrap, UnwrapKeys, UnwrapResult};
+    use std::collections::BTreeMap;
+
+    let plaintext: &[u8] = b"co-hash binding";
+    let recipient_secret = derive_x25519_keypair(&[1; 32]).unwrap().secret_key;
+    let input = SealPrepareInput::new(
+        vec![SealPrepareItem::new(plaintext)],
+        x25519_recipients(1),
+    )
+    .with_kem(SealedKemChoice::X25519)
+    .with_hash_alg(SupportedHashAlg::Sha2_256)
+    .with_hash_alg(SupportedHashAlg::Blake2b256);
+    let prepared = cardanowall::client::seal_prepare(&input).unwrap();
+
+    let item = &prepared.items()[0];
+    // Both digests are present and correct.
+    assert_eq!(item.hashes().len(), 2);
+    assert_eq!(
+        item.hashes().get("sha2-256").map(hex::encode),
+        Some(hex::encode(cardanowall::hash::sha256(plaintext)))
+    );
+    assert_eq!(
+        item.hashes().get("blake2b-256").map(hex::encode),
+        Some(hex::encode(cardanowall::hash::blake2b256(plaintext)))
+    );
+
+    // The recipient recovers the plaintext with the full two-entry map.
+    let matched = ecies_sealed_poe_unwrap(
+        item.envelope(),
+        item.ciphertext(),
+        item.hashes(),
+        UnwrapKeys::Single(&recipient_secret),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(matched, UnwrapResult::Matched { plaintext: p } if p == plaintext));
+
+    // A spliced single-hash claim (dropping blake2b-256) fails the MAC — the
+    // envelope committed to the whole map, not just one entry.
+    let one_hash: BTreeMap<String, Vec<u8>> = [(
+        "sha2-256".to_string(),
+        cardanowall::hash::sha256(plaintext).to_vec(),
+    )]
+    .into();
+    let spliced = ecies_sealed_poe_unwrap(
+        item.envelope(),
+        item.ciphertext(),
+        &one_hash,
+        UnwrapKeys::Single(&recipient_secret),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(spliced, UnwrapResult::NotMatched { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Passphrase sealed publishing
+// ---------------------------------------------------------------------------
+
+const PASSPHRASE: &str = "correct horse battery staple";
+
+/// A reproducible passphrase prepare over the given plaintexts, counter rng
+/// from 0. Salts and nonces are drawn from the same deterministic stream, so a
+/// twin reproduces the prepared artifact byte-for-byte.
+fn deterministic_passphrase_prepared(plaintexts: &[&[u8]]) -> PreparedPassphraseSeal {
+    let input = PassphraseSealPrepareInput::new(
+        plaintexts.iter().map(|p| SealPrepareItem::new(p)).collect(),
+        PASSPHRASE,
+    );
+    let mut rng = counter_rng(0);
+    passphrase_seal_prepare_with_rng(&input, &mut rng).unwrap()
+}
+
+#[test]
+fn passphrase_seal_prepare_is_deterministic_and_secure_draws_fresh_salts() {
+    let plaintexts: [&[u8]; 2] = [b"pw item zero", b"pw item one"];
+    let a = deterministic_passphrase_prepared(&plaintexts);
+    let b = deterministic_passphrase_prepared(&plaintexts);
+    // The same rng stream reproduces the artifact byte-for-byte.
+    assert_eq!(a, b);
+    assert_eq!(a.prepared_sha256(), b.prepared_sha256());
+
+    // item_id is the lowercase-hex SHA-256 of the item's ciphertext.
+    for item in a.items() {
+        assert_eq!(
+            item.item_id(),
+            hex::encode(cardanowall::hash::sha256(item.ciphertext()))
+        );
+    }
+    // The per-item upload idempotency key is derived from the fingerprint.
+    for (index, _) in a.items().iter().enumerate() {
+        assert_eq!(
+            a.upload_idempotency_key(index),
+            format!("pwseal1-{}-{index}", &a.prepared_sha256()[..32])
+        );
+    }
+
+    // The secure entry point draws a fresh salt/nonce per envelope, so two
+    // prepares of the same input differ (a repeat would key both records to the
+    // same salt).
+    let input = PassphraseSealPrepareInput::new(vec![SealPrepareItem::new(b"pw item zero")], PASSPHRASE);
+    let secure_a = passphrase_seal_prepare(&input).unwrap();
+    let secure_b = passphrase_seal_prepare(&input).unwrap();
+    assert_ne!(secure_a.prepared_sha256(), secure_b.prepared_sha256());
+}
+
+/// The record a passphrase prepare assembles carries a passphrase-path `enc`
+/// block (default Argon2id params, no kem/slots/slots_mac), and the recipient
+/// opens it with the passphrase. Co-hashing binds every digest into the
+/// in-ciphertext commitment, so the plaintext opens only under the full map.
+#[test]
+fn passphrase_sealed_record_is_a_passphrase_envelope_that_opens() {
+    use cardanowall::poe_standard::EncryptionEnvelope;
+    use cardanowall::sealed_poe::{
+        passphrase_sealed_poe_open, PassphraseOpenArgs, PassphraseOpenResult,
+    };
+    use std::collections::BTreeMap;
+
+    let plaintext: &[u8] = b"the sealed body";
+    let input = PassphraseSealPrepareInput::new(
+        vec![SealPrepareItem::new(plaintext)],
+        PASSPHRASE,
+    )
+    .with_hash_alg(SupportedHashAlg::Sha2_256)
+    .with_hash_alg(SupportedHashAlg::Blake2b256);
+    let prepared = passphrase_seal_prepare(&input).unwrap();
+    let uri = format!("ar://{}", "P".repeat(43));
+    let record = passphrase_sealed_record(&prepared, std::slice::from_ref(&uri), None).unwrap();
+
+    let items = record.items.as_ref().unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.uris.as_deref(), Some(&[uri][..]));
+    assert_eq!(item.hashes.len(), 2);
+    let EncryptionEnvelope::Scheme1(enc) = item.enc.as_ref().unwrap() else {
+        panic!("expected a scheme-1 envelope");
+    };
+    // A passphrase envelope: no recipient key path.
+    assert!(enc.kem.is_none());
+    assert!(enc.slots.is_none());
+    assert!(enc.slots_mac.is_none());
+    let block = enc.passphrase.as_ref().expect("passphrase block");
+    assert_eq!(block.alg, "argon2id");
+    assert_eq!(block.salt.len(), 16);
+    // The default producer params: the registry floors plus RFC 9106 p=4.
+    let param = |name: &str| block.params.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+    assert_eq!(param("m"), Some(65536));
+    assert_eq!(param("t"), Some(3));
+    assert_eq!(param("p"), Some(4));
+
+    // The record opens with the passphrase and the full two-entry hash map.
+    let hashes: BTreeMap<String, Vec<u8>> = item.hashes.iter().cloned().collect();
+    let opened = passphrase_sealed_poe_open(PassphraseOpenArgs {
+        blob: prepared.items()[0].ciphertext(),
+        passphrase: PASSPHRASE,
+        aead: &enc.aead,
+        alg: &block.alg,
+        salt: &block.salt,
+        m: param("m").unwrap(),
+        t: param("t").unwrap(),
+        p: param("p").unwrap(),
+        nonce: &enc.nonce,
+        hashes: &hashes,
+    })
+    .unwrap();
+    assert_eq!(
+        opened,
+        PassphraseOpenResult::Opened {
+            plaintext: plaintext.to_vec()
+        }
+    );
+
+    // A wrong passphrase is the generic rejection.
+    let wrong = passphrase_sealed_poe_open(PassphraseOpenArgs {
+        blob: prepared.items()[0].ciphertext(),
+        passphrase: "wrong passphrase entirely",
+        aead: &enc.aead,
+        alg: &block.alg,
+        salt: &block.salt,
+        m: param("m").unwrap(),
+        t: param("t").unwrap(),
+        p: param("p").unwrap(),
+        nonce: &enc.nonce,
+        hashes: &hashes,
+    })
+    .unwrap();
+    assert_eq!(wrong, PassphraseOpenResult::Rejected);
+}
+
+/// The passphrase quote is measured exactly: `record_bytes` equals the real
+/// encoded record (with real fixed-width URIs), `recipient_count` is zero, and
+/// `file_bytes_total` is the exact ciphertext total. A signer raises the record
+/// size by exactly the path-1 COSE_Sign1 the signed record carries.
+#[test]
+fn quote_prepared_passphrase_seal_prices_the_exact_shape() {
+    let prepared = deterministic_passphrase_prepared(&[b"priced pw one", b"priced pw two"]);
+
+    // Unsigned: record_bytes is the EXACT encoded record with real URIs.
+    let transport = Box::new(MockTransport::single(StubResponse::json(200, fresh_quote_body("77"))));
+    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    client
+        .poe()
+        .quote_prepared_passphrase_seal(&QuotePreparedPassphraseSealInput::new(&prepared))
+        .unwrap();
+    let sent: serde_json::Value = serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
+    let ciphertext_total: u64 = prepared.items().iter().map(|i| i.ciphertext().len() as u64).sum();
+    assert_eq!(sent["file_bytes_total"].as_u64().unwrap(), ciphertext_total);
+    assert_eq!(sent["recipient_count"].as_u64().unwrap(), 0);
+    let uris: Vec<String> = (0..2).map(|i| format!("ar://{}", format!("{i}").repeat(43))).collect();
+    let unsigned_actual = encode_passphrase_sealed_record(&prepared, &uris, None, None)
+        .unwrap()
+        .len() as u64;
+    assert_eq!(sent["record_bytes"].as_u64().unwrap(), unsigned_actual);
+
+    // Signed: the quote's record_bytes equals the real signed record's length.
+    let signer = InMemorySigner::from_seed([0x42; 32]);
+    let transport = Box::new(MockTransport::single(StubResponse::json(200, fresh_quote_body("77"))));
+    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    client
+        .poe()
+        .quote_prepared_passphrase_seal(
+            &QuotePreparedPassphraseSealInput::new(&prepared).with_signer(&signer),
+        )
+        .unwrap();
+    let sent: serde_json::Value = serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
+    let signed_actual = encode_passphrase_sealed_record(&prepared, &uris, None, Some(&signer))
+        .unwrap()
+        .len() as u64;
+    assert_eq!(sent["record_bytes"].as_u64().unwrap(), signed_actual);
+    assert!(signed_actual > unsigned_actual);
+}
+
+#[test]
+fn submit_passphrase_sealed_uploads_each_item_and_publishes_a_passphrase_record() {
+    use cardanowall::poe_standard::{validate_poe_record, EncryptionEnvelope, ValidateResult, ValidatorOptions};
+
+    let prepared = deterministic_passphrase_prepared(&[b"pw first", b"pw second"]);
+    let uri_a = format!("ar://{}", "D".repeat(43));
+    let uri_b = format!("ar://{}", "E".repeat(43));
+    let transport = Box::new(MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("42")),
+        StubResponse::json(200, upload_success_body(&uri_a)),
+        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::json(202, publish_success_body()),
+    ]));
+    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let submission = client
+        .poe()
+        .submit_passphrase_sealed(&SubmitPassphraseSealedInput::new(&prepared))
+        .unwrap();
+
+    assert_eq!(mock(ptr).call_count(), 4);
+    // Each upload carries its item's ciphertext under its deterministic key.
+    for index in 0..2 {
+        let upload_req = mock(ptr).nth(1 + index);
+        assert!(upload_req.url.ends_with("/poe/uploads"));
+        assert_eq!(
+            header(&upload_req, "idempotency-key").as_deref(),
+            Some(prepared.upload_idempotency_key(index).as_str())
+        );
+        assert_eq!(
+            uploaded_file_bytes(&upload_req),
+            prepared.items()[index].ciphertext()
+        );
+    }
+    // The published record validates and every item is a passphrase envelope.
+    let record = match validate_poe_record(&submission.record_bytes, &ValidatorOptions::default()) {
+        ValidateResult::Ok { record, .. } => *record,
+        ValidateResult::Fail { issues } => panic!("passphrase record failed validation: {issues:?}"),
+    };
+    for item in record.items.unwrap() {
+        let EncryptionEnvelope::Scheme1(enc) = item.enc.unwrap() else {
+            panic!("expected a scheme-1 envelope");
+        };
+        assert!(enc.passphrase.is_some());
+        assert!(enc.slots.is_none());
+    }
+    assert_eq!(submission.uris, vec![uri_a, uri_b]);
+    assert_eq!(submission.uploads.len(), 2);
+}
+
+/// A passphrase submit resumes from a validated receipt exactly like the
+/// recipient path: the covered item is not re-uploaded and keeps its slot.
+#[test]
+fn submit_passphrase_sealed_skips_items_covered_by_validated_receipts() {
+    let prepared = deterministic_passphrase_prepared(&[b"pw first", b"pw second"]);
+    let uri_a = format!("ar://{}", "D".repeat(43));
+    let uri_b = format!("ar://{}", "E".repeat(43));
+    let receipt = UploadReceipt {
+        item_id: prepared.items()[0].item_id().to_string(),
+        uri: uri_a.clone(),
+        ciphertext_sha256: cardanowall::hash::sha256(prepared.items()[0].ciphertext()),
+        bytes: prepared.items()[0].ciphertext().len() as u64,
+    };
+    let transport = Box::new(MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("42")),
+        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::json(202, publish_success_body()),
+    ]));
+    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let submission = client
+        .poe()
+        .submit_passphrase_sealed(
+            &SubmitPassphraseSealedInput::new(&prepared).with_uploaded(vec![receipt.clone()]),
+        )
+        .unwrap();
+
+    // Only the uncovered SECOND item uploaded.
+    assert_eq!(mock(ptr).call_count(), 3);
+    assert_eq!(
+        uploaded_file_bytes(&mock(ptr).nth(1)),
+        prepared.items()[1].ciphertext()
+    );
+    assert_eq!(submission.uris, vec![uri_a, uri_b]);
+    assert_eq!(submission.uploads[0], receipt);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: receipt/upload URIs are validated at the seam that turns them
+// into record URIs. A hand-crafted resume receipt with a URI the canonical
+// validator would reject (or one that is not the fixed-width Arweave form the
+// exact-size quote is measured against) must never reach the record.
+// ---------------------------------------------------------------------------
+
+/// A URI that is otherwise-valid for a fetch set but is NOT an Arweave txid, or
+/// is malformed outright — every one must be refused at the receipt seam.
+fn non_arweave_receipt_uris() -> Vec<String> {
+    vec![
+        "ar://bad".to_string(),                  // wrong-length txid
+        "https://example.com/x".to_string(),     // wrong scheme
+        format!("ar://{}", "x".repeat(44)),      // 44-char txid
+        format!("ar://{}#frag", "x".repeat(43)), // trailing fragment
+        // A real IPFS CID is a valid fetch-set URI but not an Arweave upload,
+        // so the exact-size quote's ar:// placeholder would mis-measure it.
+        "ipfs://QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH".to_string(),
+    ]
+}
+
+#[test]
+fn submit_sealed_rejects_a_receipt_whose_uri_is_not_an_arweave_txid() {
+    let prepared = deterministic_prepared(&[b"only plaintext"], 1);
+    let good_digest = cardanowall::hash::sha256(prepared.items()[0].ciphertext());
+    for bad_uri in non_arweave_receipt_uris() {
+        // Every field but the URI matches the prepared ciphertext, so the ONLY
+        // reason to reject is the receipt URI.
+        let receipt = UploadReceipt {
+            item_id: prepared.items()[0].item_id().to_string(),
+            uri: bad_uri.clone(),
+            ciphertext_sha256: good_digest,
+            bytes: prepared.items()[0].ciphertext().len() as u64,
+        };
+        let transport = Box::new(MockTransport::single(StubResponse::json(
+            200,
+            fresh_quote_body("42"),
+        )));
+        let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        let err = client
+            .poe()
+            .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(vec![receipt]))
+            .unwrap_err();
+        assert!(
+            matches!(err.source, PublishHelperError::InvalidUploadReceipt { .. }),
+            "expected {bad_uri:?} to be rejected, got {:?}",
+            err.source
+        );
+        // Pre-network: no quote spent, nothing uploaded.
+        assert_eq!(mock(ptr).call_count(), 0, "{bad_uri:?} reached the network");
+        assert!(err.uploads.is_empty());
+    }
+}
+
+#[test]
+fn submit_passphrase_sealed_rejects_a_receipt_whose_uri_is_not_an_arweave_txid() {
+    let prepared = deterministic_passphrase_prepared(&[b"only plaintext"]);
+    let good_digest = cardanowall::hash::sha256(prepared.items()[0].ciphertext());
+    for bad_uri in non_arweave_receipt_uris() {
+        let receipt = UploadReceipt {
+            item_id: prepared.items()[0].item_id().to_string(),
+            uri: bad_uri.clone(),
+            ciphertext_sha256: good_digest,
+            bytes: prepared.items()[0].ciphertext().len() as u64,
+        };
+        let transport = Box::new(MockTransport::single(StubResponse::json(
+            200,
+            fresh_quote_body("42"),
+        )));
+        let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        let err = client
+            .poe()
+            .submit_passphrase_sealed(
+                &SubmitPassphraseSealedInput::new(&prepared).with_uploaded(vec![receipt]),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err.source, PublishHelperError::InvalidUploadReceipt { .. }),
+            "expected {bad_uri:?} to be rejected, got {:?}",
+            err.source
+        );
+        assert_eq!(mock(ptr).call_count(), 0, "{bad_uri:?} reached the network");
+        assert!(err.uploads.is_empty());
+    }
+}
+
+#[test]
+fn assembly_seams_reject_a_uri_outside_the_canonical_fetch_set() {
+    let recipient = deterministic_prepared(&[b"a"], 1);
+    let passphrase = deterministic_passphrase_prepared(&[b"a"]);
+    // The pure assembly seams protect the air-gapped path, so they reject any
+    // URI the canonical validator would reject — matching its exact grammar.
+    for bad in [
+        "ar://bad",
+        "https://example.com/x",
+        "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEFG#frag",
+        "ipfs://not-a-cid",
+    ] {
+        let uris = vec![bad.to_string()];
+        assert!(
+            matches!(
+                sealed_record(&recipient, &uris, None),
+                Err(SealPrepareError::InvalidUri { .. })
+            ),
+            "recipient seam accepted {bad:?}"
+        );
+        assert!(
+            matches!(
+                passphrase_sealed_record(&passphrase, &uris, None),
+                Err(SealPrepareError::InvalidUri { .. })
+            ),
+            "passphrase seam accepted {bad:?}"
+        );
+    }
+    // A real ar:// txid and a real IPFS CID both assemble cleanly (the assembly
+    // seam is the full fetch set; only the online receipt seam is Arweave-only).
+    let ar = vec![format!("ar://{}", "z".repeat(43))];
+    assert!(sealed_record(&recipient, &ar, None).is_ok());
+    assert!(passphrase_sealed_record(&passphrase, &ar, None).is_ok());
+    let cid = vec!["ipfs://QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH".to_string()];
+    assert!(sealed_record(&recipient, &cid, None).is_ok());
+}
+
+/// Regression for the passphrase exact-size quote: it measures the record over
+/// a fixed-width `ar://` placeholder, and Finding 2 constrains every receipt to
+/// exactly that Arweave form, so the price the gateway locks (the quote's
+/// `record_bytes`) equals the byte length of the record actually published. A
+/// receipt whose URI differed in width would mis-charge — this pins that it
+/// cannot.
+#[test]
+fn passphrase_exact_quote_equals_the_published_record_bytes_for_a_real_arweave_receipt() {
+    let prepared = deterministic_passphrase_prepared(&[b"pw first", b"pw second"]);
+    let uri_a = format!("ar://{}", "D".repeat(43));
+    let uri_b = format!("ar://{}", "E".repeat(43));
+    let transport = Box::new(MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("42")),
+        StubResponse::json(200, upload_success_body(&uri_a)),
+        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::json(202, publish_success_body()),
+    ]));
+    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let submission = client
+        .poe()
+        .submit_passphrase_sealed(&SubmitPassphraseSealedInput::new(&prepared))
+        .unwrap();
+
+    // The quote (first request) carried the placeholder-measured record size.
+    let quote_body: serde_json::Value =
+        serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
+    let quoted_record_bytes = quote_body["record_bytes"].as_u64().unwrap();
+    // The publish (last request) carried the real record over the real URIs.
+    let publish_body: serde_json::Value =
+        serde_json::from_str(mock(ptr).nth(3).body.as_json()).unwrap();
+    let published = hex::decode(publish_body["record"].as_str().unwrap()).unwrap();
+
+    // Measured == actual: the exact-size quote is exact, not merely a bound.
+    assert_eq!(quoted_record_bytes, published.len() as u64);
+    assert_eq!(published, submission.record_bytes);
 }

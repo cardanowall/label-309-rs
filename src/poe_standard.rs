@@ -2073,68 +2073,91 @@ fn check_uris(raw: &CborValue, base: &[PathSegment], issues: &mut Vec<Validation
 }
 
 fn check_one_uri(uri: &str, path: Vec<PathSegment>, issues: &mut Vec<ValidationIssue>) {
-    // Absolute URI, no fragment, scheme in `{ar://, ipfs://}`.
+    if let Some(reason) = fetch_set_uri_rejection(uri) {
+        issues.push(issue(ErrorCode::InvalidUri, path, reason.to_string()));
+    }
+}
+
+/// The specific reason `uri` is not a well-formed member of a record's fetch
+/// set, or `None` when it is. This is the single source of truth for the
+/// fetch-set URI grammar: an absolute URI with no fragment, a scheme in
+/// `{ar://, ipfs://}`, an `ar://` body of exactly 43 base64url characters (an
+/// Arweave txid), or an `ipfs://` body whose first path segment is a CID valid
+/// under the Label 309 profile. RFC 3986 §3.1: the scheme is case-insensitive,
+/// so the SCHEME alone is case-folded; the body is matched verbatim — a
+/// base64url Arweave txid and a base58btc CID are both case-significant.
+///
+/// The canonical record validator and every producer-side pre-check delegate
+/// here, so a producer can never emit a URI a downstream verifier would reject.
+fn fetch_set_uri_rejection(uri: &str) -> Option<&'static str> {
     if uri.contains('#') {
-        issues.push(issue(
-            ErrorCode::InvalidUri,
-            path,
-            "URI contains a fragment identifier ('#'), which is forbidden".to_string(),
-        ));
-        return;
+        return Some("URI contains a fragment identifier ('#'), which is forbidden");
     }
     let Some(sep_idx) = uri.find("://") else {
-        issues.push(issue(
-            ErrorCode::InvalidUri,
-            path,
-            "URI is not absolute (missing scheme://hierarchical-part)".to_string(),
-        ));
-        return;
+        return Some("URI is not absolute (missing scheme://hierarchical-part)");
     };
     if sep_idx == 0 || !is_uri_scheme(&uri[..sep_idx]) {
-        issues.push(issue(
-            ErrorCode::InvalidUri,
-            path,
-            "URI is not absolute (missing scheme://hierarchical-part)".to_string(),
-        ));
-        return;
+        return Some("URI is not absolute (missing scheme://hierarchical-part)");
     }
-    // RFC 3986 §3.1: the scheme is case-insensitive, so case-fold the SCHEME
-    // ONLY, then ALWAYS validate the body. The body is matched verbatim — a
-    // base64url Arweave txid and a base58btc CID are case-significant.
     let scheme = uri[..sep_idx].to_ascii_lowercase();
     let rest = &uri[sep_idx + "://".len()..];
     match scheme.as_str() {
         "ar" => {
-            if !(rest.len() == 43
-                && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-            {
-                issues.push(issue(
-                    ErrorCode::InvalidUri,
-                    path,
+            if is_arweave_txid(rest) {
+                None
+            } else {
+                Some(
                     "ar:// URI does not match `^ar://[A-Za-z0-9_-]{43}$` \
-                     (43-char base64url txid, no path/query/fragment)"
-                        .to_string(),
-                ));
+                     (43-char base64url txid, no path/query/fragment)",
+                )
             }
         }
         "ipfs" => {
             // Full offline CID parse (not a prefix heuristic).
             let cid = rest.split('/').next().unwrap_or("");
-            if !validate_cid_profile(cid) {
-                issues.push(issue(
-                    ErrorCode::InvalidUri,
-                    path,
-                    "ipfs:// URI is not a valid CID under the Label 309 profile".to_string(),
-                ));
+            if validate_cid_profile(cid) {
+                None
+            } else {
+                Some("ipfs:// URI is not a valid CID under the Label 309 profile")
             }
         }
-        _ => issues.push(issue(
-            ErrorCode::InvalidUri,
-            path,
-            "unsupported URI scheme; v1 PoE URI set is {ar://, ipfs://}".to_string(),
-        )),
+        _ => Some("unsupported URI scheme; v1 PoE URI set is {ar://, ipfs://}"),
+    }
+}
+
+/// Whether `body` is a valid Arweave transaction id: exactly 43 unpadded
+/// base64url characters (`[A-Za-z0-9_-]`).
+fn is_arweave_txid(body: &str) -> bool {
+    body.len() == 43
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Whether `uri` is a well-formed member of a record's fetch set under the
+/// strict Label 309 grammar (see [`fetch_set_uri_rejection`]). Producer helpers
+/// call this to reject a malformed content or mirror URI early, using the exact
+/// grammar the canonical record validator enforces — the early check and the
+/// canonical check can never diverge because they are the same function.
+#[must_use]
+pub fn is_fetch_set_uri(uri: &str) -> bool {
+    fetch_set_uri_rejection(uri).is_none()
+}
+
+/// Whether `uri` is an absolute Arweave transaction URI: `ar://` followed by a
+/// valid 43-character base64url txid, with no fragment, path, or query.
+///
+/// This is the exact form a sealed-ciphertext upload receipt carries — the
+/// gateway is the only Arweave writer and every sealed ciphertext is stored on
+/// Arweave — so the sealed submit path constrains resume-receipt URIs to it.
+/// A URI accepted here is always a valid fetch-set member (so the assembled
+/// record still passes canonical validation), and its encoded width is fixed at
+/// `5 + 43` bytes, which is what keeps the pre-upload exact-size quote exact.
+#[must_use]
+pub fn is_arweave_tx_uri(uri: &str) -> bool {
+    match uri.strip_prefix("ar://") {
+        Some(body) => is_arweave_txid(body),
+        None => false,
     }
 }
 
@@ -3708,6 +3731,45 @@ mod tests {
             "QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH"
         ));
         assert!(!validate_cid_profile("mAYIKsomethingbase64"));
+    }
+
+    #[test]
+    fn fetch_set_and_arweave_predicates_share_the_canonical_grammar() {
+        let ar = format!("ar://{}", "A".repeat(43));
+        let cid = "ipfs://QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH";
+
+        // The fetch set is exactly what the record validator accepts: a 43-char
+        // Arweave txid or a real CID, absolute, no fragment.
+        assert!(is_fetch_set_uri(&ar));
+        assert!(is_fetch_set_uri(cid));
+        for bad in [
+            "",
+            "ar://",
+            "ar://tooshort",
+            &format!("ar://{}", "A".repeat(44)),
+            &format!("{ar}#frag"),
+            "https://example.com/x",
+            "ipfs://not-a-cid",
+        ] {
+            assert!(!is_fetch_set_uri(bad), "fetch set accepted {bad:?}");
+            // The predicate and the validator's per-URI check are the same
+            // function, so a rejection here is a rejection there.
+            assert!(
+                fetch_set_uri_rejection(bad).is_some(),
+                "no rejection reason for {bad:?}"
+            );
+        }
+
+        // The Arweave-only predicate is a strict subset: it accepts the txid but
+        // not a CID (nor any malformed form), which is what keeps a sealed
+        // upload receipt's URI fixed-width for the exact-size quote.
+        assert!(is_arweave_tx_uri(&ar));
+        assert!(!is_arweave_tx_uri(cid));
+        assert!(!is_arweave_tx_uri(&format!("{ar}#frag")));
+        assert!(!is_arweave_tx_uri("ar://tooshort"));
+        assert!(!is_arweave_tx_uri(
+            "AR://ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-ABCDE"
+        ));
     }
 
     #[test]

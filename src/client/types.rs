@@ -910,8 +910,20 @@ pub struct PublishContentInput<'a> {
     pub content: Vec<u8>,
     /// The quote id returned by `/poe/quote`.
     pub quote_id: String,
-    /// The hash algorithm (defaults to SHA-256).
+    /// The hash algorithm (defaults to SHA-256). Co-hashing under several
+    /// algorithms is expressed with [`hash_algs`](Self::hash_algs); when both
+    /// are set the union is used.
     pub hash_alg: Option<SupportedHashAlg>,
+    /// Additional hash algorithms to co-hash the content under, producing a
+    /// multi-entry `hashes` map (e.g. `sha2-256` + `blake2b-256`). Empty by
+    /// default; the union of `hash_alg` and these is used, defaulting to
+    /// SHA-256 when both are empty.
+    pub hash_algs: Vec<SupportedHashAlg>,
+    /// Optional content-discovery URIs to attach (`ar://` / `ipfs://`), each an
+    /// absolute URI in the record's fetch set. `None` for a hash-only record.
+    pub uris: Option<Vec<String>>,
+    /// The 64-hex transaction hash of a record this one supersedes, when any.
+    pub supersedes: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
     /// Optional idempotency key.
@@ -920,10 +932,16 @@ pub struct PublishContentInput<'a> {
 
 /// Input to `client.poe.publish_prehashed(...)` — caller already holds digests.
 pub struct PublishPrehashedInput<'a> {
-    /// Algorithm identifier → lowercase-hex digest. At least one is required.
+    /// Algorithm identifier → lowercase-hex digest. At least one is required;
+    /// several entries co-hash the same item under multiple algorithms.
     pub hashes: Vec<(SupportedHashAlg, String)>,
     /// The quote id returned by `/poe/quote`.
     pub quote_id: String,
+    /// Optional content-discovery URIs to attach (`ar://` / `ipfs://`), each an
+    /// absolute URI in the record's fetch set. `None` for a hash-only record.
+    pub uris: Option<Vec<String>>,
+    /// The 64-hex transaction hash of a record this one supersedes, when any.
+    pub supersedes: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
     /// Optional idempotency key.
@@ -945,8 +963,10 @@ pub struct PublishSealedInput<'a> {
     pub items: Vec<crate::client::sealed::SealPrepareItem<'a>>,
     /// The recipient public keys (32 B for x25519, 1216 B for the hybrid KEM).
     pub recipients: Vec<Vec<u8>>,
-    /// The plaintext-bind hash algorithm (defaults to SHA-256).
-    pub hash_alg: Option<SupportedHashAlg>,
+    /// The plaintext-bind hash algorithms. Empty defaults to a single SHA-256
+    /// entry; several algorithms co-hash each item into a multi-entry `hashes`
+    /// map (e.g. `sha2-256` + `blake2b-256`).
+    pub hash_algs: Vec<SupportedHashAlg>,
     /// The KEM the envelopes are built under (defaults to the X-Wing hybrid).
     pub kem: Option<SealedKemChoice>,
     /// The optional record-level signer.
@@ -979,7 +999,7 @@ impl<'a> PublishSealedInput<'a> {
         Self {
             items,
             recipients,
-            hash_alg: None,
+            hash_algs: Vec::new(),
             kem: None,
             signer: None,
             max_usd_micros: None,
@@ -989,10 +1009,18 @@ impl<'a> PublishSealedInput<'a> {
         }
     }
 
-    /// Select the plaintext-bind hash algorithm.
+    /// Add a plaintext-bind hash algorithm (repeatable: each call co-hashes one
+    /// more algorithm into the item's `hashes` map).
     #[must_use]
     pub fn with_hash_alg(mut self, hash_alg: SupportedHashAlg) -> Self {
-        self.hash_alg = Some(hash_alg);
+        self.hash_algs.push(hash_alg);
+        self
+    }
+
+    /// Set the full plaintext-bind hash-algorithm set (replacing any prior).
+    #[must_use]
+    pub fn with_hash_algs(mut self, hash_algs: Vec<SupportedHashAlg>) -> Self {
+        self.hash_algs = hash_algs;
         self
     }
 
@@ -1062,6 +1090,9 @@ pub struct PublishMerkleInput<'a> {
     /// how the leaves were computed (e.g. `sha2-256`). Omitted when the
     /// leaves carry no such claim (pass-through digests computed elsewhere).
     pub leaf_alg: Option<String>,
+    /// The 64-hex transaction hash of a record this Merkle commitment
+    /// supersedes, when any.
+    pub supersedes: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
     /// Refuse to publish when the quoted price exceeds this many USD
@@ -1087,6 +1118,7 @@ impl<'a> PublishMerkleInput<'a> {
             leaves,
             hash_alg: None,
             leaf_alg: None,
+            supersedes: None,
             signer: None,
             max_usd_micros: None,
             idempotency_key: None,
@@ -1105,6 +1137,13 @@ impl<'a> PublishMerkleInput<'a> {
     #[must_use]
     pub fn with_leaf_alg(mut self, leaf_alg: impl Into<String>) -> Self {
         self.leaf_alg = Some(leaf_alg.into());
+        self
+    }
+
+    /// Mark the record as superseding an earlier transaction.
+    #[must_use]
+    pub fn with_supersedes(mut self, supersedes: impl Into<String>) -> Self {
+        self.supersedes = Some(supersedes.into());
         self
     }
 

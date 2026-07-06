@@ -128,7 +128,7 @@ pub struct PassphraseOpenArgs<'a> {
 }
 
 /// The outcome of [`passphrase_sealed_poe_open`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PassphraseOpenResult {
     /// The commitment verified and every STREAM chunk authenticated.
     Opened {
@@ -141,6 +141,23 @@ pub enum PassphraseOpenResult {
     /// The causes are indistinguishable by design; the internal typed
     /// classification for all of them is `TAMPERED_CIPHERTEXT`.
     Rejected,
+}
+
+// A hand-written `Debug` never prints the recovered plaintext — the confidential
+// payload the passphrase envelope exists to protect — showing only its length.
+impl std::fmt::Debug for PassphraseOpenResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PassphraseOpenResult::Opened { plaintext } => f
+                .debug_struct("PassphraseOpenResult::Opened")
+                .field(
+                    "plaintext",
+                    &format!("<redacted; {} byte(s)>", plaintext.len()),
+                )
+                .finish(),
+            PassphraseOpenResult::Rejected => f.write_str("PassphraseOpenResult::Rejected"),
+        }
+    }
 }
 
 impl PassphraseOpenResult {

@@ -431,7 +431,7 @@ pub struct TxDescription {
 /// against `enc.slots`-path items, `Passphrase` entries against
 /// `enc.passphrase`-path items. One credential may open several items, and
 /// different credentials may succeed on different items.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Decryption {
     /// A recipient KEM private key: a 32-byte X25519 scalar or a 32-byte
     /// X-Wing decapsulation seed.
@@ -444,6 +444,24 @@ pub enum Decryption {
         /// The passphrase string.
         passphrase: String,
     },
+}
+
+// A hand-written `Debug` keeps the keyring's secret material out of any
+// formatted output: the recipient private key and the passphrase are shown
+// only as a redaction placeholder, never in the clear.
+impl std::fmt::Debug for Decryption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Decryption::Recipient { .. } => f
+                .debug_struct("Decryption::Recipient")
+                .field("recipient_secret_key", &"<redacted>")
+                .finish(),
+            Decryption::Passphrase { .. } => f
+                .debug_struct("Decryption::Passphrase")
+                .field("passphrase", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// The Cardano network the verifier's explorer chain is configured against.

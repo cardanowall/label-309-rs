@@ -102,6 +102,12 @@ pub enum PublishError {
     /// An unsupported hash algorithm was requested.
     #[error("UNSUPPORTED_HASH_ALG: hash algorithm is not supported")]
     UnsupportedHashAlg,
+    /// `supersedes` was not the 64-hex hash of the superseded transaction.
+    #[error("INVALID_SUPERSEDES: supersedes must be the 64-hex transaction hash")]
+    InvalidSupersedes,
+    /// A content-discovery URI was not a well-formed `ar://` / `ipfs://` URI.
+    #[error("INVALID_URI: a uri is not an absolute ar:// or ipfs:// uri")]
+    InvalidUri,
 }
 
 impl PublishError {
@@ -115,8 +121,49 @@ impl PublishError {
             PublishError::InvalidDigest => "INVALID_DIGEST",
             PublishError::InvalidRecipient => "INVALID_RECIPIENT",
             PublishError::UnsupportedHashAlg => "UNSUPPORTED_HASH_ALG",
+            PublishError::InvalidSupersedes => "INVALID_SUPERSEDES",
+            PublishError::InvalidUri => "INVALID_URI",
         }
     }
+}
+
+/// The transaction-hash width `supersedes` carries as lowercase hex.
+const SUPERSEDES_HEX_LENGTH: usize = 64;
+
+/// Parse a `supersedes` value into the 32-byte transaction hash the record
+/// carries, or `None` when it is not exactly 64 hex characters. Shared by every
+/// producer path so `supersedes` validation is identical across the SDK.
+pub(crate) fn parse_supersedes_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() != SUPERSEDES_HEX_LENGTH {
+        return None;
+    }
+    hex::decode(value).ok()
+}
+
+/// Validate an optional URI list against the fetch set, returning it unchanged
+/// when every entry is well-formed. The per-URI grammar is the SAME strict
+/// [`crate::poe_standard::is_fetch_set_uri`] the canonical record validator
+/// enforces, so a producer can never emit a record a verifier would reject on
+/// its content URIs.
+fn validate_uris(uris: Option<&Vec<String>>) -> Result<Option<Vec<String>>, PublishError> {
+    let Some(uris) = uris else {
+        return Ok(None);
+    };
+    if uris
+        .iter()
+        .any(|uri| !crate::poe_standard::is_fetch_set_uri(uri))
+    {
+        return Err(PublishError::InvalidUri);
+    }
+    Ok(Some(uris.clone()))
+}
+
+/// Parse an optional `supersedes` value into record bytes, mapping a malformed
+/// value to [`PublishError::InvalidSupersedes`].
+fn resolve_supersedes(supersedes: Option<&str>) -> Result<Option<Vec<u8>>, PublishError> {
+    supersedes
+        .map(|value| parse_supersedes_hex(value).ok_or(PublishError::InvalidSupersedes))
+        .transpose()
 }
 
 /// The error a high-level publish helper returns.
@@ -201,6 +248,26 @@ pub(crate) fn hash_content(bytes: &[u8], alg: SupportedHashAlg) -> Vec<u8> {
         SupportedHashAlg::Sha2_256 => sha256(bytes).to_vec(),
         SupportedHashAlg::Blake2b256 => blake2b256(bytes).to_vec(),
     }
+}
+
+/// Resolve the effective co-hash algorithm set from a primary choice plus any
+/// extra algorithms: the union in first-seen order, deduplicated by wire id,
+/// defaulting to a single SHA-256 when both are empty. A single algorithm
+/// therefore encodes identically to the pre-co-hash behaviour.
+pub(crate) fn resolve_hash_algs(
+    primary: Option<SupportedHashAlg>,
+    extra: &[SupportedHashAlg],
+) -> Vec<SupportedHashAlg> {
+    let mut out: Vec<SupportedHashAlg> = Vec::new();
+    for alg in primary.into_iter().chain(extra.iter().copied()) {
+        if !out.iter().any(|a| a.as_str() == alg.as_str()) {
+            out.push(alg);
+        }
+    }
+    if out.is_empty() {
+        out.push(SupportedHashAlg::Sha2_256);
+    }
+    out
 }
 
 /// Validate a signer's public key shape before use.
@@ -581,15 +648,20 @@ pub fn publish_content(
     if let Some(signer) = input.signer {
         assert_signer(signer)?;
     }
-    let hash_alg = input.hash_alg.unwrap_or(SupportedHashAlg::Sha2_256);
-    let digest = hash_content(&input.content, hash_alg);
+    let uris = validate_uris(input.uris.as_ref())?;
+    let supersedes = resolve_supersedes(input.supersedes.as_deref())?;
+    let hashes: Vec<(String, Vec<u8>)> = resolve_hash_algs(input.hash_alg, &input.hash_algs)
+        .into_iter()
+        .map(|alg| (alg.as_str().to_string(), hash_content(&input.content, alg)))
+        .collect();
     let record = PoeRecord {
         v: 1,
         items: Some(vec![ItemEntry {
-            hashes: vec![(hash_alg.as_str().to_string(), digest)],
-            uris: None,
+            hashes,
+            uris,
             enc: None,
         }]),
+        supersedes,
         ..PoeRecord::default()
     };
     let record_bytes = encode_record(&record, input.signer)?;
@@ -613,6 +685,8 @@ pub fn publish_prehashed(
     if let Some(signer) = input.signer {
         assert_signer(signer)?;
     }
+    let uris = validate_uris(input.uris.as_ref())?;
+    let supersedes = resolve_supersedes(input.supersedes.as_deref())?;
     let present: Vec<&(SupportedHashAlg, String)> = input
         .hashes
         .iter()
@@ -633,9 +707,10 @@ pub fn publish_prehashed(
         v: 1,
         items: Some(vec![ItemEntry {
             hashes,
-            uris: None,
+            uris,
             enc: None,
         }]),
+        supersedes,
         ..PoeRecord::default()
     };
     let record_bytes = encode_record(&record, input.signer)?;
@@ -678,6 +753,7 @@ pub fn publish_merkle(
     if input.leaves.is_empty() {
         return Err(PublishError::InvalidLeaves.into());
     }
+    let supersedes = resolve_supersedes(input.supersedes.as_deref())?;
 
     let mut leaves: Vec<[u8; LEAF_DIGEST_LENGTH]> = Vec::with_capacity(input.leaves.len());
     for leaf in &input.leaves {
@@ -700,7 +776,7 @@ pub fn publish_merkle(
     let shape = RecordShape {
         items: vec![],
         signed: input.signer.is_some(),
-        supersedes: false,
+        supersedes: supersedes.is_some(),
         merkle: Some(MerkleShape {
             alg: MERKLE_ALG_ID.to_string(),
             uris: vec![arweave_uri_placeholder()],
@@ -730,6 +806,7 @@ pub fn publish_merkle(
     let record = PoeRecord {
         v: 1,
         merkle: Some(vec![merkle_entry]),
+        supersedes,
         ..PoeRecord::default()
     };
     let record_bytes = encode_record(&record, input.signer)?;

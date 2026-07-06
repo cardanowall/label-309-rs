@@ -26,8 +26,10 @@ use crate::client::publish::{
 };
 use crate::client::resumable::{abandon_session, upload_resumable, ResumableUploadError};
 use crate::client::sealed::{
-    publish_sealed, quote_prepared_seal, submit_sealed, QuotePreparedSealInput, SealedSubmission,
-    SubmitSealedError, SubmitSealedInput,
+    publish_passphrase_sealed, publish_sealed, quote_prepared_passphrase_seal, quote_prepared_seal,
+    submit_passphrase_sealed, submit_sealed, PublishPassphraseSealedInput,
+    QuotePreparedPassphraseSealInput, QuotePreparedSealInput, SealedSubmission,
+    SubmitPassphraseSealedInput, SubmitSealedError, SubmitSealedInput,
 };
 use crate::client::transport::{MultipartField, RequestBody};
 use crate::client::types::{
@@ -317,6 +319,50 @@ impl<'t> PoeNamespace<'t> {
         input: &SubmitSealedInput<'_>,
     ) -> Result<SealedSubmission, SubmitSealedError> {
         submit_sealed(&self.config, input)
+    }
+
+    /// One-shot passphrase-sealed publish: seal under a passphrase, quote,
+    /// upload, and submit
+    /// ([`passphrase_seal_prepare`](crate::client::sealed::passphrase_seal_prepare)
+    /// + [`submit_passphrase_sealed`](Self::submit_passphrase_sealed) in one call).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubmitSealedError`]; a failure after any completed upload
+    /// carries the finished receipts.
+    pub fn publish_passphrase_sealed(
+        &self,
+        input: &PublishPassphraseSealedInput<'_>,
+    ) -> Result<SealedSubmission, SubmitSealedError> {
+        publish_passphrase_sealed(&self.config, input)
+    }
+
+    /// Price a prepared passphrase seal without uploading anything — the
+    /// two-phase passphrase flow's price preview.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PublishHelperError`] on a signer-shape, supersedes, or HTTP
+    /// failure.
+    pub fn quote_prepared_passphrase_seal(
+        &self,
+        input: &QuotePreparedPassphraseSealInput<'_>,
+    ) -> Result<QuoteResponse, PublishHelperError> {
+        quote_prepared_passphrase_seal(&self.config, input)
+    }
+
+    /// Submit a prepared passphrase seal: quote → price cap → per-item uploads
+    /// (skipping validated receipts) → quote refresh → encode → publish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubmitSealedError`]; a failure after any completed upload
+    /// carries the finished receipts for resume.
+    pub fn submit_passphrase_sealed(
+        &self,
+        input: &SubmitPassphraseSealedInput<'_>,
+    ) -> Result<SealedSubmission, SubmitSealedError> {
+        submit_passphrase_sealed(&self.config, input)
     }
 
     /// High-level Merkle-batch publish: commit N leaves under one root, quote

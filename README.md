@@ -37,9 +37,8 @@ SDK.
 
 Add it from crates.io:
 
-```toml
-[dependencies]
-cardanowall = "0.10"
+```bash
+cargo add cardanowall
 ```
 
 Or track the source repository directly:
@@ -134,6 +133,10 @@ let report = verify_tx(&input);
 assert_eq!(report.verdict, Verdict::Valid);
 ```
 
+The same keyring opens a **passphrase-sealed** record: push a
+`Decryption::Passphrase { passphrase }` entry instead of (or alongside) a
+recipient key, and it is tried against every sealed item.
+
 ### Sign a record off-host from a master seed
 
 The seed-derived signer holds the Ed25519 secret in-memory and exposes only the
@@ -186,9 +189,13 @@ handful of one-call helpers; the SDK builds the canonical-CBOR record
 client-side and never holds a chain key.
 
 For a hash-only anchor, `client.poe().publish_content(...)` /
-`publish_prehashed(...)` take a `quote_id` from `client.poe().quote(...)`. The
-sealed-PoE and Merkle helpers below quote **internally** from an exact-width
-record-size estimate, so there is no quote id to thread through.
+`publish_prehashed(...)` take a `quote_id` from `client.poe().quote(...)`.
+`PublishContentInput` co-hashes the content under several algorithms via
+`hash_algs` (e.g. `sha2-256` + `blake2b-256`, bound into one item), and both
+content inputs accept optional `uris` (already-pinned `ar://` / `ipfs://`
+content mirrors) and a `supersedes` link to an earlier record. The sealed-PoE
+and Merkle helpers below quote **internally** from an exact-width record-size
+estimate, so there is no quote id to thread through.
 
 #### Sealed PoE — two phases with crash-safe resume
 
@@ -244,6 +251,38 @@ one-shot wrapper for when nothing needs to survive a crash. For an air-gapped
 flow, `sealed_record` / `encode_sealed_record` assemble and encode the record
 from prepared material plus the uploaded URIs with no network at all.
 
+#### Passphrase-sealed PoE
+
+To deliver to someone who has no Label 309 identity, seal to a **shared
+passphrase** instead of recipient keys: anyone who knows it can open the record,
+with no delivery address involved. The two-phase `passphrase_seal_prepare` +
+`submit_passphrase_sealed` surface (and the `quote_prepared_passphrase_seal`
+preview) mirrors the recipient flow — same `UploadReceipt` resume, same
+`SealedSubmission` result. Here is the one-shot wrapper, co-hashing the item
+under both algorithms:
+
+```rust
+use cardanowall::client::{PublishPassphraseSealedInput, SealPrepareItem, SupportedHashAlg};
+
+// Read the passphrase from the environment (or a prompt) — never a
+// source-embedded literal.
+let content = b"quarterly numbers".to_vec();
+let passphrase = std::env::var("SEAL_PASSPHRASE")?;
+
+let submission = client.poe().publish_passphrase_sealed(
+    &PublishPassphraseSealedInput::new(vec![SealPrepareItem::new(&content)], passphrase)
+        .with_hash_algs(vec![SupportedHashAlg::Sha2_256, SupportedHashAlg::Blake2b256])
+        .with_max_usd_micros(500_000),        // ≤ $0.50
+)?;
+println!("sealed to a passphrase: {}", submission.response.id);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A recipient opens it by supplying the passphrase to the verifier
+(`Decryption::Passphrase { passphrase }` in the `VerifyTxInput` keyring); the
+passphrase joins the same keyring as any recipient key and is tried against
+every sealed item.
+
 #### Merkle batch
 
 `publish_merkle` commits N leaf hashes under one RFC 9162 root, uploads the
@@ -268,18 +307,18 @@ println!("root {} over {} leaves", published.root, published.leaf_count);
 
 ## API overview
 
-| Module                                   | Surface                                                                                                                                                                                                                                                                  |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hash`                                   | `sha256`, `blake2b256`, `dual_hash`, `dual_hash_stream`; `SHA2_256_ID`, `BLAKE2B_256_ID`                                                                                                                                                                                 |
-| `poe_standard`                           | `validate_poe_record`, `encode_poe_record`, `encode_record_body_for_signing`, `chunk_bytes` / `bytes_chunk_array_concat`, `chunk_uri` / `reconstruct_chunked_uri`; `PoeRecord`, `ValidateResult`, `ValidatorOptions`, `ErrorCode`                                        |
-| `verifier`                               | `verify_tx`, `VerifyTxInput`, `VerifyReport`, `Verdict`, `Profile`, `Decryption`; `verify_record_signatures`, `extract_label_309_metadata`, `resolve_cardano_tx`, `verify_report_to_dict`                                                                                |
-| `client`                                 | `Label309Client`, `Label309ClientConfig`; namespaces `poe()` / `records()` / `account()`; publish helpers (`publish_content` / `publish_merkle` / two-phase `seal_prepare` + `submit_sealed`), `Signer`, off-host signing helpers, `Label309HttpError`, `ProblemDetails` |
-| `seed_derive`                            | `signer_from_seed`, `derive_ed25519_keypair`, `derive_x25519_keypair`, `derive_mlkem768x25519_keypair`, `derive_bookmark_key`                                                                                                                                            |
-| `sealed_poe`                             | `ecies_sealed_poe_wrap_secure`, `ecies_sealed_poe_unwrap`, `ecies_sealed_poe_trial_decrypt`, envelope/slots/kem/aead                                                                                                                                                     |
-| `recipient`                              | `encode_age_x25519_recipient`, `encode_age_xwing_recipient`, `parse_age_recipient`, bech32 helpers                                                                                                                                                                       |
-| `merkle`                                 | `merkle_root`, `merkle_inclusion_proof`, `verify_inclusion`, `encode_leaves_list` / `decode_leaves_list`                                                                                                                                                                 |
-| `kdf`                                    | `hkdf_sha256`                                                                                                                                                                                                                                                            |
-| `cbor`, `cose`, `hex`, `ids`, `webhooks` | canonical CBOR, COSE_Sign1, hex, wire identifiers, webhook signature verification                                                                                                                                                                                        |
+| Module                                   | Surface                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hash`                                   | `sha256`, `blake2b256`, `dual_hash`, `dual_hash_stream`; `SHA2_256_ID`, `BLAKE2B_256_ID`                                                                                                                                                                                                                                                                                                                                           |
+| `poe_standard`                           | `validate_poe_record`, `encode_poe_record`, `encode_record_body_for_signing`, `chunk_bytes` / `bytes_chunk_array_concat`, `chunk_uri` / `reconstruct_chunked_uri`; `PoeRecord`, `ValidateResult`, `ValidatorOptions`, `ErrorCode`                                                                                                                                                                                                  |
+| `verifier`                               | `verify_tx`, `VerifyTxInput`, `VerifyReport`, `Verdict`, `Profile`, `Decryption`; `verify_record_signatures`, `extract_label_309_metadata`, `resolve_cardano_tx`, `verify_report_to_dict`                                                                                                                                                                                                                                          |
+| `client`                                 | `Label309Client`, `Label309ClientConfig`; namespaces `poe()` / `records()` / `account()`; publish helpers (`publish_content` with `hash_algs` co-hashing + `uris`, `publish_merkle`, two-phase `seal_prepare` + `submit_sealed`, and the passphrase seal `passphrase_seal_prepare` + `submit_passphrase_sealed` / one-shot `publish_passphrase_sealed`), `Signer`, off-host signing helpers, `Label309HttpError`, `ProblemDetails` |
+| `seed_derive`                            | `signer_from_seed`, `derive_ed25519_keypair`, `derive_x25519_keypair`, `derive_mlkem768x25519_keypair`, `derive_bookmark_key`                                                                                                                                                                                                                                                                                                      |
+| `sealed_poe`                             | `ecies_sealed_poe_wrap_secure`, `ecies_sealed_poe_unwrap`, `ecies_sealed_poe_trial_decrypt`, envelope/slots/kem/aead                                                                                                                                                                                                                                                                                                               |
+| `recipient`                              | `encode_age_x25519_recipient`, `encode_age_xwing_recipient`, `parse_age_recipient`, bech32 helpers                                                                                                                                                                                                                                                                                                                                 |
+| `merkle`                                 | `merkle_root`, `merkle_inclusion_proof`, `verify_inclusion`, `encode_leaves_list` / `decode_leaves_list`                                                                                                                                                                                                                                                                                                                           |
+| `kdf`                                    | `hkdf_sha256`                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `cbor`, `cose`, `hex`, `ids`, `webhooks` | canonical CBOR, COSE_Sign1, hex, wire identifiers, webhook signature verification                                                                                                                                                                                                                                                                                                                                                  |
 
 The crate denies `unsafe_code` and missing docs; `cargo doc` is the exhaustive,
 always-current reference.

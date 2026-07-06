@@ -584,6 +584,9 @@ fn publish_content_signs_and_posts_single_item_record() {
             content: b"hello world".to_vec(),
             quote_id: QUOTE_ID.to_string(),
             hash_alg: None,
+            hash_algs: Vec::new(),
+            uris: None,
+            supersedes: None,
             signer: Some(&signer),
             idempotency_key: None,
         })
@@ -623,6 +626,9 @@ fn publish_content_unsigned_omits_sigs() {
             content: b"hello".to_vec(),
             quote_id: QUOTE_ID.to_string(),
             hash_alg: None,
+            hash_algs: Vec::new(),
+            uris: None,
+            supersedes: None,
             signer: None,
             idempotency_key: None,
         })
@@ -646,6 +652,9 @@ fn publish_content_supports_blake2b_256() {
             content: vec![0xaa, 0xbb, 0xcc],
             quote_id: QUOTE_ID.to_string(),
             hash_alg: Some(SupportedHashAlg::Blake2b256),
+            hash_algs: Vec::new(),
+            uris: None,
+            supersedes: None,
             signer: None,
             idempotency_key: None,
         })
@@ -671,6 +680,8 @@ fn publish_prehashed_validates_and_posts_supplied_digest() {
         .publish_prehashed(&PublishPrehashedInput {
             hashes: vec![(SupportedHashAlg::Sha2_256, digest.clone())],
             quote_id: QUOTE_ID.to_string(),
+            uris: None,
+            supersedes: None,
             signer: None,
             idempotency_key: None,
         })
@@ -693,6 +704,8 @@ fn publish_prehashed_rejects_wrong_length_digest() {
         .publish_prehashed(&PublishPrehashedInput {
             hashes: vec![(SupportedHashAlg::Sha2_256, "aabb".to_string())],
             quote_id: QUOTE_ID.to_string(),
+            uris: None,
+            supersedes: None,
             signer: None,
             idempotency_key: None,
         })

@@ -9,6 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > release. Pre-1.0 versions do not carry the stability guarantees of
 > [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-07-06
+
+### Added
+
+- Passphrase two-phase sealed publishing on a dedicated surface — `passphrase_seal_prepare` then `submit_passphrase_sealed` (or the one-shot `publish_passphrase_sealed`). Every item's content-encryption key is wrapped by an Argon2id-derived key (`PassphraseKdfParams`) so anyone holding the passphrase can open the record, and `quote_prepared_passphrase_seal` / `passphrase_sealed_record` / `encode_passphrase_sealed_record` give the passphrase path the same quote-preview / offline-prepare / air-gap seams as the recipient path.
+- Multi-hash sealed prepare — a sealed item can be prepared under several hash algorithms at once, and `supersedes` / `uris` are carried on the Merkle and content inputs, mirroring the sealed input.
+
+### Changed
+
+- Secret-bearing sealed and verifier types now carry a redacting `Debug`: a recipient key bundle, a prepared seal, and the decrypted-plaintext types render a count-only summary instead of their bytes, so a `{:?}` log line or a formatted error can no longer leak a recipient private key or a sealed plaintext. Field access is untouched.
+- Fetch-set URI validation is single-sourced at the sealed receipt seam, so the SDK and CLI reject the same non-fetch-set URIs identically.
+
 ## [0.10.0] - 2026-07-05
 
 ### Breaking

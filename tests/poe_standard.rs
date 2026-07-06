@@ -351,6 +351,73 @@ fn json_to_cbor(value: &Value) -> CborValue {
     }
 }
 
+/// The co-hash item byte oracle: one content item carrying both `sha2-256`
+/// and `blake2b-256` encodes to a fixed canonical-CBOR record, and the encoding
+/// is independent of the order the algorithms were supplied in — the canonical
+/// encoder sorts the `hashes` map by length-first key order, so `sha2-256`
+/// (8 bytes) always precedes `blake2b-256` (11 bytes) on the wire. This is the
+/// producer-side contract the CLI/SDK co-hash flags rely on.
+#[test]
+fn cohash_item_record_encodes_deterministically_regardless_of_input_order() {
+    let path = common::crypto_core_fixtures().join("poe-record/cohash-item-record.json");
+    let fixture = common::read_fixture_json(&path);
+    let content = hex::decode(fixture["content_hex"].as_str().unwrap()).unwrap();
+
+    // The pinned digests genuinely derive from the content under each algorithm.
+    let sha = cardanowall::hash::sha256(&content).to_vec();
+    let blake = cardanowall::hash::blake2b256(&content).to_vec();
+    assert_eq!(
+        hex::encode(&sha),
+        fixture["hashes"]["sha2-256"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(&blake),
+        fixture["hashes"]["blake2b-256"].as_str().unwrap()
+    );
+
+    let record_with = |hashes: Vec<(String, Vec<u8>)>| PoeRecord {
+        v: 1,
+        items: Some(vec![ItemEntry {
+            hashes,
+            uris: None,
+            enc: None,
+        }]),
+        ..PoeRecord::default()
+    };
+
+    let expected = fixture["cbor_hex"].as_str().unwrap();
+    // Supplied sha2-256 first...
+    let sha_first = record_with(vec![
+        ("sha2-256".to_string(), sha.clone()),
+        ("blake2b-256".to_string(), blake.clone()),
+    ]);
+    assert_eq!(
+        hex::encode(&encode_poe_record(&sha_first).unwrap()),
+        expected,
+        "co-hash record must match the pinned bytes"
+    );
+    // ...and blake2b-256 first: the canonical encoder yields identical bytes.
+    let blake_first = record_with(vec![
+        ("blake2b-256".to_string(), blake),
+        ("sha2-256".to_string(), sha),
+    ]);
+    assert_eq!(
+        hex::encode(&encode_poe_record(&blake_first).unwrap()),
+        expected,
+        "co-hash encoding must be independent of the supplied algorithm order"
+    );
+
+    // The record is structurally valid (default options: no crit, no envelope).
+    assert!(
+        validate_poe_record(
+            &hex::decode(expected).unwrap(),
+            &ValidatorOptions::default()
+        )
+        .is_ok(),
+        "the co-hash record must pass structural validation"
+    );
+}
+
 #[test]
 fn frozen_record_vector_reproduces_full_and_body_cbor() {
     let path =
