@@ -71,7 +71,9 @@ pub use stream::{
 };
 pub use stream_io::{
     ecies_sealed_poe_seal_stream, ecies_sealed_poe_seal_stream_with_rng,
-    ecies_sealed_poe_unwrap_stream, StreamSealArgs, StreamUnwrapArgs, StreamUnwrapOutcome,
+    ecies_sealed_poe_unwrap_stream, passphrase_sealed_poe_open_stream,
+    passphrase_sealed_poe_seal_stream, PassphraseStreamOpenArgs, PassphraseStreamOpenOutcome,
+    PassphraseStreamSealArgs, StreamSealArgs, StreamUnwrapArgs, StreamUnwrapOutcome,
 };
 pub use transcript::{
     compute_passphrase_hash, compute_slots_hash, item_hashes_hash, passphrase_payload_key,

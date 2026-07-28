@@ -66,7 +66,7 @@ use crate::client::types::{
     PublishResponse, PublishSealedInput, QuoteInput, QuoteResponse, SealedKemChoice,
     SupportedHashAlg,
 };
-use crate::estimate::{ItemShape, RecordShape, COSE_SIGN1_PATH1_BYTES};
+use crate::estimate::{EncShape, ItemShape, RecordShape, COSE_SIGN1_PATH1_BYTES};
 use crate::hash::sha256;
 use crate::poe_standard::{
     encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, PassphraseBlock, PoeRecord,
@@ -1171,8 +1171,10 @@ fn prepared_quote_input(prepared: &PreparedSeal, signed: bool, supersedes: bool)
             .map(|item| ItemShape {
                 hash_algs: item.hashes.keys().cloned().collect(),
                 uris: vec![arweave_uri_placeholder()],
-                recipient_count: item.envelope.slots.len() as u64,
-                kem: Some(kem),
+                enc: Some(EncShape::Kem {
+                    kem,
+                    recipient_count: item.envelope.slots.len() as u64,
+                }),
             })
             .collect(),
         signed,

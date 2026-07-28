@@ -1,4 +1,7 @@
-//! Streaming sealed-PoE seal and unwrap over [`Read`]/[`Write`].
+//! Streaming sealed-PoE seal and open over [`Read`]/[`Write`], for both
+//! key-delivery paths: the KEM slots path (`ecies_sealed_poe_seal_stream` /
+//! `ecies_sealed_poe_unwrap_stream`) and the passphrase path
+//! (`passphrase_sealed_poe_seal_stream` / `passphrase_sealed_poe_open_stream`).
 //!
 //! These are bounded-memory wrappers around the public
 //! [`StreamSealer`] /
@@ -8,12 +11,15 @@
 //! whole ciphertext in memory — peak memory is one 64 KiB plaintext chunk plus
 //! one 64 KiB + 16 sealed chunk.
 //!
-//! The output is **byte-identical** to the buffered
+//! The output is **byte-identical** to the buffered path for the same inputs —
 //! [`ecies_sealed_poe_wrap_secure`](super::wrap::ecies_sealed_poe_wrap_secure)
-//! for the same CEK / nonce, because the envelope (slots + `slots_mac`) and the
-//! content `payload_key` are a pure function of the CEK, nonce, recipients, and
-//! the item's `hashes` — not of the plaintext — so they are resolved up front,
-//! then the body is driven through the exact same chunk machine the buffered
+//! for the same CEK / nonce, and
+//! [`passphrase_sealed_poe_seal`](super::passphrase::passphrase_sealed_poe_seal)
+//! for the same passphrase / salt / params / nonce — because the envelope
+//! material (slots + `slots_mac`, or the passphrase commitment header) and the
+//! content `payload_key` are a pure function of the key inputs, nonce, and the
+//! item's `hashes` — not of the plaintext — so they are resolved up front, then
+//! the body is driven through the exact same chunk machine the buffered
 //! `stream_seal` uses.
 //!
 //! ## Source read boundaries are not STREAM chunk boundaries
@@ -49,12 +55,20 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use super::errors::{EciesSealedPoeError, EciesSealedPoeErrorCode};
-use super::slots::SealedEnvelope;
+use super::normalize::normalize_passphrase;
+use super::passphrase::{
+    argon2_cek, assert_kdf_inputs, assert_wire_identifiers, passphrase_commitment,
+    MIN_PASSPHRASE_BLOB_LENGTH, PASSPHRASE_COMMITMENT_LENGTH, PASSPHRASE_KDF_ARGON2ID,
+};
+use super::slots::{SealedEnvelope, AEAD_CHACHA20_POLY1305_STREAM64K};
 use super::stream::{StreamOpener, StreamSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE, TAG_SIZE};
-use super::transcript::slots_payload_key;
+use super::transcript::{
+    compute_passphrase_hash, item_hashes_hash, passphrase_payload_key, slots_payload_key,
+};
 use super::unwrap::{
     ecies_sealed_poe_trial_decrypt, TrialDecryptKeys, TrialDecryptResult, UnwrapFailureReason,
     UnwrapKeys,
@@ -540,4 +554,257 @@ fn check_cancel(cancel: Option<&dyn Fn() -> bool>) -> Result<(), EciesSealedPoeE
         }
     }
     Ok(())
+}
+
+// ===========================================================================
+// The passphrase path
+// ===========================================================================
+
+/// Inputs to the streaming passphrase seal
+/// ([`passphrase_sealed_poe_seal_stream`]).
+///
+/// The plaintext is consumed from `plaintext` and the blob
+/// (`commitment(32) || STREAM chunks`) is written to `ciphertext_out`, one
+/// 64 KiB chunk at a time; neither is ever fully buffered. `passphrase`,
+/// `salt`, `m`/`t`/`p`, `nonce`, and `hashes` carry the same meaning as on
+/// [`PassphraseSealArgs`](super::passphrase::PassphraseSealArgs) — the caller
+/// supplies them exactly as they will appear on the wire, so the blob is
+/// byte-identical to the buffered seal's for the same inputs.
+pub struct PassphraseStreamSealArgs<'a, R: Read, W: Write> {
+    /// The plaintext source, streamed and never fully buffered.
+    pub plaintext: R,
+    /// The sink the blob is written to: the 32-byte commitment header first,
+    /// then the sealed STREAM, 64 KiB (+16) at a time.
+    pub ciphertext_out: W,
+    /// The passphrase; normalized under `cardano-poe-pw-norm-v1` before the
+    /// KDF.
+    pub passphrase: &'a str,
+    /// The Argon2id salt (16–64 bytes, fresh per envelope).
+    pub salt: &'a [u8],
+    /// Argon2id memory cost in KiB.
+    pub m: u64,
+    /// Argon2id iteration count.
+    pub t: u64,
+    /// Argon2id parallelism.
+    pub p: u64,
+    /// The 24-byte envelope-unique nonce.
+    pub nonce: &'a [u8],
+    /// The item's content-hash map, bound into the commitment.
+    pub hashes: &'a BTreeMap<String, Vec<u8>>,
+    /// Cooperative cancellation: checked once per chunk before it is sealed.
+    /// When it returns `true` the seal stops and returns
+    /// [`EciesSealedPoeErrorCode::Cancelled`].
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+}
+
+/// Seal a plaintext stream under a passphrase, writing the blob
+/// `commitment(32) || STREAM chunks` to `args.ciphertext_out`.
+///
+/// The commitment header is a pure function of the passphrase, the KDF
+/// inputs, the nonce, and the item's `hashes` — never the plaintext — so it is
+/// derived up front through the exact same validated path the buffered
+/// [`passphrase_sealed_poe_seal`](super::passphrase::passphrase_sealed_poe_seal)
+/// uses, written first, and the body is then driven through the same chunk
+/// machine. The bytes written equal the buffered seal's blob for the same
+/// inputs.
+///
+/// # Errors
+///
+/// Returns an [`EciesSealedPoeError`] for the same malformed caller input as
+/// the buffered seal (salt outside 16–64 bytes, a nonce that is not 24 bytes,
+/// a raw passphrase over the input cap, a passphrase that normalizes to the
+/// empty string, or Argon2id rejecting its parameters),
+/// [`EciesSealedPoeErrorCode::IoError`] if a read or write fails, or
+/// [`EciesSealedPoeErrorCode::Cancelled`] if `cancel` returns `true`.
+pub fn passphrase_sealed_poe_seal_stream<R: Read, W: Write>(
+    mut args: PassphraseStreamSealArgs<'_, R, W>,
+) -> Result<(), EciesSealedPoeError> {
+    // The typed caller-input rejections fire in the buffered seal's exact
+    // order, so both surfaces report a malformed call identically.
+    assert_kdf_inputs(args.salt, args.nonce, args.m, args.t, args.p)?;
+    let normalized = normalize_passphrase(args.passphrase)?;
+    let mut cek = argon2_cek(&normalized, args.salt, args.m, args.t, args.p)?;
+
+    let hashes_hash = match item_hashes_hash(args.hashes) {
+        Ok(hash) => hash,
+        Err(e) => {
+            cek.zeroize();
+            return Err(e);
+        }
+    };
+    let pw_hash = compute_passphrase_hash(
+        AEAD_CHACHA20_POLY1305_STREAM64K,
+        args.nonce,
+        PASSPHRASE_KDF_ARGON2ID,
+        args.salt,
+        args.m,
+        args.t,
+        args.p,
+        &hashes_hash,
+    );
+    let commitment = passphrase_commitment(&cek, &pw_hash);
+
+    let mut payload_key = passphrase_payload_key(&cek, args.nonce);
+    cek.zeroize();
+
+    let result = write_all(&mut args.ciphertext_out, &commitment).and_then(|()| {
+        drive_seal(
+            &mut args.plaintext,
+            &mut args.ciphertext_out,
+            &payload_key,
+            args.cancel,
+        )
+    });
+    payload_key.zeroize();
+    result
+}
+
+/// The outcome of [`passphrase_sealed_poe_open_stream`].
+///
+/// `Opened` means the commitment verified and every content chunk
+/// authenticated: the plaintext written to `plaintext_out` is complete and
+/// integrity-checked per chunk — but still **tentative** until the caller's
+/// whole-item hash recompute passes. `Rejected` is the passphrase path's
+/// single generic rejection; anything already written to `plaintext_out` is
+/// partial and MUST be discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassphraseStreamOpenOutcome {
+    /// The commitment verified and the whole content STREAM opened. The bytes
+    /// written to `plaintext_out` are tentative until the caller re-hashes
+    /// them.
+    Opened,
+    /// The single generic rejection: a blob below the well-formedness floor,
+    /// a commitment mismatch (wrong passphrase, tampered salt / params /
+    /// header fields, or an envelope spliced onto a different hash claim), or
+    /// a STREAM failure. The causes are indistinguishable by design, exactly
+    /// as on the buffered
+    /// [`passphrase_sealed_poe_open`](super::passphrase::passphrase_sealed_poe_open).
+    Rejected,
+}
+
+/// Inputs to the streaming passphrase open
+/// ([`passphrase_sealed_poe_open_stream`]).
+///
+/// The blob (`commitment(32) || STREAM chunks`) is consumed from `blob` and
+/// the recovered plaintext is written to `plaintext_out` chunk by chunk;
+/// neither is fully buffered. The wire-carried fields carry the same meaning
+/// as on [`PassphraseOpenArgs`](super::passphrase::PassphraseOpenArgs).
+pub struct PassphraseStreamOpenArgs<'a, R: Read, W: Write> {
+    /// The ciphertext blob source: `commitment(32) || STREAM chunks`.
+    pub blob: R,
+    /// The sink each verified-per-chunk plaintext chunk is written to. The
+    /// bytes are TENTATIVE until the caller's whole-item hash recompute
+    /// passes.
+    pub plaintext_out: W,
+    /// The entered passphrase.
+    pub passphrase: &'a str,
+    /// The envelope's content-format identifier (`enc.aead`).
+    pub aead: &'a str,
+    /// The passphrase-KDF identifier (`enc.passphrase.alg`).
+    pub alg: &'a str,
+    /// The Argon2id salt (`enc.passphrase.salt`).
+    pub salt: &'a [u8],
+    /// Argon2id memory cost in KiB.
+    pub m: u64,
+    /// Argon2id iteration count.
+    pub t: u64,
+    /// Argon2id parallelism.
+    pub p: u64,
+    /// The 24-byte envelope nonce.
+    pub nonce: &'a [u8],
+    /// The item's content-hash map.
+    pub hashes: &'a BTreeMap<String, Vec<u8>>,
+    /// Cooperative cancellation: checked once per chunk before it is opened.
+    /// When it returns `true` the open stops and returns
+    /// [`EciesSealedPoeErrorCode::Cancelled`].
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+}
+
+/// Open a passphrase-path blob while streaming its body.
+///
+/// The blob's first 48 bytes (the commitment header plus the lone tag of the
+/// smallest well-formed STREAM) are read into a lookahead first; a source
+/// that ends before that floor is the same
+/// generic rejection the buffered open gives a short blob, and the Argon2id
+/// derivation is never run for it. The candidate CEK is then derived, the
+/// commitment recomputed over the received header fields and the item's
+/// `hashes`, and compared against the header **in constant time, before any
+/// STREAM chunk is opened** — preserving the buffered open's order. On a
+/// match the lookahead's body bytes are replayed ahead of the remaining
+/// source and the [`StreamOpener`] is driven with the same one-chunk EOF
+/// lookahead as the KEM-slots streaming open.
+///
+/// Returns a [`PassphraseStreamOpenOutcome`] the caller MUST inspect:
+/// `Rejected` means anything already written to `plaintext_out` is partial
+/// and MUST be discarded; `Opened` means the written plaintext is complete
+/// but tentative until the caller re-hashes it.
+///
+/// # Errors
+///
+/// Returns an [`EciesSealedPoeError`] only for malformed caller input (the
+/// same typed rejections, in the same order, as the buffered open), an I/O
+/// failure ([`EciesSealedPoeErrorCode::IoError`]), or cancellation
+/// ([`EciesSealedPoeErrorCode::Cancelled`]). A wrong passphrase, a tampered
+/// header, or a tampered body are the structured `Rejected` outcome, never an
+/// error.
+pub fn passphrase_sealed_poe_open_stream<R: Read, W: Write>(
+    mut args: PassphraseStreamOpenArgs<'_, R, W>,
+) -> Result<PassphraseStreamOpenOutcome, EciesSealedPoeError> {
+    // Typed caller-input rejections fire in the buffered open's pinned order —
+    // the item's hash claim, then passphrase normalization, then the envelope
+    // shape — and every one of them strictly precedes any blob-dependent
+    // generic failure.
+    let hashes_hash = item_hashes_hash(args.hashes)?;
+    let normalized = normalize_passphrase(args.passphrase)?;
+    assert_wire_identifiers(args.aead, args.alg)?;
+    assert_kdf_inputs(args.salt, args.nonce, args.m, args.t, args.p)?;
+
+    // A source that ends below the well-formedness floor cannot be a
+    // passphrase-path blob; rejecting it from the lookahead spends no Argon2
+    // work on it, exactly as the buffered open's length check does.
+    let mut lookahead = [0u8; MIN_PASSPHRASE_BLOB_LENGTH];
+    let filled = read_full_chunk(&mut args.blob, &mut lookahead)?;
+    if filled < MIN_PASSPHRASE_BLOB_LENGTH {
+        return Ok(PassphraseStreamOpenOutcome::Rejected);
+    }
+
+    let mut cek = argon2_cek(&normalized, args.salt, args.m, args.t, args.p)?;
+    let pw_hash = compute_passphrase_hash(
+        args.aead,
+        args.nonce,
+        args.alg,
+        args.salt,
+        args.m,
+        args.t,
+        args.p,
+        &hashes_hash,
+    );
+    let expected = passphrase_commitment(&cek, &pw_hash);
+    let header = &lookahead[..PASSPHRASE_COMMITMENT_LENGTH];
+    let commitment_ok: bool = expected.ct_eq(header).into();
+    if !commitment_ok {
+        cek.zeroize();
+        return Ok(PassphraseStreamOpenOutcome::Rejected);
+    }
+
+    let mut payload_key = passphrase_payload_key(&cek, args.nonce);
+    cek.zeroize();
+
+    // Replay the lookahead's body bytes (past the commitment header) ahead of
+    // the remaining source, then drive the shared open loop.
+    let mut body = lookahead[PASSPHRASE_COMMITMENT_LENGTH..].chain(args.blob);
+    let outcome = drive_open(
+        &mut body,
+        &mut args.plaintext_out,
+        &payload_key,
+        args.cancel,
+    );
+    payload_key.zeroize();
+    match outcome? {
+        StreamUnwrapOutcome::Matched => Ok(PassphraseStreamOpenOutcome::Opened),
+        // The open loop's tamper classification collapses into the passphrase
+        // path's single generic rejection (a wrong-key arm cannot occur: the
+        // commitment already matched).
+        StreamUnwrapOutcome::NotMatched { .. } => Ok(PassphraseStreamOpenOutcome::Rejected),
+    }
 }

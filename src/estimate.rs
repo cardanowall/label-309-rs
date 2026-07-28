@@ -23,7 +23,8 @@
 //! maxima for the AEAD/KEM identifier strings and the path-1 COSE_Sign1 (all of
 //! which are fixed-shape, so their maxima are exact upper bounds).
 
-use crate::sealed_poe::SealedKem;
+use crate::sealed_poe::passphrase::{ARGON2_M_MIN, ARGON2_P_MIN, ARGON2_T_MIN};
+use crate::sealed_poe::{SealedKem, MIN_PASSPHRASE_SALT_LENGTH};
 
 /// The pre-quote ceiling on the canonical record size, set just under the
 /// 14,500-byte per-record cap the reference gateway enforces at quote time. A
@@ -96,6 +97,33 @@ const fn str_bytes(len: u64) -> u64 {
     cbor_header_len(len).saturating_add(len)
 }
 
+/// The `enc` envelope shape of a sealed item: which key-delivery path the
+/// scheme-1 envelope uses, since the two encode to very different widths.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum EncShape {
+    /// KEM recipient slots. Each classical [`SealedKem::X25519`] slot carries
+    /// a 32-byte `epk` + 48-byte `wrap`; each hybrid
+    /// [`SealedKem::Mlkem768X25519`] slot carries a 1120-byte `kem_ct` +
+    /// 48-byte `wrap`; the envelope also carries the KEM id and the 32-byte
+    /// `slots_mac`.
+    Kem {
+        /// The KEM every slot is sealed under.
+        kem: SealedKem,
+        /// The number of recipient slots.
+        recipient_count: u64,
+    },
+    /// An Argon2id passphrase envelope
+    /// (`{scheme, aead, nonce, passphrase: {alg, salt, params}}` — no slots).
+    /// Charged at the canonical producer shape: the fixed `argon2id`
+    /// identifier, a 16-byte salt, and integer widths that cover the whole
+    /// `m` wire range plus `t` / `p` up to CBOR's one-byte immediate range
+    /// (23) — every parameter set the reference producers emit. A producer
+    /// choosing a longer salt or larger `t` / `p` must size its envelope by
+    /// building and measuring it.
+    Passphrase,
+}
+
 /// The shape of one content item to size. Every field maps to a CBOR component
 /// whose maximum encoded width the estimator sums.
 #[derive(Debug, Clone)]
@@ -107,13 +135,9 @@ pub struct ItemShape {
     /// The off-chain URIs this item will carry. Each is charged its full string
     /// width. Empty for a hash-only item.
     pub uris: Vec<String>,
-    /// The number of recipient slots (`0` for an unsealed item).
-    pub recipient_count: u64,
-    /// The KEM this item's envelope is sealed under, when sealed. Each classical
-    /// [`SealedKem::X25519`] slot carries a 32-byte `epk` + 48-byte `wrap`; each
-    /// hybrid [`SealedKem::Mlkem768X25519`] slot carries a 1120-byte `kem_ct` +
-    /// 48-byte `wrap`. `None` for an unsealed item (no `enc` block).
-    pub kem: Option<SealedKem>,
+    /// The sealed envelope's shape, when sealed. `None` for an unsealed item
+    /// (no `enc` block).
+    pub enc: Option<EncShape>,
 }
 
 /// The shape of the record to size: its content items plus an optional Merkle
@@ -153,7 +177,7 @@ impl ItemShape {
         if !self.uris.is_empty() {
             item_keys += 1;
         }
-        if self.kem.is_some() {
+        if self.enc.is_some() {
             item_keys += 1;
         }
         let mut item = container_header(item_keys); // the item map header
@@ -167,45 +191,77 @@ impl ItemShape {
         // uris: an array of URI strings.
         item = item.saturating_add(uris_bytes(&self.uris));
         // enc: the sealed envelope, when sealed.
-        if let Some(kem) = self.kem {
+        if let Some(enc) = self.enc {
             item = item.saturating_add(str_bytes(ENC_KEY));
-            item = item.saturating_add(self.envelope_bytes(kem));
+            item = item.saturating_add(envelope_bytes(enc));
         }
         item
     }
+}
 
-    /// The `enc` scheme-1 envelope: `{scheme, aead, nonce, kem, slots, slots_mac}`
-    /// (6 keys) plus one slot per recipient.
-    fn envelope_bytes(&self, kem: SealedKem) -> u64 {
-        let mut env = container_header(6); // the 6-key envelope map header
-        env += str_bytes(SCHEME_KEY) + uint_bytes(1); // scheme is the value `1`
-        env += str_bytes(AEAD_KEY) + str_bytes(AEAD_ID_BYTES);
-        env += str_bytes(NONCE_KEY) + str_bytes(ENVELOPE_NONCE_BYTES);
-        env += str_bytes(KEM_KEY) + str_bytes(KEM_ID_BYTES);
-        env += str_bytes(SLOTS_MAC_KEY) + str_bytes(SLOTS_MAC_BYTES);
-        // slots: an array of per-recipient slot maps. The recipient count is an
-        // unbounded caller input, so the per-slot total saturates instead of
-        // overflowing into an under-estimate.
-        env += str_bytes(SLOTS_KEY) + container_header(self.recipient_count);
-        let per_slot = match kem {
-            // `{epk: 32, wrap: 48}` — a 2-key map.
-            SealedKem::X25519 => {
-                container_header(2)
-                    + str_bytes(EPK_KEY)
-                    + str_bytes(SLOT_EPK_BYTES)
-                    + str_bytes(WRAP_KEY)
-                    + str_bytes(SLOT_WRAP_BYTES)
-            }
-            // `{kem_ct: 1120, wrap: 48}` — a 2-key map.
-            SealedKem::Mlkem768X25519 => {
-                container_header(2)
-                    + str_bytes(KEM_CT_KEY)
-                    + str_bytes(SLOT_KEM_CT_BYTES)
-                    + str_bytes(WRAP_KEY)
-                    + str_bytes(SLOT_WRAP_BYTES)
-            }
-        };
-        env.saturating_add(per_slot.saturating_mul(self.recipient_count))
+/// The `enc` scheme-1 envelope, by key-delivery path: the slots shape
+/// `{scheme, aead, nonce, kem, slots, slots_mac}` (6 keys) plus one slot per
+/// recipient, or the passphrase shape
+/// `{scheme, aead, nonce, passphrase: {alg, salt, params}}` (4 keys) at the
+/// canonical producer widths (see [`EncShape::Passphrase`]).
+fn envelope_bytes(enc: EncShape) -> u64 {
+    match enc {
+        EncShape::Kem {
+            kem,
+            recipient_count,
+        } => {
+            let mut env = container_header(6); // the 6-key envelope map header
+            env += str_bytes(SCHEME_KEY) + uint_bytes(1); // scheme is the value `1`
+            env += str_bytes(AEAD_KEY) + str_bytes(AEAD_ID_BYTES);
+            env += str_bytes(NONCE_KEY) + str_bytes(ENVELOPE_NONCE_BYTES);
+            env += str_bytes(KEM_KEY) + str_bytes(KEM_ID_BYTES);
+            env += str_bytes(SLOTS_MAC_KEY) + str_bytes(SLOTS_MAC_BYTES);
+            // slots: an array of per-recipient slot maps. The recipient count is
+            // an unbounded caller input, so the per-slot total saturates instead
+            // of overflowing into an under-estimate.
+            env += str_bytes(SLOTS_KEY) + container_header(recipient_count);
+            let per_slot = match kem {
+                // `{epk: 32, wrap: 48}` — a 2-key map.
+                SealedKem::X25519 => {
+                    container_header(2)
+                        + str_bytes(EPK_KEY)
+                        + str_bytes(SLOT_EPK_BYTES)
+                        + str_bytes(WRAP_KEY)
+                        + str_bytes(SLOT_WRAP_BYTES)
+                }
+                // `{kem_ct: 1120, wrap: 48}` — a 2-key map.
+                SealedKem::Mlkem768X25519 => {
+                    container_header(2)
+                        + str_bytes(KEM_CT_KEY)
+                        + str_bytes(SLOT_KEM_CT_BYTES)
+                        + str_bytes(WRAP_KEY)
+                        + str_bytes(SLOT_WRAP_BYTES)
+                }
+            };
+            env.saturating_add(per_slot.saturating_mul(recipient_count))
+        }
+        EncShape::Passphrase => {
+            // The 4-key envelope map: no kem, no slots, no slots_mac — the key
+            // commitment lives inside the ciphertext blob, not on chain.
+            let mut env = container_header(4);
+            env += str_bytes(SCHEME_KEY) + uint_bytes(1); // scheme is the value `1`
+            env += str_bytes(AEAD_KEY) + str_bytes(AEAD_ID_BYTES);
+            env += str_bytes(NONCE_KEY) + str_bytes(ENVELOPE_NONCE_BYTES);
+            // passphrase: `{alg, salt, params: {m, t, p}}` at the canonical
+            // producer widths — the fixed `argon2id` id, a 16-byte salt, and
+            // the registry-floor parameter integers (`m`'s floor already
+            // charges the full 4-byte-extension uint width, covering every
+            // wire-range `m`).
+            let mut params = container_header(3);
+            params += str_bytes(PARAM_NAME_KEY) + uint_bytes(ARGON2_M_MIN);
+            params += str_bytes(PARAM_NAME_KEY) + uint_bytes(ARGON2_T_MIN);
+            params += str_bytes(PARAM_NAME_KEY) + uint_bytes(ARGON2_P_MIN);
+            let mut block = container_header(3);
+            block += str_bytes(ALG_KEY) + str_bytes(PASSPHRASE_ALG_ID_BYTES);
+            block += str_bytes(SALT_KEY) + str_bytes(MIN_PASSPHRASE_SALT_LENGTH as u64);
+            block += str_bytes(PARAMS_KEY) + params;
+            env + str_bytes(PASSPHRASE_KEY) + block
+        }
     }
 }
 
@@ -332,6 +388,10 @@ const EPK_KEY: u64 = 3; // "epk"
 const KEM_CT_KEY: u64 = 6; // "kem_ct"
 const WRAP_KEY: u64 = 4; // "wrap"
 const COSE_SIGN1_KEY: u64 = 10; // "cose_sign1"
+const PASSPHRASE_KEY: u64 = 10; // "passphrase"
+const SALT_KEY: u64 = 4; // "salt"
+const PARAMS_KEY: u64 = 6; // "params"
+const PARAM_NAME_KEY: u64 = 1; // "m" / "t" / "p"
 
 /// A content-hash digest is 32 bytes for every algorithm the estimator supports
 /// (`sha2-256`, `blake2b-256`).
@@ -341,6 +401,8 @@ const DIGEST_BYTES: u64 = 32;
 const AEAD_ID_BYTES: u64 = 27;
 /// The longest KEM identifier (`mlkem768x25519`, 14 bytes).
 const KEM_ID_BYTES: u64 = 14;
+/// The sole passphrase-KDF identifier (`argon2id`, 8 bytes).
+const PASSPHRASE_ALG_ID_BYTES: u64 = 8;
 /// The exact byte length of a detached **path-1** COSE_Sign1, which is fully
 /// fixed-shape: a 4-element array (`0x84`) of the 38-byte protected header
 /// (`{1: -8, 4: <32-byte kid>}`, encoded as a 40-byte byte string), an empty
@@ -356,7 +418,8 @@ pub(crate) const COSE_SIGN1_PATH1_BYTES: u64 = 109;
 mod tests {
     use super::*;
     use crate::poe_standard::{
-        encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, MerkleCommit, PoeRecord, Slot,
+        encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, MerkleCommit,
+        PassphraseBlock, PoeRecord, Slot,
     };
     use crate::sealed_poe::{ecies_sealed_poe_wrap_secure, SealedSlots, WrapArgs};
     use crate::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
@@ -366,8 +429,7 @@ mod tests {
     fn single_item_shape(
         hash_algs: Vec<String>,
         uris: Vec<String>,
-        recipient_count: u64,
-        kem: Option<SealedKem>,
+        enc: Option<EncShape>,
         signed: bool,
         supersedes: bool,
     ) -> RecordShape {
@@ -375,8 +437,7 @@ mod tests {
             items: vec![ItemShape {
                 hash_algs,
                 uris,
-                recipient_count,
-                kem,
+                enc,
             }],
             signed,
             supersedes,
@@ -459,7 +520,7 @@ mod tests {
 
     #[test]
     fn hash_only_single_alg_is_bounded() {
-        let shape = single_item_shape(vec!["sha2-256".to_string()], vec![], 0, None, false, false);
+        let shape = single_item_shape(vec!["sha2-256".to_string()], vec![], None, false, false);
         let record = PoeRecord {
             v: 1,
             items: Some(vec![ItemEntry {
@@ -479,7 +540,6 @@ mod tests {
         let shape = single_item_shape(
             vec!["sha2-256".to_string(), "blake2b-256".to_string()],
             vec![],
-            0,
             None,
             true,
             true,
@@ -507,7 +567,6 @@ mod tests {
         let shape = single_item_shape(
             vec!["sha2-256".to_string(), "blake2b-256".to_string()],
             vec![uri.clone()],
-            0,
             None,
             false,
             false,
@@ -538,8 +597,7 @@ mod tests {
             shapes.push(ItemShape {
                 hash_algs: vec!["sha2-256".to_string(), "blake2b-256".to_string()],
                 uris: vec![uri.clone()],
-                recipient_count: 0,
-                kem: None,
+                enc: None,
             });
             items.push(ItemEntry {
                 hashes: vec![
@@ -578,8 +636,7 @@ mod tests {
             items: vec![ItemShape {
                 hash_algs: vec!["sha2-256".to_string(), "blake2b-256".to_string()],
                 uris: vec![item_uri.clone()],
-                recipient_count: 0,
-                kem: None,
+                enc: None,
             }],
             signed: false,
             supersedes: false,
@@ -627,8 +684,10 @@ mod tests {
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
-            recipients.len() as u64,
-            Some(SealedKem::X25519),
+            Some(EncShape::Kem {
+                kem: SealedKem::X25519,
+                recipient_count: recipients.len() as u64,
+            }),
             false,
             false,
         );
@@ -669,8 +728,10 @@ mod tests {
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
-            recipients.len() as u64,
-            Some(SealedKem::Mlkem768X25519),
+            Some(EncShape::Kem {
+                kem: SealedKem::Mlkem768X25519,
+                recipient_count: recipients.len() as u64,
+            }),
             true,
             false,
         );
@@ -732,7 +793,7 @@ mod tests {
         );
         record.sigs = Some(vec![assembled.sig_entry]);
         // And the record carrying it must still be a true upper bound.
-        let shape = single_item_shape(vec!["sha2-256".to_string()], vec![], 0, None, true, false);
+        let shape = single_item_shape(vec!["sha2-256".to_string()], vec![], None, true, false);
         assert_upper_bound(&shape, &record);
     }
 
@@ -765,8 +826,10 @@ mod tests {
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
-            recipients.len() as u64,
-            Some(SealedKem::Mlkem768X25519),
+            Some(EncShape::Kem {
+                kem: SealedKem::Mlkem768X25519,
+                recipient_count: recipients.len() as u64,
+            }),
             true,
             false,
         );
@@ -819,8 +882,10 @@ mod tests {
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
-            recipient_count,
-            Some(SealedKem::Mlkem768X25519),
+            Some(EncShape::Kem {
+                kem: SealedKem::Mlkem768X25519,
+                recipient_count,
+            }),
             true,
             false,
         );
@@ -895,8 +960,10 @@ mod tests {
                 items: vec![ItemShape {
                     hash_algs: vec!["sha2-256".to_string()],
                     uris: vec![],
-                    recipient_count: count,
-                    kem: Some(SealedKem::Mlkem768X25519),
+                    enc: Some(EncShape::Kem {
+                        kem: SealedKem::Mlkem768X25519,
+                        recipient_count: count,
+                    }),
                 }],
                 signed: true,
                 supersedes: false,
@@ -920,16 +987,15 @@ mod tests {
         let uri = "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEFG".to_string();
         assert_eq!(uri.len(), 48);
 
-        let item = |hash_algs: &[&str], uris: Vec<String>, recipient_count, kem| ItemShape {
+        let item = |hash_algs: &[&str], uris: Vec<String>, enc: Option<EncShape>| ItemShape {
             hash_algs: hash_algs.iter().map(|s| (*s).to_string()).collect(),
             uris,
-            recipient_count,
-            kem,
+            enc,
         };
 
         // T1: single-alg hash-only, unsigned.
         let t1 = RecordShape {
-            items: vec![item(&["sha2-256"], vec![], 0, None)],
+            items: vec![item(&["sha2-256"], vec![], None)],
             signed: false,
             supersedes: false,
             merkle: None,
@@ -938,7 +1004,7 @@ mod tests {
 
         // T2: dual-alg hash-only, signed + supersedes.
         let t2 = RecordShape {
-            items: vec![item(&["sha2-256", "blake2b-256"], vec![], 0, None)],
+            items: vec![item(&["sha2-256", "blake2b-256"], vec![], None)],
             signed: true,
             supersedes: true,
             merkle: None,
@@ -947,12 +1013,7 @@ mod tests {
 
         // T3: dual-alg with one content URI, unsigned.
         let t3 = RecordShape {
-            items: vec![item(
-                &["sha2-256", "blake2b-256"],
-                vec![uri.clone()],
-                0,
-                None,
-            )],
+            items: vec![item(&["sha2-256", "blake2b-256"], vec![uri.clone()], None)],
             signed: false,
             supersedes: false,
             merkle: None,
@@ -976,8 +1037,10 @@ mod tests {
             items: vec![item(
                 &["sha2-256"],
                 vec![uri.clone()],
-                2,
-                Some(SealedKem::X25519),
+                Some(EncShape::Kem {
+                    kem: SealedKem::X25519,
+                    recipient_count: 2,
+                }),
             )],
             signed: false,
             supersedes: false,
@@ -990,9 +1053,11 @@ mod tests {
         let t6 = RecordShape {
             items: vec![item(
                 &["sha2-256"],
-                vec![uri],
-                11,
-                Some(SealedKem::Mlkem768X25519),
+                vec![uri.clone()],
+                Some(EncShape::Kem {
+                    kem: SealedKem::Mlkem768X25519,
+                    recipient_count: 11,
+                }),
             )],
             signed: true,
             supersedes: false,
@@ -1000,6 +1065,20 @@ mod tests {
         };
         assert_eq!(t6.estimate_record_bytes(), 13_459);
         assert!(t6.estimate_record_bytes() <= MAX_RECORD_BYTES);
+
+        // T7: passphrase-sealed, dual-alg, one URI, signed — the canonical
+        // passphrase envelope charge.
+        let t7 = RecordShape {
+            items: vec![item(
+                &["sha2-256", "blake2b-256"],
+                vec![uri],
+                Some(EncShape::Passphrase),
+            )],
+            signed: true,
+            supersedes: false,
+            merkle: None,
+        };
+        assert_eq!(t7.estimate_record_bytes(), 457);
     }
 
     /// The full measured `sigs[]` contribution to a real record: a signed
@@ -1031,7 +1110,7 @@ mod tests {
         // The estimator's charge for the same component: the `"sigs"` key, the
         // one-entry array header, the entry itself, plus any top-level map
         // header growth (zero here — 2 vs 3 keys both encode in one byte).
-        let shape = single_item_shape(vec!["sha2-256".to_string()], vec![], 0, None, true, false);
+        let shape = single_item_shape(vec!["sha2-256".to_string()], vec![], None, true, false);
         let charged_sigs_component = str_bytes(SIGS_KEY)
             + container_header(1)
             + shape.sig_entry_bytes()
@@ -1078,5 +1157,97 @@ mod tests {
         };
         sign_record(&mut record, &[0x21u8; 32]);
         assert_tight(&shape, &record, 64);
+    }
+
+    /// Build a real scheme-1 passphrase envelope (4 keys, no slots) with the
+    /// given salt and Argon2id parameters, exactly as the passphrase publish
+    /// path lowers it into the record.
+    fn passphrase_envelope(salt: Vec<u8>, m: u64, t: u64, p: u64) -> EncryptionEnvelope {
+        use crate::sealed_poe::AEAD_CHACHA20_POLY1305_STREAM64K;
+        EncryptionEnvelope::Scheme1(EncScheme1 {
+            scheme: 1,
+            aead: AEAD_CHACHA20_POLY1305_STREAM64K.to_string(),
+            nonce: vec![0x66; 24],
+            kem: None,
+            slots: None,
+            slots_mac: None,
+            passphrase: Some(PassphraseBlock {
+                alg: "argon2id".to_string(),
+                salt,
+                params: vec![
+                    ("m".to_string(), m),
+                    ("t".to_string(), t),
+                    ("p".to_string(), p),
+                ],
+            }),
+        })
+    }
+
+    /// A signed passphrase-sealed record at the canonical producer shape
+    /// (16-byte salt, registry-floor parameters): the estimate must bound the
+    /// real encoding and stay tight — the only slack is the fixed safety
+    /// margin.
+    #[cfg(feature = "client")]
+    #[test]
+    fn sealed_passphrase_signed_is_a_tight_upper_bound() {
+        let uri = "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEF".to_string();
+        let shape = single_item_shape(
+            vec!["sha2-256".to_string(), "blake2b-256".to_string()],
+            vec![uri.clone()],
+            Some(EncShape::Passphrase),
+            true,
+            false,
+        );
+        let mut record = PoeRecord {
+            v: 1,
+            items: Some(vec![ItemEntry {
+                hashes: vec![
+                    ("sha2-256".to_string(), vec![0xab; 32]),
+                    ("blake2b-256".to_string(), vec![0xcd; 32]),
+                ],
+                uris: Some(vec![uri]),
+                enc: Some(passphrase_envelope(vec![0x55; 16], 65536, 3, 1)),
+            }]),
+            ..PoeRecord::default()
+        };
+        sign_record(&mut record, &[0x2cu8; 32]);
+        assert_tight(&shape, &record, 64);
+    }
+
+    /// The passphrase charge stays an upper bound across the whole in-contract
+    /// parameter region: `m` anywhere in the u32 wire range (its floor already
+    /// charges the 4-byte-extension width) and `t` / `p` up to CBOR's one-byte
+    /// immediate maximum of 23.
+    #[test]
+    fn passphrase_charge_covers_the_in_contract_parameter_region() {
+        let shape = single_item_shape(
+            vec!["sha2-256".to_string()],
+            vec![],
+            Some(EncShape::Passphrase),
+            false,
+            false,
+        );
+        for (m, t, p) in [
+            (65536u64, 3u64, 1u64),
+            (u64::from(u32::MAX), 3, 1),
+            (65536, 23, 23),
+            (u64::from(u32::MAX), 23, 23),
+        ] {
+            let record = PoeRecord {
+                v: 1,
+                items: Some(vec![ItemEntry {
+                    hashes: vec![("sha2-256".to_string(), vec![0xab; 32])],
+                    uris: None,
+                    enc: Some(passphrase_envelope(vec![0x55; 16], m, t, p)),
+                }]),
+                ..PoeRecord::default()
+            };
+            let actual = encode_poe_record(&record).unwrap().len() as u64;
+            let estimate = shape.estimate_record_bytes();
+            assert!(
+                estimate >= actual,
+                "m={m} t={t} p={p}: estimate {estimate} must be >= actual {actual}"
+            );
+        }
     }
 }

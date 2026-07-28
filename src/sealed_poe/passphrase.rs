@@ -58,16 +58,19 @@ const ARGON2_PARAM_MAX: u64 = u32::MAX as u64;
 
 /// Registry floors for the Argon2id cost parameters. Security is dominated by
 /// the `m x t` product; `p >= 1` is a deliberate browser-compatibility floor.
-const ARGON2_M_MIN: u64 = 65536;
-const ARGON2_T_MIN: u64 = 3;
-const ARGON2_P_MIN: u64 = 1;
+/// Crate-visible so the record-size estimator charges the canonical
+/// floor-parameter envelope from the same source of truth.
+pub(crate) const ARGON2_M_MIN: u64 = 65536;
+pub(crate) const ARGON2_T_MIN: u64 = 3;
+pub(crate) const ARGON2_P_MIN: u64 = 1;
 
 /// The envelope nonce is always 24 bytes.
 const NONCE_LENGTH: usize = 24;
 
 /// The smallest well-formed passphrase-path blob: the 32-byte commitment
-/// header plus the lone tag of an empty final STREAM chunk.
-const MIN_PASSPHRASE_BLOB_LENGTH: usize = PASSPHRASE_COMMITMENT_LENGTH + TAG_SIZE;
+/// header plus the lone tag of an empty final STREAM chunk. Shared with the
+/// streaming open, whose lookahead enforces the same pre-KDF floor.
+pub(super) const MIN_PASSPHRASE_BLOB_LENGTH: usize = PASSPHRASE_COMMITMENT_LENGTH + TAG_SIZE;
 
 /// Inputs to [`passphrase_sealed_poe_seal`].
 ///
@@ -174,7 +177,7 @@ impl PassphraseOpenResult {
 /// (`m >= 65536` KiB, `t >= 3`, `p >= 1`). A below-floor passphrase envelope
 /// is categorically outside the construction — it can be neither produced nor
 /// opened through this API — so weak-KDF records never enter circulation.
-fn assert_kdf_inputs(
+pub(super) fn assert_kdf_inputs(
     salt: &[u8],
     nonce: &[u8],
     m: u64,
@@ -227,6 +230,25 @@ fn assert_kdf_inputs(
     Ok(())
 }
 
+/// Validate the wire-carried `enc.aead` / `enc.passphrase.alg` identifiers on
+/// the open path. Shared by the buffered and streaming opens so both reject an
+/// unsupported envelope with the identical typed error.
+pub(super) fn assert_wire_identifiers(aead: &str, alg: &str) -> Result<(), EciesSealedPoeError> {
+    if aead != AEAD_CHACHA20_POLY1305_STREAM64K {
+        return Err(EciesSealedPoeError::new(
+            EciesSealedPoeErrorCode::UnsupportedAeadAlg,
+            format!("enc.aead={aead} unsupported (expected '{AEAD_CHACHA20_POLY1305_STREAM64K}')"),
+        ));
+    }
+    if alg != PASSPHRASE_KDF_ARGON2ID {
+        return Err(EciesSealedPoeError::new(
+            EciesSealedPoeErrorCode::EncPassphraseAlgUnsupported,
+            format!("enc.passphrase.alg={alg} unsupported (expected '{PASSPHRASE_KDF_ARGON2ID}')"),
+        ));
+    }
+    Ok(())
+}
+
 /// Derive the 32-byte CEK: `argon2id(password, salt, {m,t,p}, L=32)`, Argon2
 /// version pinned at 0x13 (19). `normalized` is the already-normalized
 /// passphrase (`cardano-poe-pw-norm-v1` via [`normalize_passphrase`]) —
@@ -234,7 +256,7 @@ fn assert_kdf_inputs(
 /// before any blob-dependent work on the open path. The parameters are
 /// validated by [`assert_kdf_inputs`] before this runs, so they always fit a
 /// `u32`.
-fn argon2_cek(
+pub(super) fn argon2_cek(
     normalized: &str,
     salt: &[u8],
     m: u64,
@@ -258,7 +280,7 @@ fn argon2_cek(
 }
 
 /// The 32-byte key commitment: `HMAC-SHA-256(key = HKDF(CEK, "", passphrase-mac-v1), msg = pw_hash)`.
-fn passphrase_commitment(cek: &[u8], pw_hash: &[u8; 32]) -> [u8; 32] {
+pub(super) fn passphrase_commitment(cek: &[u8], pw_hash: &[u8; 32]) -> [u8; 32] {
     let mut mac_key = hkdf_sha256(cek, &[], CARDANO_POE_HKDF_INFO_PASSPHRASE_MAC, 32)
         .expect("32-byte HKDF output is within the RFC 5869 maximum");
     let mut mac =
@@ -340,24 +362,7 @@ pub fn passphrase_sealed_poe_open(
     let hashes_hash = item_hashes_hash(args.hashes)?;
     let normalized = normalize_passphrase(args.passphrase)?;
 
-    if args.aead != AEAD_CHACHA20_POLY1305_STREAM64K {
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::UnsupportedAeadAlg,
-            format!(
-                "enc.aead={} unsupported (expected '{AEAD_CHACHA20_POLY1305_STREAM64K}')",
-                args.aead
-            ),
-        ));
-    }
-    if args.alg != PASSPHRASE_KDF_ARGON2ID {
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::EncPassphraseAlgUnsupported,
-            format!(
-                "enc.passphrase.alg={} unsupported (expected '{PASSPHRASE_KDF_ARGON2ID}')",
-                args.alg
-            ),
-        ));
-    }
+    assert_wire_identifiers(args.aead, args.alg)?;
     assert_kdf_inputs(args.salt, args.nonce, args.m, args.t, args.p)?;
 
     // A blob below the well-formedness floor (32-byte commitment header plus
@@ -538,6 +543,57 @@ mod tests {
         assert_eq!(
             open_with("correct horse battery staple", 65536, 3, &hashes).unwrap(),
             PassphraseOpenResult::Rejected
+        );
+    }
+
+    /// Cross-implementation KDF known-answer test.
+    ///
+    /// The Label 309 desktop vault re-implements this module's private
+    /// Argon2id derivation (same algorithm, version pin 0x13, 32-byte output)
+    /// and pins these exact hex constants in its own tests: if either
+    /// implementation changes, its copy of the constants fails a test instead
+    /// of the two silently diverging. The passphrase is ASCII, so
+    /// `cardano-poe-pw-norm-v1` normalization is the identity and the
+    /// constants hold for a raw-input caller too.
+    #[test]
+    fn kdf_and_commitment_match_the_shared_kat() {
+        let normalized = normalize_passphrase("correct horse battery staple").unwrap();
+        assert_eq!(normalized, "correct horse battery staple");
+
+        // The passphrase-n1 vector's KDF inputs (m=65536, t=3, p=4): this IS
+        // that vector's CEK.
+        let salt = hex::decode("55565758595a5b5c5d5e5f6061626364").unwrap();
+        let cek = argon2_cek(&normalized, &salt, 65536, 3, 4).unwrap();
+        assert_eq!(
+            hex::encode(cek),
+            "0b976dbae48d082b6e3ba69423ad539a8d558a8ff9404f716e6e3f7a5a584167"
+        );
+
+        // The registry floors (m=65536, t=3, p=1) with a 16-byte 00..0f salt.
+        let salt: Vec<u8> = (0u8..16).collect();
+        let floor_cek = argon2_cek(&normalized, &salt, 65536, 3, 1).unwrap();
+        assert_eq!(
+            hex::encode(floor_cek),
+            "0d1a3c6523c8f06e4e0af9c515aa5b5448cfebd6838f2d52c3d8b6ef8ddc3c2e"
+        );
+
+        // Above-floor t/p plumbing plus the 64-byte salt bound.
+        let salt: Vec<u8> = (0u8..64).collect();
+        let cek = argon2_cek(&normalized, &salt, 65536, 4, 2).unwrap();
+        assert_eq!(
+            hex::encode(cek),
+            "ca3cb5ba287539fb821603df1186f6be8c8646eae74f806481b29080aa6d5c5d"
+        );
+
+        // The commitment for a fixed (CEK, message) pair. The desktop vault
+        // uses the same HKDF→HMAC-SHA-256 construction under its own
+        // domain-separation info label, so for identical inputs it pins a
+        // deliberately different constant; only the KDF constants above are
+        // shared byte-for-byte.
+        let commitment = passphrase_commitment(&floor_cek, &[0x77u8; 32]);
+        assert_eq!(
+            hex::encode(commitment),
+            "612e6937e63294438e199b594d0e0aeba0a79df67e47c7125529def3304e53a7"
         );
     }
 }

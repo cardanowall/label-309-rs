@@ -1,6 +1,6 @@
 [package]
 name = "cardanowall"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["CardanoWall <hello@cardanowall.com>"]
@@ -12,9 +12,8 @@ readme = "README.md"
 keywords = ["cardano", "label-309", "proof-of-existence", "verifier", "sdk"]
 categories = ["cryptography", "api-bindings"]
 
-# Standalone crate: this lives inside a JavaScript/pnpm monorepo that has no
-# parent Cargo workspace. The empty table makes the crate its own workspace
-# root so cargo never walks upward looking for one.
+# The empty [workspace] table makes this crate its own workspace root, so cargo
+# never walks upward looking for a parent workspace.
 [workspace]
 
 [features]

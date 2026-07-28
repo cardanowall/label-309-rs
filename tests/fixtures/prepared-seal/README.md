@@ -50,9 +50,9 @@ string:
   domain tag and the ids are hashed as ASCII bytes);
 - `item_ids` — lowercase-hex SHA-256 of each `commitment(32) || STREAM`
   ciphertext blob;
-- `upload_idempotency_keys` — `"pwseal1-" + prepared_sha256[..32] + "-" +
-  <item index>` (the recipient path uses the `seal1-` prefix; the passphrase
-  path uses `pwseal1-`);
+- `upload_idempotency_keys` — `"pwseal1-" + prepared_sha256[..32] + "-" + <item index>`
+  (the recipient path uses the `seal1-` prefix; the passphrase path uses
+  `pwseal1-`);
 - `record_hex` — the canonical record bytes over the listed `uris`, no
   `supersedes`, no signer.
 
