@@ -17,9 +17,10 @@ import { fileURLToPath } from 'node:url';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { describe, it } from 'vitest';
 
+import { eciesSealedPoeWrapDeterministic } from '../../../src/testing';
 import { mlkem768x25519Keygen } from '../../../src/kem/mlkem768x25519';
-import type { ItemHashes } from '../../../src/sealed-poe/transcript';
-import { eciesSealedPoeWrap, type Mlkem768X25519Slot } from '../../../src/sealed-poe/wrap';
+import type { ItemHashes } from '../../../src/sealed-poe/content-hashes';
+import { type Mlkem768X25519Slot } from '../../../src/sealed-poe/wrap';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PY_MIRROR = path.resolve(HERE, '../../../../sdk-py/tests/fixtures/sealed-poe');
@@ -105,15 +106,14 @@ function buildHybridFixture(args: {
   const recipientPublicKeys = keys.map((k) => k.publicKey);
   const hashes = honestHashes(args.plaintext);
 
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext: args.plaintext,
     hashes,
     recipientPublicKeys,
     kem: 'mlkem768x25519',
     cek: args.cek,
     nonce: args.nonce,
-    eseeds: args.eseeds,
-    skipShuffle: true,
+    ephemeralSecrets: args.eseeds,
   });
   if (out.envelope.kem !== 'mlkem768x25519') {
     throw new Error('expected mlkem768x25519 envelope');

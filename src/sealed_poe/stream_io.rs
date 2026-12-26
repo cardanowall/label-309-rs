@@ -1,810 +1,527 @@
 //! Streaming sealed-PoE seal and open over [`Read`]/[`Write`], for both
-//! key-delivery paths: the KEM slots path (`ecies_sealed_poe_seal_stream` /
-//! `ecies_sealed_poe_unwrap_stream`) and the passphrase path
-//! (`passphrase_sealed_poe_seal_stream` / `passphrase_sealed_poe_open_stream`).
+//! key-delivery paths: the KEM slots path ([`seal_stream`] /
+//! [`unwrap_stream`]) and the passphrase path ([`passphrase_seal_stream`] /
+//! [`passphrase_open_stream`]).
 //!
-//! These are bounded-memory wrappers around the public
-//! [`StreamSealer`] /
-//! [`StreamOpener`] chunk machines and the buffered
-//! wrap/unwrap envelope logic. They exist so a host (the desktop, a CLI) can seal
-//! or open a multi-GiB sealed PoE without ever holding the whole plaintext or the
-//! whole ciphertext in memory — peak memory is one 64 KiB plaintext chunk plus
-//! one 64 KiB + 16 sealed chunk.
+//! These are bounded-memory twins of the buffered functions: a host seals or
+//! opens a multi-gigabyte item without ever holding the whole plaintext or the
+//! whole ciphertext, with a peak of two 64 KiB chunks. The bytes are the ones
+//! the buffered path produces for the same secrets, because the envelope (or
+//! the passphrase commitment header) and the content key depend on the key
+//! inputs, the nonce and the item's `hashes`, never on the plaintext: they are
+//! resolved up front, and the body then runs through the same chunk machine.
 //!
-//! The output is **byte-identical** to the buffered path for the same inputs —
-//! [`ecies_sealed_poe_wrap_secure`](super::wrap::ecies_sealed_poe_wrap_secure)
-//! for the same CEK / nonce, and
-//! [`passphrase_sealed_poe_seal`](super::passphrase::passphrase_sealed_poe_seal)
-//! for the same passphrase / salt / params / nonce — because the envelope
-//! material (slots + `slots_mac`, or the passphrase commitment header) and the
-//! content `payload_key` are a pure function of the key inputs, nonce, and the
-//! item's `hashes` — not of the plaintext — so they are resolved up front, then
-//! the body is driven through the exact same chunk machine the buffered
-//! `stream_seal` uses.
+//! ## What a stream promises
+//!
+//! **Opening.** The plaintext is written chunk by chunk as it authenticates,
+//! and it is TENTATIVE until the call returns. The call returns `Ok(())` only
+//! when every chunk authenticated, the last one was sealed as the last, and
+//! the whole plaintext matched the item's `hashes`. Every other end is a
+//! [`SealedStreamError`]: the reason the item did not open, or the source's or
+//! the target's own I/O error. There is no separate outcome to inspect. The
+//! last chunk is written only after the hashes matched, so a stream whose
+//! content is not the one the record names never delivers its end. Tentative
+//! means: write to a private temporary file and move it into place only after
+//! `Ok(())`; delete it otherwise.
+//!
+//! **Sealing.** The ciphertext is complete only if the plaintext matched
+//! `hashes`: the last sealed chunk is held back until the whole input has been
+//! hashed, and a mismatch is `CONTENT_HASH_MISMATCH` in its place. What was
+//! written before is a ciphertext without an end, which no reader accepts. A
+//! file that changes between the moment its hashes were taken and the moment
+//! it is sealed therefore fails the seal instead of producing a record that
+//! never opens.
+//!
+//! **The source.** Each call owns its source and its target and drops both
+//! when it returns, on every way out: the normal end, an error, a
+//! cancellation. A source that closes on drop (a `File`, a socket) is closed
+//! then.
+//!
+//! **The target.** A stream that ends normally has flushed its target, so a
+//! buffering writer reports a failed last write as
+//! [`SealedStreamError::Target`] instead of losing it when it is dropped. A
+//! stream that fails flushes nothing: what its target holds is discarded
+//! anyway.
 //!
 //! ## Source read boundaries are not STREAM chunk boundaries
 //!
-//! A [`Read`] (or any producer) may hand back any number of bytes per call, with
-//! no relation to the 64 KiB STREAM chunk grid. The STREAM final flag lives in
-//! the per-chunk nonce, and a final chunk may itself be **full size**
-//! (`stream_seal` makes the last 64 KiB the final chunk with NO trailing empty
-//! chunk; an exact multiple of 64 KiB therefore has no empty final chunk). So
-//! both directions re-chunk with a one-chunk lookahead:
-//!
-//! - **Seal** accumulates input into an exactly-64 KiB buffer and keeps one full
-//!   chunk *pending*, only sealing it with `last = true` once the next read
-//!   returns EOF. An empty plaintext is the sole empty-final case: one
-//!   `seal_chunk(&[], true)`.
-//! - **Unwrap** reads the ciphertext in [`SEALED_CHUNK_SIZE`] units and keeps one
-//!   sealed chunk *pending*, opening it as `last = true` on EOF even when it is
-//!   exactly [`SEALED_CHUNK_SIZE`]. A trailing sealed length of `1..=TAG_SIZE-1`
-//!   cannot form a final chunk and is rejected.
-//!
-//! ## Released plaintext is TENTATIVE
-//!
-//! Per-chunk Poly1305 plus the final-flag give per-segment integrity and
-//! truncation resistance, but they do NOT establish that the recovered plaintext
-//! matches the record's content-hash claim. The whole-item hash recompute is the
-//! caller's release gate and is **not** performed here (it is per-item,
-//! caller-owned). [`ecies_sealed_poe_unwrap_stream`] therefore returns a
-//! [`StreamUnwrapOutcome`] the caller MUST inspect, and the bytes written to
-//! `plaintext_out` are tentative until that caller-side recompute passes. A host
-//! writes them to an encrypted quarantine, never to a final destination, until
-//! the hash matches.
+//! A [`Read`] may hand back any number of bytes per call, with no relation to
+//! the 64 KiB STREAM chunk grid. The STREAM final flag lives in the per-chunk
+//! nonce, and a final chunk may itself be full size, so both directions
+//! re-chunk with a one-chunk lookahead: a full chunk is kept pending and is
+//! marked final only once the next read proves the end of the input. An exact
+//! multiple of the chunk size has no trailing empty chunk; only a truly empty
+//! input is the single empty final chunk. The result never depends on how the
+//! source cuts its reads.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
-use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use super::errors::{EciesSealedPoeError, EciesSealedPoeErrorCode};
-use super::normalize::normalize_passphrase;
+use super::content_hashes::ContentHashCheck;
+use super::errors::{SealedOpenFailureReason, SealedStreamError};
 use super::passphrase::{
-    argon2_cek, assert_kdf_inputs, assert_wire_identifiers, passphrase_commitment,
-    MIN_PASSPHRASE_BLOB_LENGTH, PASSPHRASE_COMMITMENT_LENGTH, PASSPHRASE_KDF_ARGON2ID,
+    key_passphrase_seal, passphrase_payload_key_for_header, plan_passphrase_seal,
+    prepare_passphrase_open, PassphraseBlobKeys, PassphraseOpenLimits, PassphraseParams,
+    PassphraseSealedEnvelope, MIN_PASSPHRASE_BLOB_LENGTH, PASSPHRASE_COMMITMENT_LENGTH,
 };
-use super::slots::{SealedEnvelope, AEAD_CHACHA20_POLY1305_STREAM64K};
+use super::slots::SealedEnvelope;
 use super::stream::{StreamOpener, StreamSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE, TAG_SIZE};
-use super::transcript::{
-    compute_passphrase_hash, item_hashes_hash, passphrase_payload_key, slots_payload_key,
+use super::testing::FixedPassphraseSecrets;
+use super::transcript::slots_payload_key;
+use super::unwrap::{prepare_open, scan_slots, RecipientSecretKeys, ScanOutcome};
+use super::wrap::{
+    content_hash_mismatch, fixed_of, plan_seal, wrap_content_key, SealSecrets, SealedKem,
+    WrapEnvelope,
 };
-use super::unwrap::{
-    ecies_sealed_poe_trial_decrypt, TrialDecryptKeys, TrialDecryptResult, UnwrapFailureReason,
-    UnwrapKeys,
-};
-use super::wrap::{wrap_envelope_with_rng, RandomSource, SealedKem, WrapArgs};
 
-/// Inputs to the streaming sealed-PoE seal
-/// ([`ecies_sealed_poe_seal_stream`]).
-///
-/// The plaintext is consumed from `plaintext` and the sealed STREAM is written
-/// to `ciphertext_out`, one 64 KiB chunk at a time; neither is ever fully
-/// buffered. `recipient_public_keys`, `hashes`, and `kem` carry the same meaning
-/// as on [`WrapArgs`]. `cek`, `nonce`, `ephemeral_secrets`, `eseeds`, and
-/// `skip_shuffle` are the deterministic overrides used to reproduce
-/// known-answer vectors; production callers leave them `None` / `false` so the
-/// OS CSPRNG draws fresh material.
-pub struct StreamSealArgs<'a, R: Read, W: Write> {
-    /// The plaintext source, streamed and never fully buffered.
+/// Inputs to [`seal_stream`]: the inputs of
+/// [`ecies_sealed_poe_wrap`](super::wrap::ecies_sealed_poe_wrap) with the
+/// plaintext read from a source and the ciphertext written to a target.
+pub struct SealStreamArgs<'a, R: Read, W: Write> {
+    /// The plaintext source, streamed and never fully buffered. It must be the
+    /// content `hashes` names.
     pub plaintext: R,
-    /// The sink the sealed STREAM is written to, 64 KiB (+16) at a time.
+    /// The target the sealed STREAM is written to, one sealed chunk at a time.
     pub ciphertext_out: W,
-    /// One recipient public key per slot (32 B for x25519, 1216 B for X-Wing).
-    pub recipient_public_keys: &'a [Vec<u8>],
     /// The item's content-hash map, bound into the slots transcript.
     pub hashes: &'a BTreeMap<String, Vec<u8>>,
-    /// The KEM branch. Defaults to [`SealedKem::X25519`] when `None`.
-    pub kem: Option<SealedKem>,
-    /// Deterministic 32-byte CEK override (vectors only).
-    pub cek: Option<&'a [u8]>,
-    /// Deterministic 24-byte nonce override (vectors only).
-    pub nonce: Option<&'a [u8]>,
-    /// Deterministic X25519 ephemeral scalars (classical branch only).
-    pub ephemeral_secrets: Option<&'a [Vec<u8>]>,
-    /// Deterministic X-Wing encapsulation seeds (hybrid branch only).
-    pub eseeds: Option<&'a [Vec<u8>]>,
-    /// When `true`, skip the anonymity shuffle so slot order is deterministic.
-    pub skip_shuffle: bool,
-    /// Cooperative cancellation: checked once per chunk before it is sealed. When
-    /// it returns `true` the seal stops and returns
-    /// [`EciesSealedPoeErrorCode::Cancelled`].
+    /// One recipient public key per slot (32 bytes for x25519, 1216 bytes for
+    /// X-Wing).
+    pub recipient_public_keys: &'a [Vec<u8>],
+    /// The KEM branch.
+    pub kem: SealedKem,
+    /// Cooperative cancellation, asked once per chunk. When it returns `true`
+    /// the seal stops with [`SealedStreamError::Cancelled`].
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
 
-impl<'a, R: Read, W: Write> StreamSealArgs<'a, R, W> {
-    /// Construct seal args with the required fields, every override defaulted.
-    pub fn new(
-        plaintext: R,
-        ciphertext_out: W,
-        recipient_public_keys: &'a [Vec<u8>],
-        hashes: &'a BTreeMap<String, Vec<u8>>,
-    ) -> Self {
-        Self {
-            plaintext,
-            ciphertext_out,
-            recipient_public_keys,
-            hashes,
-            kem: None,
-            cek: None,
-            nonce: None,
-            ephemeral_secrets: None,
-            eseeds: None,
-            skip_shuffle: false,
-            cancel: None,
-        }
-    }
-}
-
-/// Seal a plaintext stream to one or more recipients, drawing every secret from
-/// the operating-system CSPRNG (unless an override is supplied). **This is the
-/// primary streaming wrap API.**
+/// Seal a plaintext stream to one or more recipients, drawing every secret
+/// from the operating-system CSPRNG.
 ///
-/// The sealed envelope is built first (it does not depend on the plaintext) and
-/// returned after the body has been streamed to `args.ciphertext_out`. The bytes
-/// written equal [`ecies_sealed_poe_wrap_secure`](super::wrap::ecies_sealed_poe_wrap_secure)'s
-/// ciphertext for the same CEK / nonce.
+/// The envelope is built first (it does not depend on the plaintext) and
+/// returned once the whole body has been written. The last sealed chunk is
+/// written only after the whole input matched `hashes`.
 ///
 /// # Errors
 ///
-/// Returns an [`EciesSealedPoeError`] for the same wrap-input failures as
-/// [`ecies_sealed_poe_wrap_with_rng`](super::wrap::ecies_sealed_poe_wrap_with_rng)
-/// (empty recipient list, wrong-length key, wrong-length / wrong-count override),
-/// [`EciesSealedPoeErrorCode::RngUnavailable`] if the OS CSPRNG cannot be read,
-/// [`EciesSealedPoeErrorCode::IoError`] if a read or write fails, or
-/// [`EciesSealedPoeErrorCode::Cancelled`] if `cancel` returns `true`.
-pub fn ecies_sealed_poe_seal_stream<R: Read, W: Write>(
-    args: StreamSealArgs<'_, R, W>,
-) -> Result<SealedEnvelope, EciesSealedPoeError> {
-    // Mirror the secure-by-default wrap: an OS-RNG read failure is surfaced as a
-    // typed error rather than silently emitting a zeroed (globally known) CEK.
-    let mut rng_error: Option<EciesSealedPoeError> = None;
-    let mut fill = |buf: &mut [u8]| {
-        if rng_error.is_some() {
-            return;
-        }
-        if let Err(e) = getrandom::fill(buf) {
-            rng_error = Some(EciesSealedPoeError::new(
-                EciesSealedPoeErrorCode::RngUnavailable,
-                format!("operating-system CSPRNG is unavailable: {e}"),
-            ));
-        }
-    };
-    let result = ecies_sealed_poe_seal_stream_with_rng(args, &mut fill);
-    if let Some(e) = rng_error {
-        return Err(e);
-    }
-    result
+/// [`SealedStreamError::Refused`] carries the typed input errors of
+/// [`ecies_sealed_poe_wrap`](super::wrap::ecies_sealed_poe_wrap), in its
+/// order and before anything is read, and `CONTENT_HASH_MISMATCH` when the
+/// input turned out not to be the content `hashes` names: the ciphertext
+/// written so far has no end and must be discarded. `Source` and `Target` keep
+/// the I/O error of a failed read or write; `Cancelled` when `cancel` returned
+/// `true`.
+pub fn seal_stream<R: Read, W: Write>(
+    args: SealStreamArgs<'_, R, W>,
+) -> Result<SealedEnvelope, SealedStreamError> {
+    seal_stream_with(args, SealSecrets::Os)
 }
 
-/// The deterministic / injected-entropy variant of
-/// [`ecies_sealed_poe_seal_stream`], kept for known-answer-test and HSM flows.
-///
-/// `rng` carries the whole confidentiality guarantee and MUST be a CSPRNG unless
-/// every secret is supplied via the [`StreamSealArgs`] overrides with
-/// `skip_shuffle` set, in which case it is never consulted. See
-/// [`RandomSource`].
-///
-/// # Errors
-///
-/// As [`ecies_sealed_poe_seal_stream`], minus `RngUnavailable` (this variant does
-/// not read the OS CSPRNG itself).
-pub fn ecies_sealed_poe_seal_stream_with_rng<R: Read, W: Write>(
-    mut args: StreamSealArgs<'_, R, W>,
-    rng: RandomSource<'_>,
-) -> Result<SealedEnvelope, EciesSealedPoeError> {
-    // The envelope + content key are a pure function of CEK / nonce / recipients
-    // / hashes — never the plaintext — so they are resolved up front through the
-    // exact same validated path the buffered wrap uses. This is what makes the
-    // streamed ciphertext byte-identical to the buffered one.
-    let wrap_args = WrapArgs {
-        plaintext: &[],
-        recipient_public_keys: args.recipient_public_keys,
-        hashes: args.hashes,
-        kem: args.kem,
-        cek: args.cek,
-        nonce: args.nonce,
-        ephemeral_secrets: args.ephemeral_secrets,
-        eseeds: args.eseeds,
-        skip_shuffle: args.skip_shuffle,
-    };
-    let built = wrap_envelope_with_rng(&wrap_args, rng)?;
-    let mut payload_key = built.payload_key;
-
-    let seal_result = drive_seal(
+/// The streaming seal over any source of secrets.
+pub(crate) fn seal_stream_with<R: Read, W: Write>(
+    mut args: SealStreamArgs<'_, R, W>,
+    secrets: SealSecrets<'_>,
+) -> Result<SealedEnvelope, SealedStreamError> {
+    check_cancel(args.cancel)?;
+    let plan = plan_seal(
+        args.hashes,
+        args.kem,
+        args.recipient_public_keys,
+        fixed_of(&secrets),
+    )?;
+    let WrapEnvelope {
+        envelope,
+        mut payload_key,
+    } = wrap_content_key(&plan, secrets)?;
+    let sealed = seal_body(
         &mut args.plaintext,
         &mut args.ciphertext_out,
         &payload_key,
+        args.hashes,
         args.cancel,
     );
     payload_key.zeroize();
-    seal_result?;
-    Ok(built.envelope)
+    sealed?;
+    Ok(envelope)
 }
 
-/// Drive the [`StreamSealer`] over `reader`, re-chunked to exactly
-/// [`CHUNK_SIZE`] with a one-chunk EOF lookahead, writing each sealed chunk to
-/// `writer`.
-///
-/// One full chunk is held *pending* so the final chunk is sealed with
-/// `last = true` only once the next read confirms EOF — a full-size final chunk
-/// is valid and an exact multiple of [`CHUNK_SIZE`] has no trailing empty chunk.
-/// An empty plaintext seals as exactly one zero-length final chunk.
-fn drive_seal<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    payload_key: &[u8],
-    cancel: Option<&dyn Fn() -> bool>,
-) -> Result<(), EciesSealedPoeError> {
-    let mut sealer = StreamSealer::new(payload_key);
-
-    // The single pending full chunk: `Some` once a 64 KiB chunk has been filled
-    // but not yet sealed, because we do not yet know whether it is the last.
-    let mut pending: Option<Vec<u8>> = None;
-
-    loop {
-        let mut chunk = vec![0u8; CHUNK_SIZE];
-        let filled = read_full_chunk(reader, &mut chunk)?;
-
-        if filled == CHUNK_SIZE {
-            // A full chunk. If one is already pending it is definitely not the
-            // last (this one follows it), so flush it as non-final first.
-            if let Some(prev) = pending.take() {
-                check_cancel(cancel)?;
-                write_all(writer, &sealer.seal_chunk(&prev, false))?;
-            }
-            pending = Some(chunk);
-            continue;
-        }
-
-        // The end of the stream. Two shapes:
-        if filled == 0 {
-            // No remainder after the last full chunk. The pending full chunk —
-            // if any — IS the final chunk (a full-size final chunk is valid and
-            // an exact multiple of CHUNK_SIZE has NO trailing empty chunk). With
-            // no pending chunk at all this is the empty plaintext: one zero-length
-            // final chunk.
-            check_cancel(cancel)?;
-            let final_chunk = pending.take().unwrap_or_default();
-            write_all(writer, &sealer.seal_chunk(&final_chunk, true))?;
-            return Ok(());
-        }
-
-        // A non-empty short remainder is the final chunk. Flush any pending full
-        // chunk as non-final first, then seal the remainder as the final chunk.
-        chunk.truncate(filled);
-        if let Some(prev) = pending.take() {
-            check_cancel(cancel)?;
-            write_all(writer, &sealer.seal_chunk(&prev, false))?;
-        }
-        check_cancel(cancel)?;
-        write_all(writer, &sealer.seal_chunk(&chunk, true))?;
-        chunk.zeroize();
-        return Ok(());
-    }
-}
-
-/// The outcome of [`ecies_sealed_poe_unwrap_stream`].
-///
-/// `Matched` means a slot's CEK reproduced `slots_mac` AND every content chunk
-/// opened: the plaintext written to `plaintext_out` is complete and
-/// integrity-checked per chunk — but still **tentative** until the caller's
-/// whole-item hash recompute passes. `NotMatched` carries the reason and means
-/// the caller must discard whatever was written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamUnwrapOutcome {
-    /// A CEK was accepted and the whole content STREAM opened. The bytes written
-    /// to `plaintext_out` are tentative until the caller re-hashes them.
-    Matched,
-    /// No plaintext was recovered; `reason` says why. Anything written to
-    /// `plaintext_out` is partial and MUST be discarded.
-    NotMatched {
-        /// Why the unwrap did not recover the plaintext.
-        reason: UnwrapFailureReason,
-    },
-}
-
-/// Inputs to the streaming sealed-PoE unwrap
-/// ([`ecies_sealed_poe_unwrap_stream`]).
-///
-/// The ciphertext is consumed from `ciphertext` and the recovered plaintext is
-/// written to `plaintext_out` chunk by chunk; neither is fully buffered. `keys`
-/// selects the recipient key(s) exactly as the buffered
-/// [`ecies_sealed_poe_unwrap`](super::unwrap::ecies_sealed_poe_unwrap) does
-/// (single / multi / bundle).
-pub struct StreamUnwrapArgs<'a, R: Read, W: Write> {
+/// Inputs to [`unwrap_stream`].
+pub struct UnwrapStreamArgs<'a, R: Read, W: Write> {
     /// The sealed envelope (the on-chain header material).
     pub envelope: &'a SealedEnvelope,
-    /// The sealed STREAM ciphertext source, streamed and never fully buffered.
+    /// The sealed STREAM source, streamed and never fully buffered.
     pub ciphertext: R,
-    /// The sink each verified-per-chunk plaintext chunk is written to. The bytes
-    /// are TENTATIVE until the caller's whole-item hash recompute passes.
+    /// The target each authenticated plaintext chunk is written to. What it
+    /// holds is tentative until the call returns `Ok(())`.
     pub plaintext_out: W,
-    /// The item's content-hash map, bound into the slots transcript.
+    /// The item's content-hash map: bound into the slots transcript, and the
+    /// digests the plaintext must match before the stream ends normally.
     pub hashes: &'a BTreeMap<String, Vec<u8>>,
     /// The recipient key selection (single / multi / bundle).
-    pub keys: UnwrapKeys<'a>,
-    /// Cooperative cancellation: checked once per chunk before it is opened. When
-    /// it returns `true` the unwrap stops and returns
-    /// [`EciesSealedPoeErrorCode::Cancelled`].
+    pub keys: RecipientSecretKeys<'a>,
+    /// Cooperative cancellation, asked once per chunk. When it returns `true`
+    /// the open stops with [`SealedStreamError::Cancelled`].
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
 
-/// Recover a plaintext stream from a sealed envelope and its content ciphertext.
+/// Open a sealed item while streaming its body.
 ///
-/// The header is trial-decrypted first (no content I/O); on a slot match the
-/// content `payload_key` is derived and the [`StreamOpener`] is driven over the
-/// ciphertext re-chunked to [`SEALED_CHUNK_SIZE`] with a one-chunk EOF lookahead.
-/// Each opened chunk is written to `args.plaintext_out` immediately.
-///
-/// Returns a [`StreamUnwrapOutcome`] the caller MUST inspect:
-///
-/// - `NotMatched { WrongRecipientKey }` / `{ TamperedHeader }` — the trial
-///   decrypt failed; nothing is written.
-/// - `NotMatched { TamperedCiphertext }` — a content chunk failed its tag or the
-///   chunk layout was malformed mid-stream; the partial bytes already written
-///   MUST be discarded (a host quarantines, never finalises).
-/// - `Matched` — every chunk opened; the written plaintext is complete but
-///   tentative until the caller re-hashes it.
+/// `Ok(())` means the whole item: every chunk authenticated, the stream ended
+/// where it was sealed to end, and the plaintext written to
+/// `args.plaintext_out` is the content `hashes` names.
 ///
 /// # Errors
 ///
-/// Returns an [`EciesSealedPoeError`] only for malformed input (the same
-/// structural / partitioning-oracle pre-checks as the buffered unwrap), an I/O
-/// failure ([`EciesSealedPoeErrorCode::IoError`]), or cancellation
-/// ([`EciesSealedPoeErrorCode::Cancelled`]). A wrong key / tampered header /
-/// tampered ciphertext are structured `NotMatched` outcomes, never errors.
-pub fn ecies_sealed_poe_unwrap_stream<R: Read, W: Write>(
-    mut args: StreamUnwrapArgs<'_, R, W>,
-) -> Result<StreamUnwrapOutcome, EciesSealedPoeError> {
-    // The trial-decrypt is header-only and runs the identical structural
-    // pre-checks, per-slot acceptance fold, and constant-time-across-slots
-    // invariant as the buffered unwrap. Resolve the caller's key form to the
-    // trial-decrypt key form (single collapses to a one-element multi list).
-    let single_vec;
-    let trial_keys = match &args.keys {
-        UnwrapKeys::Single(k) => {
-            single_vec = vec![k.to_vec()];
-            TrialDecryptKeys::Multi(&single_vec)
-        }
-        UnwrapKeys::Multi(list) => TrialDecryptKeys::Multi(list),
-        UnwrapKeys::Bundle(bundle) => TrialDecryptKeys::Bundle(bundle),
+/// [`SealedStreamError::Refused`] carries a mistake in the call or in the
+/// envelope, in the order
+/// [`ecies_sealed_poe_unwrap`](super::unwrap::ecies_sealed_poe_unwrap) gives
+/// them and before anything is read. [`SealedStreamError::NotOpened`] names
+/// why the item did not open: `WrongRecipientKey` or `TamperedHeader` before
+/// the first chunk when no slot opens, `TamperedCiphertext` for a body that is
+/// altered, cut or extended, `ContentHashMismatch` when the plaintext is not
+/// the one `hashes` names. Whatever was written before any error must be
+/// discarded. `Source` and `Target` keep the I/O error of a failed read or
+/// write; `Cancelled` when `cancel` returned `true`.
+pub fn unwrap_stream<R: Read, W: Write>(
+    mut args: UnwrapStreamArgs<'_, R, W>,
+) -> Result<(), SealedStreamError> {
+    check_cancel(args.cancel)?;
+    let prepared = prepare_open(args.envelope, args.hashes, args.keys)?;
+    let mut cek = match scan_slots(args.envelope, &prepared, None) {
+        ScanOutcome::Found { cek, .. } => cek,
+        ScanOutcome::NotFound(reason) => return Err(SealedStreamError::NotOpened(reason)),
     };
-
-    let mut cek =
-        match ecies_sealed_poe_trial_decrypt(args.envelope, args.hashes, trial_keys, None)? {
-            TrialDecryptResult::Match { cek, .. } => cek,
-            // The trial-decrypt's NoMatch collapses every non-acceptance to one
-            // shape. A header that wrap-opens but fails the MAC fold is not
-            // distinguished from a wrong key here — both are a clean non-match on the
-            // recipient-blind streaming path, surfaced as WrongRecipientKey.
-            TrialDecryptResult::NoMatch => {
-                return Ok(StreamUnwrapOutcome::NotMatched {
-                    reason: UnwrapFailureReason::WrongRecipientKey,
-                });
-            }
-        };
-
     let mut payload_key = slots_payload_key(&cek, &args.envelope.nonce);
     cek.zeroize();
-
-    let outcome = drive_open(
+    let opened = open_body(
         &mut args.ciphertext,
         &mut args.plaintext_out,
         &payload_key,
+        args.hashes,
         args.cancel,
     );
     payload_key.zeroize();
-    outcome
+    opened
 }
 
-/// Drive the [`StreamOpener`] over `reader`, re-chunked to exactly
-/// [`SEALED_CHUNK_SIZE`] with a one-chunk EOF lookahead, writing each opened
-/// chunk to `writer`.
-///
-/// One sealed chunk is held *pending* so the final chunk is opened with
-/// `last = true` only once the next read confirms EOF — even when the final
-/// sealed chunk is exactly [`SEALED_CHUNK_SIZE`]. A mid-stream tag failure or a
-/// malformed layout (a non-final chunk that is not full, or a trailing sealed
-/// length of `1..=TAG_SIZE-1`) yields `NotMatched { TamperedCiphertext }`.
-fn drive_open<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    payload_key: &[u8],
-    cancel: Option<&dyn Fn() -> bool>,
-) -> Result<StreamUnwrapOutcome, EciesSealedPoeError> {
-    let mut opener = StreamOpener::new(payload_key);
-
-    // The single pending sealed chunk: `Some` once a SEALED_CHUNK_SIZE chunk has
-    // been read but not yet opened, because we do not yet know if it is the last.
-    let mut pending: Option<Vec<u8>> = None;
-
-    loop {
-        let mut sealed = vec![0u8; SEALED_CHUNK_SIZE];
-        let filled = read_full_chunk(reader, &mut sealed)?;
-
-        if filled == SEALED_CHUNK_SIZE {
-            // A full sealed chunk. A pending one before it cannot be the last, so
-            // open it as non-final first.
-            if let Some(prev) = pending.take() {
-                check_cancel(cancel)?;
-                match open_chunk(&mut opener, writer, &prev, false)? {
-                    OpenStep::Ok => {}
-                    OpenStep::Tampered => return Ok(tampered()),
-                }
-            }
-            pending = Some(sealed);
-            continue;
-        }
-
-        // The tail. A trailing length of 1..=TAG_SIZE-1 cannot form a final
-        // chunk; reject as tampered (mirrors `stream_open`).
-        sealed.truncate(filled);
-        let final_chunk = match (pending.take(), filled) {
-            // No bytes at all after the last full chunk (or no chunks at all):
-            // the pending full chunk, if any, IS the final chunk.
-            (Some(prev), 0) => prev,
-            (None, 0) => {
-                // Empty ciphertext: not even one tag. A sealed STREAM is always at
-                // least a 16-byte final tag, so this is malformed.
-                return Ok(tampered());
-            }
-            (prev, _len) => {
-                // A non-empty tail follows. Flush a pending full chunk as
-                // non-final, then this tail is the final chunk.
-                if let Some(prev) = prev {
-                    check_cancel(cancel)?;
-                    match open_chunk(&mut opener, writer, &prev, false)? {
-                        OpenStep::Ok => {}
-                        OpenStep::Tampered => return Ok(tampered()),
-                    }
-                }
-                if filled < TAG_SIZE {
-                    // A tail too short to carry a tag is malformed ciphertext.
-                    return Ok(tampered());
-                }
-                sealed
-            }
-        };
-
-        check_cancel(cancel)?;
-        match open_chunk(&mut opener, writer, &final_chunk, true)? {
-            OpenStep::Ok => return Ok(StreamUnwrapOutcome::Matched),
-            OpenStep::Tampered => return Ok(tampered()),
-        }
-    }
-}
-
-/// The disposition of one [`StreamOpener::open_chunk`] call: the chunk opened and
-/// was written, or it failed its tag / layout and the stream is tampered.
-enum OpenStep {
-    Ok,
-    Tampered,
-}
-
-/// Open one sealed chunk and write its plaintext, mapping a [`StreamError`] to
-/// [`OpenStep::Tampered`]. An I/O write failure is a hard error.
-fn open_chunk<W: Write>(
-    opener: &mut StreamOpener,
-    writer: &mut W,
-    sealed: &[u8],
-    last: bool,
-) -> Result<OpenStep, EciesSealedPoeError> {
-    match opener.open_chunk(sealed, last) {
-        Ok(mut plaintext) => {
-            let write_result = write_all(writer, &plaintext);
-            plaintext.zeroize();
-            write_result?;
-            Ok(OpenStep::Ok)
-        }
-        Err(_) => Ok(OpenStep::Tampered),
-    }
-}
-
-/// The `NotMatched { TamperedCiphertext }` outcome.
-fn tampered() -> StreamUnwrapOutcome {
-    StreamUnwrapOutcome::NotMatched {
-        reason: UnwrapFailureReason::TamperedCiphertext,
-    }
-}
-
-/// Fill `buf` from `reader` to its full length, returning the number of bytes
-/// actually read (less than `buf.len()` only at EOF).
-///
-/// A single [`Read::read`] may return fewer bytes than requested with more still
-/// available, so this loops until the buffer is full or the reader signals EOF.
-/// That is what lets a source with arbitrary read granularity be re-chunked onto
-/// the fixed STREAM grid.
-fn read_full_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, EciesSealedPoeError> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                return Err(EciesSealedPoeError::new(
-                    EciesSealedPoeErrorCode::IoError,
-                    format!("reading the stream failed: {e}"),
-                ));
-            }
-        }
-    }
-    Ok(filled)
-}
-
-/// Write a whole buffer, mapping an I/O failure to a typed error.
-fn write_all<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), EciesSealedPoeError> {
-    writer.write_all(bytes).map_err(|e| {
-        EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::IoError,
-            format!("writing the stream failed: {e}"),
-        )
-    })
-}
-
-/// Return `Cancelled` when the caller's cancel closure reports `true`.
-fn check_cancel(cancel: Option<&dyn Fn() -> bool>) -> Result<(), EciesSealedPoeError> {
-    if let Some(cancel) = cancel {
-        if cancel() {
-            return Err(EciesSealedPoeError::new(
-                EciesSealedPoeErrorCode::Cancelled,
-                "the streaming operation was cancelled by the caller",
-            ));
-        }
-    }
-    Ok(())
-}
-
-// ===========================================================================
-// The passphrase path
-// ===========================================================================
-
-/// Inputs to the streaming passphrase seal
-/// ([`passphrase_sealed_poe_seal_stream`]).
-///
-/// The plaintext is consumed from `plaintext` and the blob
-/// (`commitment(32) || STREAM chunks`) is written to `ciphertext_out`, one
-/// 64 KiB chunk at a time; neither is ever fully buffered. `passphrase`,
-/// `salt`, `m`/`t`/`p`, `nonce`, and `hashes` carry the same meaning as on
-/// [`PassphraseSealArgs`](super::passphrase::PassphraseSealArgs) — the caller
-/// supplies them exactly as they will appear on the wire, so the blob is
-/// byte-identical to the buffered seal's for the same inputs.
-pub struct PassphraseStreamSealArgs<'a, R: Read, W: Write> {
-    /// The plaintext source, streamed and never fully buffered.
+/// Inputs to [`passphrase_seal_stream`]: the inputs of
+/// [`passphrase_sealed_poe_seal`](super::passphrase::passphrase_sealed_poe_seal)
+/// with the plaintext read from a source and the blob written to a target.
+pub struct PassphraseSealStreamArgs<'a, R: Read, W: Write> {
+    /// The plaintext source, streamed and never fully buffered. It must be the
+    /// content `hashes` names.
     pub plaintext: R,
-    /// The sink the blob is written to: the 32-byte commitment header first,
-    /// then the sealed STREAM, 64 KiB (+16) at a time.
-    pub ciphertext_out: W,
+    /// The target the blob is written to: the 32-byte commitment header first,
+    /// then the sealed STREAM, one sealed chunk at a time.
+    pub blob_out: W,
+    /// The item's content-hash map, bound into the commitment.
+    pub hashes: &'a BTreeMap<String, Vec<u8>>,
     /// The passphrase; normalized under `cardano-poe-pw-norm-v1` before the
     /// KDF.
     pub passphrase: &'a str,
-    /// The Argon2id salt (16–64 bytes, fresh per envelope).
-    pub salt: &'a [u8],
-    /// Argon2id memory cost in KiB.
-    pub m: u64,
-    /// Argon2id iteration count.
-    pub t: u64,
-    /// Argon2id parallelism.
-    pub p: u64,
-    /// The 24-byte envelope-unique nonce.
-    pub nonce: &'a [u8],
-    /// The item's content-hash map, bound into the commitment.
-    pub hashes: &'a BTreeMap<String, Vec<u8>>,
-    /// Cooperative cancellation: checked once per chunk before it is sealed.
-    /// When it returns `true` the seal stops and returns
-    /// [`EciesSealedPoeErrorCode::Cancelled`].
+    /// The Argon2id cost parameters; `None` is m=65536 KiB, t=3, p=4. Never
+    /// above [`PASSPHRASE_ARGON2_CEILING`](super::passphrase::PASSPHRASE_ARGON2_CEILING).
+    pub params: Option<PassphraseParams>,
+    /// Cooperative cancellation, asked once per chunk. When it returns `true`
+    /// the seal stops with [`SealedStreamError::Cancelled`].
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Seal a plaintext stream under a passphrase, writing the blob
-/// `commitment(32) || STREAM chunks` to `args.ciphertext_out`.
+/// `commitment(32) || STREAM chunks` to `args.blob_out`. The salt and the
+/// nonce are drawn fresh from the operating-system CSPRNG.
 ///
-/// The commitment header is a pure function of the passphrase, the KDF
-/// inputs, the nonce, and the item's `hashes` — never the plaintext — so it is
-/// derived up front through the exact same validated path the buffered
-/// [`passphrase_sealed_poe_seal`](super::passphrase::passphrase_sealed_poe_seal)
-/// uses, written first, and the body is then driven through the same chunk
-/// machine. The bytes written equal the buffered seal's blob for the same
-/// inputs.
+/// The envelope and the commitment header depend only on the passphrase, the
+/// KDF inputs, the nonce and the item's `hashes`, so they are resolved before
+/// the first plaintext byte is read; the envelope is returned once the whole
+/// blob has been written. The last sealed chunk is written only after the
+/// whole input matched `hashes`.
 ///
 /// # Errors
 ///
-/// Returns an [`EciesSealedPoeError`] for the same malformed caller input as
-/// the buffered seal (salt outside 16–64 bytes, a nonce that is not 24 bytes,
-/// a raw passphrase over the input cap, a passphrase that normalizes to the
-/// empty string, or Argon2id rejecting its parameters),
-/// [`EciesSealedPoeErrorCode::IoError`] if a read or write fails, or
-/// [`EciesSealedPoeErrorCode::Cancelled`] if `cancel` returns `true`.
-pub fn passphrase_sealed_poe_seal_stream<R: Read, W: Write>(
-    mut args: PassphraseStreamSealArgs<'_, R, W>,
-) -> Result<(), EciesSealedPoeError> {
-    // The typed caller-input rejections fire in the buffered seal's exact
-    // order, so both surfaces report a malformed call identically.
-    assert_kdf_inputs(args.salt, args.nonce, args.m, args.t, args.p)?;
-    let normalized = normalize_passphrase(args.passphrase)?;
-    let mut cek = argon2_cek(&normalized, args.salt, args.m, args.t, args.p)?;
+/// [`SealedStreamError::Refused`] carries the typed input errors of
+/// [`passphrase_sealed_poe_seal`](super::passphrase::passphrase_sealed_poe_seal),
+/// in its order and before Argon2id runs, a failed key derivation, and
+/// `CONTENT_HASH_MISMATCH` when the input turned out not to be the content
+/// `hashes` names: the blob written so far has no end and must be discarded.
+/// `Source` and `Target` keep the I/O error of a failed read or write;
+/// `Cancelled` when `cancel` returned `true`.
+pub fn passphrase_seal_stream<R: Read, W: Write>(
+    args: PassphraseSealStreamArgs<'_, R, W>,
+) -> Result<PassphraseSealedEnvelope, SealedStreamError> {
+    passphrase_seal_stream_with(args, None)
+}
 
-    let hashes_hash = match item_hashes_hash(args.hashes) {
-        Ok(hash) => hash,
-        Err(e) => {
-            cek.zeroize();
-            return Err(e);
-        }
-    };
-    let pw_hash = compute_passphrase_hash(
-        AEAD_CHACHA20_POLY1305_STREAM64K,
-        args.nonce,
-        PASSPHRASE_KDF_ARGON2ID,
-        args.salt,
-        args.m,
-        args.t,
-        args.p,
-        &hashes_hash,
-    );
-    let commitment = passphrase_commitment(&cek, &pw_hash);
-
-    let mut payload_key = passphrase_payload_key(&cek, args.nonce);
-    cek.zeroize();
-
-    let result = write_all(&mut args.ciphertext_out, &commitment).and_then(|()| {
-        drive_seal(
+/// The streaming passphrase seal, with the salt and nonce drawn or `fixed`.
+pub(crate) fn passphrase_seal_stream_with<R: Read, W: Write>(
+    mut args: PassphraseSealStreamArgs<'_, R, W>,
+    fixed: Option<&FixedPassphraseSecrets<'_>>,
+) -> Result<PassphraseSealedEnvelope, SealedStreamError> {
+    check_cancel(args.cancel)?;
+    let plan = plan_passphrase_seal(args.hashes, args.passphrase, args.params, fixed)?;
+    let PassphraseBlobKeys {
+        commitment,
+        mut payload_key,
+    } = key_passphrase_seal(&plan)?;
+    let sealed = write_chunk(&mut args.blob_out, &commitment).and_then(|()| {
+        seal_body(
             &mut args.plaintext,
-            &mut args.ciphertext_out,
+            &mut args.blob_out,
             &payload_key,
+            args.hashes,
             args.cancel,
         )
     });
     payload_key.zeroize();
-    result
+    sealed?;
+    Ok(plan.envelope)
 }
 
-/// The outcome of [`passphrase_sealed_poe_open_stream`].
-///
-/// `Opened` means the commitment verified and every content chunk
-/// authenticated: the plaintext written to `plaintext_out` is complete and
-/// integrity-checked per chunk — but still **tentative** until the caller's
-/// whole-item hash recompute passes. `Rejected` is the passphrase path's
-/// single generic rejection; anything already written to `plaintext_out` is
-/// partial and MUST be discarded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassphraseStreamOpenOutcome {
-    /// The commitment verified and the whole content STREAM opened. The bytes
-    /// written to `plaintext_out` are tentative until the caller re-hashes
-    /// them.
-    Opened,
-    /// The single generic rejection: a blob below the well-formedness floor,
-    /// a commitment mismatch (wrong passphrase, tampered salt / params /
-    /// header fields, or an envelope spliced onto a different hash claim), or
-    /// a STREAM failure. The causes are indistinguishable by design, exactly
-    /// as on the buffered
-    /// [`passphrase_sealed_poe_open`](super::passphrase::passphrase_sealed_poe_open).
-    Rejected,
-}
-
-/// Inputs to the streaming passphrase open
-/// ([`passphrase_sealed_poe_open_stream`]).
-///
-/// The blob (`commitment(32) || STREAM chunks`) is consumed from `blob` and
-/// the recovered plaintext is written to `plaintext_out` chunk by chunk;
-/// neither is fully buffered. The wire-carried fields carry the same meaning
-/// as on [`PassphraseOpenArgs`](super::passphrase::PassphraseOpenArgs).
-pub struct PassphraseStreamOpenArgs<'a, R: Read, W: Write> {
-    /// The ciphertext blob source: `commitment(32) || STREAM chunks`.
+/// Inputs to [`passphrase_open_stream`].
+pub struct PassphraseOpenStreamArgs<'a, R: Read, W: Write> {
+    /// The passphrase-path envelope, exactly as carried on the wire.
+    pub envelope: &'a PassphraseSealedEnvelope,
+    /// The blob source: `commitment(32) || STREAM chunks`.
     pub blob: R,
-    /// The sink each verified-per-chunk plaintext chunk is written to. The
-    /// bytes are TENTATIVE until the caller's whole-item hash recompute
-    /// passes.
+    /// The target each authenticated plaintext chunk is written to. What it
+    /// holds is tentative until the call returns `Ok(())`.
     pub plaintext_out: W,
     /// The entered passphrase.
     pub passphrase: &'a str,
-    /// The envelope's content-format identifier (`enc.aead`).
-    pub aead: &'a str,
-    /// The passphrase-KDF identifier (`enc.passphrase.alg`).
-    pub alg: &'a str,
-    /// The Argon2id salt (`enc.passphrase.salt`).
-    pub salt: &'a [u8],
-    /// Argon2id memory cost in KiB.
-    pub m: u64,
-    /// Argon2id iteration count.
-    pub t: u64,
-    /// Argon2id parallelism.
-    pub p: u64,
-    /// The 24-byte envelope nonce.
-    pub nonce: &'a [u8],
     /// The item's content-hash map.
     pub hashes: &'a BTreeMap<String, Vec<u8>>,
-    /// Cooperative cancellation: checked once per chunk before it is opened.
-    /// When it returns `true` the open stops and returns
-    /// [`EciesSealedPoeErrorCode::Cancelled`].
+    /// The most Argon2id work accepted from the envelope.
+    pub limits: PassphraseOpenLimits,
+    /// Cooperative cancellation, asked once per chunk. When it returns `true`
+    /// the open stops with [`SealedStreamError::Cancelled`].
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Open a passphrase-path blob while streaming its body.
 ///
-/// The blob's first 48 bytes (the commitment header plus the lone tag of the
-/// smallest well-formed STREAM) are read into a lookahead first; a source
-/// that ends before that floor is the same
-/// generic rejection the buffered open gives a short blob, and the Argon2id
-/// derivation is never run for it. The candidate CEK is then derived, the
-/// commitment recomputed over the received header fields and the item's
-/// `hashes`, and compared against the header **in constant time, before any
-/// STREAM chunk is opened** — preserving the buffered open's order. On a
-/// match the lookahead's body bytes are replayed ahead of the remaining
-/// source and the [`StreamOpener`] is driven with the same one-chunk EOF
-/// lookahead as the KEM-slots streaming open.
+/// `Ok(())` means the whole item: the commitment verified, every chunk
+/// authenticated, the stream ended where it was sealed to end, and the
+/// plaintext written to `args.plaintext_out` is the content `hashes` names.
 ///
-/// Returns a [`PassphraseStreamOpenOutcome`] the caller MUST inspect:
-/// `Rejected` means anything already written to `plaintext_out` is partial
-/// and MUST be discarded; `Opened` means the written plaintext is complete
-/// but tentative until the caller re-hashes it.
+/// The blob's first 48 bytes (the commitment header plus the lone tag of the
+/// smallest well-formed STREAM) are read before any key derivation: a source
+/// that ends below that floor is `TamperedCiphertext`, and Argon2id never runs
+/// for it. The key is then derived and the commitment verified in constant
+/// time before any chunk is opened.
 ///
 /// # Errors
 ///
-/// Returns an [`EciesSealedPoeError`] only for malformed caller input (the
-/// same typed rejections, in the same order, as the buffered open), an I/O
-/// failure ([`EciesSealedPoeErrorCode::IoError`]), or cancellation
-/// ([`EciesSealedPoeErrorCode::Cancelled`]). A wrong passphrase, a tampered
-/// header, or a tampered body are the structured `Rejected` outcome, never an
-/// error.
-pub fn passphrase_sealed_poe_open_stream<R: Read, W: Write>(
-    mut args: PassphraseStreamOpenArgs<'_, R, W>,
-) -> Result<PassphraseStreamOpenOutcome, EciesSealedPoeError> {
-    // Typed caller-input rejections fire in the buffered open's pinned order —
-    // the item's hash claim, then passphrase normalization, then the envelope
-    // shape — and every one of them strictly precedes any blob-dependent
-    // generic failure.
-    let hashes_hash = item_hashes_hash(args.hashes)?;
-    let normalized = normalize_passphrase(args.passphrase)?;
-    assert_wire_identifiers(args.aead, args.alg)?;
-    assert_kdf_inputs(args.salt, args.nonce, args.m, args.t, args.p)?;
+/// [`SealedStreamError::Refused`] carries a mistake in the call or in the
+/// envelope, in the order
+/// [`passphrase_sealed_poe_open`](super::passphrase::passphrase_sealed_poe_open)
+/// gives them and before anything is read, or a failed key derivation.
+/// [`SealedStreamError::NotOpened`] names why the item did not open:
+/// `TamperedCiphertext` for a wrong passphrase, a changed header, or a body
+/// that is altered, cut or extended (nothing is written in the first two
+/// cases); `ContentHashMismatch` when the plaintext is not the one `hashes`
+/// names. Whatever was written before any error must be discarded. `Source`
+/// and `Target` keep the I/O error of a failed read or write; `Cancelled` when
+/// `cancel` returned `true`.
+pub fn passphrase_open_stream<R: Read, W: Write>(
+    mut args: PassphraseOpenStreamArgs<'_, R, W>,
+) -> Result<(), SealedStreamError> {
+    check_cancel(args.cancel)?;
+    let prepared =
+        prepare_passphrase_open(args.envelope, args.passphrase, args.hashes, args.limits)?;
 
-    // A source that ends below the well-formedness floor cannot be a
-    // passphrase-path blob; rejecting it from the lookahead spends no Argon2
-    // work on it, exactly as the buffered open's length check does.
     let mut lookahead = [0u8; MIN_PASSPHRASE_BLOB_LENGTH];
-    let filled = read_full_chunk(&mut args.blob, &mut lookahead)?;
+    let filled = read_full(&mut args.blob, &mut lookahead)?;
+    check_cancel(args.cancel)?;
     if filled < MIN_PASSPHRASE_BLOB_LENGTH {
-        return Ok(PassphraseStreamOpenOutcome::Rejected);
+        return Err(tampered_ciphertext());
     }
 
-    let mut cek = argon2_cek(&normalized, args.salt, args.m, args.t, args.p)?;
-    let pw_hash = compute_passphrase_hash(
-        args.aead,
-        args.nonce,
-        args.alg,
-        args.salt,
-        args.m,
-        args.t,
-        args.p,
-        &hashes_hash,
-    );
-    let expected = passphrase_commitment(&cek, &pw_hash);
-    let header = &lookahead[..PASSPHRASE_COMMITMENT_LENGTH];
-    let commitment_ok: bool = expected.ct_eq(header).into();
-    if !commitment_ok {
-        cek.zeroize();
-        return Ok(PassphraseStreamOpenOutcome::Rejected);
-    }
+    let Some(mut payload_key) = passphrase_payload_key_for_header(
+        &prepared,
+        args.envelope,
+        &lookahead[..PASSPHRASE_COMMITMENT_LENGTH],
+    )?
+    else {
+        return Err(tampered_ciphertext());
+    };
 
-    let mut payload_key = passphrase_payload_key(&cek, args.nonce);
-    cek.zeroize();
-
-    // Replay the lookahead's body bytes (past the commitment header) ahead of
-    // the remaining source, then drive the shared open loop.
+    // The body: the lookahead past the commitment header, then the rest of the
+    // source.
     let mut body = lookahead[PASSPHRASE_COMMITMENT_LENGTH..].chain(args.blob);
-    let outcome = drive_open(
+    let opened = open_body(
         &mut body,
         &mut args.plaintext_out,
         &payload_key,
+        args.hashes,
         args.cancel,
     );
     payload_key.zeroize();
-    match outcome? {
-        StreamUnwrapOutcome::Matched => Ok(PassphraseStreamOpenOutcome::Opened),
-        // The open loop's tamper classification collapses into the passphrase
-        // path's single generic rejection (a wrong-key arm cannot occur: the
-        // commitment already matched).
-        StreamUnwrapOutcome::NotMatched { .. } => Ok(PassphraseStreamOpenOutcome::Rejected),
+    opened
+}
+
+/// The sealed body of `reader` under `payload_key`: one sealed chunk per
+/// [`CHUNK_SIZE`] of input, the last one written only after the whole input
+/// matched `hashes`. Shared by both key paths.
+fn seal_body<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    payload_key: &[u8],
+    hashes: &BTreeMap<String, Vec<u8>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), SealedStreamError> {
+    let mut sealer = StreamSealer::new(payload_key);
+    let mut check = ContentHashCheck::new(hashes)?;
+    // A full chunk whose place in the stream is not known yet: it is the last
+    // one only if nothing follows it.
+    let mut pending: Option<Zeroizing<Vec<u8>>> = None;
+
+    let last = loop {
+        check_cancel(cancel)?;
+        let mut chunk = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
+        let filled = read_full(reader, &mut chunk)?;
+        if filled == CHUNK_SIZE {
+            if let Some(previous) = pending.replace(chunk) {
+                check.update(&previous);
+                write_chunk(writer, &sealer.seal_chunk(&previous, false))?;
+            }
+            continue;
+        }
+        // The end of the input. With nothing after it, the pending full chunk
+        // is the last one (an empty input is one empty last chunk); otherwise
+        // the short remainder is, and the pending chunk precedes it.
+        check_cancel(cancel)?;
+        if filled == 0 {
+            break pending.take().unwrap_or_default();
+        }
+        if let Some(previous) = pending.take() {
+            check.update(&previous);
+            write_chunk(writer, &sealer.seal_chunk(&previous, false))?;
+        }
+        chunk.truncate(filled);
+        break chunk;
+    };
+
+    check.update(&last);
+    if !check.matches() {
+        return Err(content_hash_mismatch().into());
+    }
+    write_last_chunk(writer, &sealer.seal_chunk(&last, true))
+}
+
+/// The plaintext of a sealed body under `payload_key`, written chunk by chunk,
+/// with the endings every stream has: a chunk that fails its tag, a body that
+/// is cut or runs on past its last chunk, and a plaintext that is not the one
+/// `hashes` names each end with their reason. The last chunk is written only
+/// after the hashes matched. Shared by both key paths.
+fn open_body<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    payload_key: &[u8],
+    hashes: &BTreeMap<String, Vec<u8>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), SealedStreamError> {
+    let mut opener = StreamOpener::new(payload_key);
+    let mut check = ContentHashCheck::new(hashes)?;
+    // A full sealed chunk whose place in the stream is not known yet.
+    let mut pending: Option<Vec<u8>> = None;
+
+    let last = loop {
+        check_cancel(cancel)?;
+        let mut sealed = vec![0u8; SEALED_CHUNK_SIZE];
+        let filled = read_full(reader, &mut sealed)?;
+        if filled == SEALED_CHUNK_SIZE {
+            if let Some(previous) = pending.replace(sealed) {
+                let plaintext = open_chunk(&mut opener, &previous, false)?;
+                check.update(&plaintext);
+                write_chunk(writer, &plaintext)?;
+            }
+            continue;
+        }
+        check_cancel(cancel)?;
+        if filled == 0 {
+            // Nothing follows: the pending full chunk is the last one. No
+            // bytes at all is below the floor of one tag.
+            break pending.take().ok_or_else(tampered_ciphertext)?;
+        }
+        // A remainder too short to carry a tag cannot be a last chunk. It is
+        // refused before the chunk in front of it is opened.
+        if filled < TAG_SIZE {
+            return Err(tampered_ciphertext());
+        }
+        if let Some(previous) = pending.take() {
+            let plaintext = open_chunk(&mut opener, &previous, false)?;
+            check.update(&plaintext);
+            write_chunk(writer, &plaintext)?;
+        }
+        sealed.truncate(filled);
+        break sealed;
+    };
+
+    let plaintext = open_chunk(&mut opener, &last, true)?;
+    check.update(&plaintext);
+    if !check.matches() {
+        return Err(SealedStreamError::NotOpened(
+            SealedOpenFailureReason::ContentHashMismatch,
+        ));
+    }
+    write_last_chunk(writer, &plaintext)
+}
+
+/// Open one sealed chunk. A chunk that fails its tag, or one whose size does
+/// not fit its place in the stream, is a tampered ciphertext.
+fn open_chunk(
+    opener: &mut StreamOpener,
+    sealed: &[u8],
+    last: bool,
+) -> Result<Zeroizing<Vec<u8>>, SealedStreamError> {
+    opener
+        .open_chunk(sealed, last)
+        .map(Zeroizing::new)
+        .map_err(|_| tampered_ciphertext())
+}
+
+fn tampered_ciphertext() -> SealedStreamError {
+    SealedStreamError::NotOpened(SealedOpenFailureReason::TamperedCiphertext)
+}
+
+/// Fill `buf` from `reader`, returning the number of bytes read: less than
+/// `buf.len()` only at the end of the source.
+///
+/// A single [`Read::read`] may return fewer bytes than requested with more
+/// still to come, so this loops until the buffer is full or the source ends.
+/// That is what puts a source with any read granularity onto the fixed STREAM
+/// grid.
+fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, SealedStreamError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(SealedStreamError::Source(e)),
+        }
+    }
+    Ok(filled)
+}
+
+fn write_chunk<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), SealedStreamError> {
+    writer.write_all(bytes).map_err(SealedStreamError::Target)
+}
+
+/// Write the chunk that ends a stream and flush the target. A buffering
+/// target reports a failed write only when it is flushed, and one that is
+/// dropped unflushed loses the failure, so a stream is not done before this
+/// returned. A stream that fails earlier flushes nothing.
+fn write_last_chunk<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), SealedStreamError> {
+    write_chunk(writer, bytes)?;
+    writer.flush().map_err(SealedStreamError::Target)
+}
+
+fn check_cancel(cancel: Option<&dyn Fn() -> bool>) -> Result<(), SealedStreamError> {
+    match cancel {
+        Some(cancel) if cancel() => Err(SealedStreamError::Cancelled),
+        _ => Ok(()),
     }
 }

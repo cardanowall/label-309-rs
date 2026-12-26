@@ -1,101 +1,134 @@
-//! Sealed-PoE decryption (the recipient verifier).
+//! The claim of a sealed item: its ciphertext opens with a credential of the
+//! keyring, and the plaintext has every digest the item commits to.
 //!
-//! For each `enc`-bearing item — when the run's decryption keyring is
-//! non-empty — the verifier acquires the ciphertext blob (out-of-band bytes,
-//! or fetched from `item.uris[]`), dispatches on the item's on-wire key path,
-//! and attempts every applicable keyring credential independently:
+//! The ciphertext is obtained like every other claim's bytes (the copy the
+//! caller supplied, or the copies the item's URIs point to), and each copy is
+//! opened with every credential of the shape the item takes: recipient keys
+//! for an item sealed to slots, passphrases for one sealed to a passphrase.
 //!
-//! - `enc.slots` — the sealed-PoE trial-decrypt loop: per-slot acceptance
-//!   folds the KEM validity bit, the wrap-open, and the slot-set MAC over
-//!   `slots_hash` into one constant-time decision, then the recovered CEK
-//!   opens the segmented STREAM chunk by chunk.
-//! - `enc.passphrase` — Argon2id over the pinned-normalization passphrase,
-//!   the leading 32-byte key-commitment header verified in constant time
-//!   BEFORE any chunk opens, then the same STREAM open.
+//! What a copy that does not open means depends on what failed:
 //!
-//! Failure attribution:
+//! - no slot accepts a key, or the authenticated header does not hold: that
+//!   is decided by what is on chain, so no other copy could change it;
+//! - the plaintext is not the content the item's hashes name: the copy
+//!   opened under the authenticated envelope, which attributes it to the
+//!   record by itself, so the walk ends and the record is condemned;
+//! - the stream is broken: wrong bytes, held against the record when they
+//!   are attributable and against the gateway otherwise;
+//! - on the passphrase path, a key that does not reproduce the commitment at
+//!   the head of the blob: a mistyped passphrase and an altered blob look the
+//!   same, so this counts against the bytes only once another copy proved a
+//!   passphrase right.
 //!
-//! - `WRONG_RECIPIENT_KEY` / `TAMPERED_HEADER` bind to ON-CHAIN data (the
-//!   slot set and its MAC), so they are terminal for the item no matter which
-//!   blob was tried.
-//! - `TAMPERED_CIPHERTEXT` is blob-dependent: it holds the blob against the
-//!   record only when the blob is ATTRIBUTABLE (out-of-band, or fetched with
-//!   a verified content-address binding). The same failure over an
-//!   unattributable fetched blob is `URI_PROVIDER_INTEGRITY_MISMATCH`
-//!   (warning) and the remaining sources are tried; exhaustion without an
-//!   attributable blob ends as `CIPHERTEXT_UNAVAILABLE`.
-//! - The post-decryption plaintext-hash recheck needs no attribution
-//!   qualifier: ciphertext that opens under the authenticated envelope is
-//!   attributed by the AEAD itself, so a recheck mismatch is always
-//!   `URI_INTEGRITY_MISMATCH` and the record's verdict is `failed` — no
-//!   "decrypted" surface may outrank it.
+//! A key is derived from a passphrase only when a copy is in hand that could
+//! be a ciphertext at all, once per passphrase for the item, and only after
+//! the run was asked whether it still stands: Argon2id is the one expensive
+//! step, and a record must not be able to make a verifier run it for nothing.
 //!
-//! The crypto layer owns the whole passphrase path — the input cap, the
-//! pinned normalization profile, Argon2id, the constant-time commitment
-//! check, and the chunked content open — so no normalization is re-implemented
-//! here.
+//! The crypto layer owns both paths whole: normalization, Argon2id, the
+//! constant-time commitment check, the chunked open, and the comparison of
+//! the plaintext with the item's hashes.
 
 use std::collections::BTreeMap;
 
-use crate::poe_standard::{
-    EncScheme1, EncryptionEnvelope, ErrorCode, ItemEntry, PassphraseBlock, PathSegment, Slot,
-};
+use zeroize::Zeroizing;
+
+use crate::cbor::CborValue;
+use crate::poe_standard::{EncScheme1, EncryptionEnvelope, ErrorCode, ItemEntry, PathSegment};
 use crate::sealed_poe::{
-    ecies_sealed_poe_unwrap, passphrase_sealed_poe_open, sealed_envelope_from_parsed,
-    EciesSealedPoeError, EciesSealedPoeErrorCode, ParsedEnvelope, ParsedSlot, PassphraseOpenArgs,
-    PassphraseOpenResult, UnwrapFailureReason, UnwrapKeys, UnwrapResult,
+    derive_passphrase_cek, ecies_sealed_poe_unwrap, normalize_passphrase, open_with_passphrase_cek,
+    sealed_envelope_from_parsed, DerivePassphraseCekArgs, EciesSealedPoeError,
+    EciesSealedPoeErrorCode, ParsedEnvelope, ParsedSlot, PassphraseCekOpenArgs,
+    PassphraseCekOpenResult, PassphraseOpenLimits, PassphraseSealedEnvelope, RecipientSecretKeys,
+    SealedOpenFailureReason, UnwrapResult,
 };
-
 use crate::verifier::content::{
-    provider_mismatch_path, recompute_item_hashes, walk_blob_sources, BlobWalkEnd,
-    ContentFetchPolicy, SourceDecision,
+    walk_claim, Claim, ClaimContext, ClaimOutcome, ClaimWalk, Judgement, RunStopped,
 };
-use crate::verifier::egress::GatewayFetcher;
-use crate::verifier::types::{ContentCheck, Decryption, DecryptionOutcome, VerifierIssue};
+use crate::verifier::digests::InMemory;
+use crate::verifier::issues::{key, IssueClass};
+use crate::verifier::types::{
+    ContentCheck, DecryptionOutcome, OnPlaintext, ProgressClaim, VerifyRunError,
+};
 
-pub use crate::sealed_poe::MAX_PASSPHRASE_INPUT_BYTES;
-
-/// The result of one item's decryption attempt set.
+/// What the check of one sealed item came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemDecryptionResult {
-    /// The item's per-claim content-check status.
+    /// The status of the item's content claim.
     pub content_check: ContentCheck,
-    /// The decryption outcome surfaced on the report's per-item entry.
+    /// What decryption came to.
     pub decryption: DecryptionOutcome,
 }
 
-/// One credential-set attempt over one blob.
-enum AttemptOutcome {
-    /// The envelope opened end-to-end.
-    Opened { plaintext: Vec<u8> },
-    /// Bound to on-chain data — retrying with a different blob cannot change
-    /// it (`WRONG_RECIPIENT_KEY` or `TAMPERED_HEADER`).
-    HeaderFailure { code: ErrorCode },
-    /// Blob-dependent: subject to the attribution split.
-    BlobFailure,
-    /// A caller-input / KDF problem independent of the blob — terminal.
-    InputFailure { code: ErrorCode, message: String },
+/// The plaintext of an item that opened. It is wiped when it is dropped and
+/// never printed.
+struct Plaintext(Zeroizing<Vec<u8>>);
+
+/// A credential or an envelope the crypto layer refuses to work with.
+struct InputFailure {
+    code: ErrorCode,
+    message: String,
 }
 
-/// Map a construction-API rejection to the wire error-code vocabulary. Codes
-/// that exist in the wire registry pass through verbatim; every other
-/// construction-local rejection maps to `KDF_DERIVATION_FAILED` (the input was
-/// rejected before derivation could run).
-fn input_failure_from(e: &EciesSealedPoeError) -> AttemptOutcome {
-    let code = match e.code {
+/// What opening one copy with one credential set came to.
+enum OpenOutcome {
+    /// The copy opened and the plaintext is the content the hashes name.
+    Opened(Plaintext),
+    /// Every key and tag held, and the plaintext is another content.
+    OtherPlaintext,
+    /// No slot accepts a key of the keyring.
+    NotARecipient,
+    /// A slot opened, and the authenticated header does not hold.
+    HeaderAltered,
+    /// The key does not reproduce the commitment at the head of the blob.
+    KeyCommitmentMismatch,
+    /// The bytes are not an intact ciphertext.
+    StreamBroken,
+    /// The crypto layer refused the input. `None` stands for a refusal that
+    /// is already on the list of the item.
+    Refused(Option<InputFailure>),
+}
+
+/// A finding that ends the walk of the item. Three are about the envelope
+/// and the credential, which no other copy of the ciphertext changes: no
+/// slot accepts a key, the authenticated header does not hold, the crypto
+/// layer refuses the input. The fourth is about a copy that opened under the
+/// authenticated envelope to another plaintext: the envelope itself
+/// attributes that copy to the record.
+enum Final {
+    OtherPlaintext,
+    NotARecipient,
+    HeaderAltered,
+    Refused(Option<InputFailure>),
+}
+
+/// Codes of the wire registry pass through; every other refusal of the
+/// crypto layer means the key could not be derived.
+fn refusal(error: &EciesSealedPoeError) -> InputFailure {
+    let code = match error.code {
         EciesSealedPoeErrorCode::EncPassphraseUnnormalizable => {
             ErrorCode::EncPassphraseUnnormalizable
         }
         EciesSealedPoeErrorCode::EncPassphraseEmpty => ErrorCode::EncPassphraseEmpty,
         _ => ErrorCode::KdfDerivationFailed,
     };
-    AttemptOutcome::InputFailure {
+    InputFailure {
         code,
-        message: e.to_string(),
+        message: error.message.clone(),
     }
 }
 
-/// Convert the typed `enc` block into the permissive [`ParsedEnvelope`] the
-/// crypto layer's [`sealed_envelope_from_parsed`] consumes.
+/// The key path of an envelope: slots, or a passphrase.
+fn is_slots_path(enc: &EncryptionEnvelope) -> bool {
+    match enc {
+        EncryptionEnvelope::Scheme1(scheme1) => scheme1.slots.is_some(),
+        EncryptionEnvelope::Opaque(CborValue::Map(entries)) => entries.iter().any(|entry| {
+            matches!(entry, (CborValue::Text(name), CborValue::Array(_)) if name == "slots")
+        }),
+        EncryptionEnvelope::Opaque(_) => false,
+    }
+}
+
 fn to_parsed_envelope(enc: &EncScheme1) -> ParsedEnvelope {
     ParsedEnvelope {
         scheme: i64::try_from(enc.scheme).ok(),
@@ -105,10 +138,10 @@ fn to_parsed_envelope(enc: &EncScheme1) -> ParsedEnvelope {
         slots: enc.slots.as_ref().map(|slots| {
             slots
                 .iter()
-                .map(|s: &Slot| ParsedSlot {
-                    epk: s.epk.clone(),
-                    kem_ct: s.kem_ct.clone(),
-                    wrap: s.wrap.clone(),
+                .map(|slot| ParsedSlot {
+                    epk: slot.epk.clone(),
+                    kem_ct: slot.kem_ct.clone(),
+                    wrap: slot.wrap.clone(),
                 })
                 .collect()
         }),
@@ -116,465 +149,754 @@ fn to_parsed_envelope(enc: &EncScheme1) -> ParsedEnvelope {
     }
 }
 
-/// The item's content-hash map in the shape the crypto layer consumes.
-fn item_hashes(item: &ItemEntry) -> BTreeMap<String, Vec<u8>> {
-    item.hashes.iter().cloned().collect()
-}
+type Hashes = BTreeMap<String, Vec<u8>>;
 
-fn attempt_slots_path(
-    enc: &EncScheme1,
-    item: &ItemEntry,
+fn open_with_recipient_keys(
+    enc: &EncryptionEnvelope,
+    hashes: &Hashes,
     ciphertext: &[u8],
     secret_keys: &[Vec<u8>],
-) -> AttemptOutcome {
-    let Some(envelope) = sealed_envelope_from_parsed(&to_parsed_envelope(enc)) else {
-        // Unreachable on a structurally validated record (the recipient-role
-        // validator hard-rejects every envelope it cannot fully validate);
-        // defensively classed as a header failure.
-        return AttemptOutcome::HeaderFailure {
-            code: ErrorCode::TamperedHeader,
-        };
+) -> OpenOutcome {
+    // An envelope this verifier cannot read as a sealed one never opens,
+    // whatever the bytes are.
+    let envelope = match enc {
+        EncryptionEnvelope::Scheme1(scheme1) => {
+            sealed_envelope_from_parsed(&to_parsed_envelope(scheme1))
+        }
+        EncryptionEnvelope::Opaque(_) => None,
     };
-    let hashes = item_hashes(item);
-    let unwrap = match ecies_sealed_poe_unwrap(
+    let Some(envelope) = envelope else {
+        return OpenOutcome::HeaderAltered;
+    };
+    let unwrapped = ecies_sealed_poe_unwrap(
         &envelope,
         ciphertext,
-        &hashes,
-        UnwrapKeys::Multi(secret_keys),
+        hashes,
+        RecipientSecretKeys::Multi(secret_keys),
         None,
-    ) {
-        Ok(u) => u,
-        Err(e) => return input_failure_from(&e),
-    };
-    match unwrap {
-        UnwrapResult::Matched { plaintext } => AttemptOutcome::Opened { plaintext },
-        UnwrapResult::NotMatched { reason } => match reason {
-            UnwrapFailureReason::WrongRecipientKey => AttemptOutcome::HeaderFailure {
-                code: ErrorCode::WrongRecipientKey,
-            },
-            UnwrapFailureReason::TamperedHeader => AttemptOutcome::HeaderFailure {
-                code: ErrorCode::TamperedHeader,
-            },
-            UnwrapFailureReason::TamperedCiphertext => AttemptOutcome::BlobFailure,
+    );
+    match unwrapped {
+        Err(error) => OpenOutcome::Refused(Some(refusal(&error))),
+        Ok(UnwrapResult::Matched { plaintext }) => {
+            OpenOutcome::Opened(Plaintext(Zeroizing::new(plaintext)))
+        }
+        Ok(UnwrapResult::NotMatched { reason }) => match reason {
+            SealedOpenFailureReason::WrongRecipientKey => OpenOutcome::NotARecipient,
+            SealedOpenFailureReason::TamperedHeader => OpenOutcome::HeaderAltered,
+            SealedOpenFailureReason::TamperedCiphertext => OpenOutcome::StreamBroken,
+            SealedOpenFailureReason::ContentHashMismatch => OpenOutcome::OtherPlaintext,
         },
     }
 }
 
-/// Read a named Argon2id parameter from the on-wire params list.
-fn param(block: &PassphraseBlock, name: &str) -> Option<u64> {
-    block
-        .params
-        .iter()
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| *v)
+/// The commitment (32 bytes) and the tag of the one chunk an empty plaintext
+/// seals to (16 bytes): no blob of the passphrase path is shorter.
+const SHORTEST_PASSPHRASE_BLOB: usize = 32 + 16;
+
+#[cfg(test)]
+thread_local! {
+    /// How many keys this thread derived from a passphrase.
+    pub(crate) static KEY_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn attempt_passphrase_path(
-    enc: &EncScheme1,
-    block: &PassphraseBlock,
-    item: &ItemEntry,
-    blob: &[u8],
-    passphrases: &[String],
-) -> AttemptOutcome {
-    let (Some(m), Some(t), Some(p)) = (param(block, "m"), param(block, "t"), param(block, "p"))
-    else {
-        return AttemptOutcome::InputFailure {
+/// Derive the key of one passphrase: the one expensive step of the path.
+fn derive_key(
+    envelope: Option<&PassphraseSealedEnvelope>,
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; 32]>, InputFailure> {
+    #[cfg(test)]
+    KEY_DERIVATIONS.with(|count| count.set(count.get() + 1));
+    let Some(envelope) = envelope else {
+        return Err(InputFailure {
             code: ErrorCode::KdfDerivationFailed,
-            message: "the on-wire Argon2id parameter set is missing m, t, or p".to_string(),
-        };
+            message: "the envelope does not carry a complete set of key-derivation parameters"
+                .to_string(),
+        });
     };
-    let hashes = item_hashes(item);
-    let mut first_failure: Option<AttemptOutcome> = None;
-    for passphrase in passphrases {
-        let outcome = match passphrase_sealed_poe_open(PassphraseOpenArgs {
-            blob,
-            passphrase,
-            aead: &enc.aead,
-            alg: &block.alg,
-            salt: &block.salt,
-            m,
-            t,
-            p,
-            nonce: &enc.nonce,
-            hashes: &hashes,
-        }) {
-            Ok(PassphraseOpenResult::Opened { plaintext }) => AttemptOutcome::Opened { plaintext },
-            // Wrong passphrase, tampered salt/params/header fields, a spliced
-            // envelope, or a tampered stream — indistinguishable by design.
-            Ok(PassphraseOpenResult::Rejected) => AttemptOutcome::BlobFailure,
-            Err(e) => input_failure_from(&e),
-        };
-        if matches!(outcome, AttemptOutcome::Opened { .. }) {
-            return outcome;
-        }
-        first_failure.get_or_insert(outcome);
-    }
-    // The credential list is non-empty by construction (the caller filtered
-    // applicable credentials before dispatching here).
-    first_failure.unwrap_or(AttemptOutcome::InputFailure {
-        code: ErrorCode::KdfDerivationFailed,
-        message: "no passphrase credential was supplied".to_string(),
+    derive_passphrase_cek(DerivePassphraseCekArgs {
+        envelope,
+        passphrase,
+        limits: PassphraseOpenLimits::default(),
     })
+    .map_err(|error| refusal(&error))
 }
 
-/// Decrypt one `enc`-bearing item with the run's keyring.
-#[allow(clippy::too_many_arguments)]
+fn open_with_key(
+    envelope: &PassphraseSealedEnvelope,
+    hashes: &Hashes,
+    blob: &[u8],
+    cek: &[u8; 32],
+) -> OpenOutcome {
+    let opened = open_with_passphrase_cek(PassphraseCekOpenArgs {
+        envelope,
+        cek,
+        blob,
+        hashes,
+    });
+    match opened {
+        Err(error) => OpenOutcome::Refused(Some(refusal(&error))),
+        Ok(PassphraseCekOpenResult::Opened { plaintext }) => {
+            OpenOutcome::Opened(Plaintext(Zeroizing::new(plaintext)))
+        }
+        Ok(PassphraseCekOpenResult::ContentHashMismatch) => OpenOutcome::OtherPlaintext,
+        Ok(PassphraseCekOpenResult::KeyCommitmentFailed) => OpenOutcome::KeyCommitmentMismatch,
+        Ok(PassphraseCekOpenResult::BlobFailed) => OpenOutcome::StreamBroken,
+    }
+}
+
+const STREAM_BROKEN: &str =
+    "the bytes are not an intact ciphertext of this item: they do not decrypt";
+const TYPO_OR_TAMPERING: &str =
+    "no passphrase of the keyring opens the ciphertext: either the passphrase is wrong, or the \
+     ciphertext was altered. The bytes cannot tell the two apart";
+
+/// What the outcomes of every credential over one copy mean together. One
+/// success outweighs every failure; a finding about the item itself
+/// outweighs one about the bytes.
+fn judge_copy(outcomes: Vec<OpenOutcome>) -> Judgement<Plaintext, Final> {
+    let mut opened = None;
+    let mut other_plaintext = false;
+    let mut header_altered = false;
+    let mut not_a_recipient = false;
+    let mut refused: Option<Option<InputFailure>> = None;
+    let mut stream_broken = false;
+    for outcome in outcomes {
+        match outcome {
+            OpenOutcome::Opened(plaintext) => {
+                opened.get_or_insert(plaintext);
+            }
+            OpenOutcome::OtherPlaintext => other_plaintext = true,
+            OpenOutcome::HeaderAltered => header_altered = true,
+            OpenOutcome::NotARecipient => not_a_recipient = true,
+            OpenOutcome::Refused(failure) => {
+                refused.get_or_insert(failure);
+            }
+            OpenOutcome::StreamBroken => stream_broken = true,
+            OpenOutcome::KeyCommitmentMismatch => {}
+        }
+    }
+    if let Some(plaintext) = opened {
+        return Judgement::Accept(plaintext);
+    }
+    if other_plaintext {
+        return Judgement::Final(Final::OtherPlaintext);
+    }
+    if header_altered {
+        return Judgement::Final(Final::HeaderAltered);
+    }
+    if not_a_recipient {
+        return Judgement::Final(Final::NotARecipient);
+    }
+    if let Some(failure) = refused {
+        return Judgement::Final(Final::Refused(failure));
+    }
+    Judgement::Reject {
+        code: ErrorCode::TamperedCiphertext,
+        message: if stream_broken {
+            STREAM_BROKEN
+        } else {
+            TYPO_OR_TAMPERING
+        }
+        .to_string(),
+        unsure: !stream_broken,
+    }
+}
+
+/// Report the refusals of the item: one issue per code, in the order of the
+/// registry, each with the first message of that code. Returns the first
+/// code.
+fn report_refused(
+    refused: &[InputFailure],
+    enc_path: &[PathSegment],
+    ctx: &ClaimContext<'_, '_>,
+) -> Option<ErrorCode> {
+    let mut codes: Vec<ErrorCode> = Vec::new();
+    for failure in refused {
+        if !codes.contains(&failure.code) {
+            codes.push(failure.code);
+        }
+    }
+    codes.sort_by_key(|code| code.registry_index());
+    for code in &codes {
+        if let Some(first) = refused.iter().find(|failure| failure.code == *code) {
+            ctx.issues
+                .add(*code, enc_path.to_vec(), first.message.clone());
+        }
+    }
+    codes.first().copied()
+}
+
+const fn unopened(code: ErrorCode) -> ItemDecryptionResult {
+    ItemDecryptionResult {
+        content_check: ContentCheck::NotChecked,
+        decryption: DecryptionOutcome {
+            decrypted: false,
+            plaintext_hash_ok: None,
+            code: Some(code),
+        },
+    }
+}
+
+const NOT_LOOKED_AT: ItemDecryptionResult = ItemDecryptionResult {
+    content_check: ContentCheck::NotChecked,
+    decryption: DecryptionOutcome {
+        decrypted: false,
+        plaintext_hash_ok: None,
+        code: None,
+    },
+};
+
+/// Check the sealed item at `item_index` with the keyring of the run:
+/// obtain its ciphertext (the copy the caller supplied, or the copies its
+/// URIs point to), open it, and hand the plaintext to `on_plaintext` once it
+/// matched every digest the item commits to. What is found is reported to
+/// the issues of `ctx`.
+///
+/// # Errors
+///
+/// [`VerifyRunError::Cancelled`] when the caller gave the run up, and
+/// [`VerifyRunError::Callback`] when `on_plaintext` failed.
 pub fn decrypt_item(
     item: &ItemEntry,
     item_index: usize,
-    credentials: &[Decryption],
-    out_of_band_ciphertext: Option<&[u8]>,
-    fetch_content: bool,
-    policy: &ContentFetchPolicy<'_>,
-    fetcher: &mut GatewayFetcher<'_>,
-    issues: &mut Vec<VerifierIssue>,
-) -> ItemDecryptionResult {
-    let item_path = vec![
-        PathSegment::Key("items".to_string()),
-        PathSegment::Index(item_index),
-    ];
-    let enc_path = || {
-        let mut p = item_path.clone();
-        p.push(PathSegment::Key("enc".to_string()));
-        p
+    recipient_secret_keys: &[Vec<u8>],
+    passphrases: &[String],
+    supplied: Option<&[u8]>,
+    on_plaintext: Option<&OnPlaintext<'_>>,
+    ctx: &ClaimContext<'_, '_>,
+) -> Result<ItemDecryptionResult, VerifyRunError> {
+    let claim = Claim {
+        kind: ProgressClaim::Items,
+        index: item_index,
     };
+    let item_path = claim.path();
+    let mut enc_path = claim.path();
+    enc_path.push(key("enc"));
+    let Some(enc) = &item.enc else {
+        // A plain item has nothing to open.
+        return Ok(NOT_LOOKED_AT);
+    };
+    let slots = is_slots_path(enc);
 
-    // Dispatch on the item's on-wire key path. The two paths are mutually
-    // exclusive on a validated record (ENC_EXCLUSIVITY_VIOLATION), and the
-    // recipient-role validator hard-rejects an envelope it cannot fully
-    // validate, so an opaque or path-less envelope here is defensively classed
-    // as a header failure.
-    let (scheme1, is_slots_path) = match &item.enc {
-        Some(EncryptionEnvelope::Scheme1(enc)) if enc.slots.is_some() => (Some(enc), true),
-        Some(EncryptionEnvelope::Scheme1(enc)) if enc.passphrase.is_some() => (Some(enc), false),
-        _ => (None, false),
+    let holds_none = if slots {
+        recipient_secret_keys.is_empty()
+    } else {
+        passphrases.is_empty()
     };
-    let Some(enc) = scheme1 else {
-        issues.push(VerifierIssue::new(
-            ErrorCode::TamperedHeader,
-            enc_path(),
-            "the envelope carries no decryptable key path",
-        ));
-        return ItemDecryptionResult {
-            content_check: ContentCheck::NotChecked,
-            decryption: DecryptionOutcome {
-                decrypted: false,
-                plaintext_hash_ok: None,
-                code: Some(ErrorCode::TamperedHeader),
+    if holds_none {
+        ctx.issues.add(
+            ErrorCode::WrongDecryptionInputShape,
+            enc_path,
+            if slots {
+                "the item is sealed to recipient keys and the keyring holds none"
+            } else {
+                "the item is sealed to a passphrase and the keyring holds none"
             },
-        };
-    };
+        );
+        return Ok(unopened(ErrorCode::WrongDecryptionInputShape));
+    }
+    if supplied.is_none() && !ctx.fetch_content {
+        return Ok(NOT_LOOKED_AT);
+    }
 
-    // Applicable credentials for the item's key path. The keyring is global to
-    // the run: every credential of the applicable shape is attempted.
-    let mut secret_keys: Vec<Vec<u8>> = Vec::new();
-    let mut passphrases: Vec<String> = Vec::new();
-    for credential in credentials {
-        match credential {
-            Decryption::Recipient {
-                recipient_secret_key,
-            } => secret_keys.push(recipient_secret_key.clone()),
-            Decryption::Passphrase { passphrase } => passphrases.push(passphrase.clone()),
+    // A passphrase the profile refuses is refused before anything is
+    // fetched: no ciphertext could make it usable.
+    let mut refused: Vec<InputFailure> = Vec::new();
+    let mut usable: Vec<&str> = Vec::new();
+    if !slots {
+        for passphrase in passphrases {
+            match normalize_passphrase(passphrase) {
+                Ok(_) => usable.push(passphrase),
+                Err(error) => refused.push(refusal(&error)),
+            }
+        }
+        if usable.is_empty() {
+            let code = report_refused(&refused, &enc_path, ctx);
+            return Ok(unopened(code.unwrap_or(ErrorCode::KdfDerivationFailed)));
         }
     }
-    let applicable = if is_slots_path {
-        secret_keys.len()
-    } else {
-        passphrases.len()
-    };
-    if applicable == 0 {
-        issues.push(VerifierIssue::new(
-            ErrorCode::WrongDecryptionInputShape,
-            enc_path(),
-            if is_slots_path {
-                "the keyring holds no recipient secret key for this slots-path item"
-            } else {
-                "the keyring holds no passphrase for this passphrase-path item"
-            },
-        ));
-        return ItemDecryptionResult {
-            content_check: ContentCheck::NotChecked,
-            decryption: DecryptionOutcome {
-                decrypted: false,
-                plaintext_hash_ok: None,
-                code: Some(ErrorCode::WrongDecryptionInputShape),
-            },
-        };
-    }
 
-    let walk = walk_blob_sources(
-        out_of_band_ciphertext,
-        item.uris.as_deref().unwrap_or(&[]),
-        fetch_content,
-        &item_path,
-        policy,
-        fetcher,
-        issues,
-        |blob, issues| {
-            let outcome = if is_slots_path {
-                attempt_slots_path(enc, item, blob.bytes, &secret_keys)
-            } else {
-                let block: &PassphraseBlock = match &enc.passphrase {
-                    Some(b) => b,
-                    None => unreachable!("passphrase path implies a passphrase block"),
-                };
-                attempt_passphrase_path(enc, block, item, blob.bytes, &passphrases)
+    let hashes: Hashes = item.hashes.iter().cloned().collect();
+    let passphrase_envelope = match enc {
+        EncryptionEnvelope::Scheme1(scheme1) => scheme1.passphrase_envelope(),
+        EncryptionEnvelope::Opaque(_) => None,
+    };
+
+    // The key of each usable passphrase, derived when a copy first needs it:
+    // `None` while it was not asked for, `Some(None)` once it was refused.
+    let mut keys: Vec<Option<Option<Zeroizing<[u8; 32]>>>> = usable.iter().map(|_| None).collect();
+
+    let mut judge = |blob: &[u8]| -> Result<Judgement<Plaintext, Final>, RunStopped> {
+        if slots {
+            return Ok(judge_copy(vec![open_with_recipient_keys(
+                enc,
+                &hashes,
+                blob,
+                recipient_secret_keys,
+            )]));
+        }
+        // Too short to be a ciphertext under any key: no key is derived for
+        // it.
+        if blob.len() < SHORTEST_PASSPHRASE_BLOB {
+            return Ok(judge_copy(vec![OpenOutcome::StreamBroken]));
+        }
+        let mut outcomes: Vec<OpenOutcome> = Vec::new();
+        for (passphrase, known) in usable.iter().zip(keys.iter_mut()) {
+            if known.is_none() {
+                // Argon2id takes time and memory: the run is asked first
+                // whether it still stands.
+                ctx.check_run()?;
+                *known = Some(match derive_key(passphrase_envelope.as_ref(), passphrase) {
+                    Ok(cek) => Some(cek),
+                    Err(failure) => {
+                        refused.push(failure);
+                        None
+                    }
+                });
+            }
+            let (Some(Some(cek)), Some(envelope)) = (known.as_ref(), passphrase_envelope.as_ref())
+            else {
+                continue;
             };
-            match outcome {
-                AttemptOutcome::Opened { plaintext } => {
-                    let plaintext_hash_ok = recompute_item_hashes(&item.hashes, &plaintext);
-                    if plaintext_hash_ok {
-                        SourceDecision::Accept(ItemDecryptionResult {
-                            content_check: ContentCheck::Checked,
-                            decryption: DecryptionOutcome {
-                                decrypted: true,
-                                plaintext_hash_ok: Some(true),
-                                code: None,
-                            },
-                        })
+            let outcome = open_with_key(envelope, &hashes, blob, cek);
+            // A key that reproduces the commitment is the right one,
+            // whatever the rest of the blob then turns out to be.
+            let is_another_key = matches!(outcome, OpenOutcome::KeyCommitmentMismatch);
+            outcomes.push(outcome);
+            if !is_another_key {
+                break;
+            }
+        }
+        if outcomes.is_empty() {
+            // No passphrase gave a key: the refusals are on the list.
+            outcomes.push(OpenOutcome::Refused(None));
+        }
+        Ok(judge_copy(outcomes))
+    };
+
+    let outcome = walk_claim(
+        ctx,
+        ClaimWalk {
+            claim,
+            uris: item.uris.as_deref().unwrap_or_default(),
+            supplied,
+            what: "ciphertext",
+            taking: &InMemory,
+            judge: &mut judge,
+        },
+    )?;
+
+    Ok(match outcome {
+        ClaimOutcome::Accepted(plaintext) => {
+            if ctx.egress.is_cancelled() {
+                return Err(VerifyRunError::Cancelled);
+            }
+            if let Some(on_plaintext) = on_plaintext {
+                if let Err(failure) = on_plaintext(item_index, plaintext.0.as_slice()) {
+                    // A caller that gave the run up and then failed gave the
+                    // run up.
+                    return Err(if ctx.egress.is_cancelled() {
+                        VerifyRunError::Cancelled
                     } else {
-                        issues.push(VerifierIssue::new(
-                            ErrorCode::UriIntegrityMismatch,
-                            item_path.clone(),
-                            "decryption succeeded but the post-decryption plaintext-hash recheck failed; decrypted bytes are attributed by the AEAD itself, so the record is condemned",
-                        ));
-                        SourceDecision::Accept(ItemDecryptionResult {
-                            content_check: ContentCheck::Mismatched,
-                            decryption: DecryptionOutcome {
-                                decrypted: true,
-                                plaintext_hash_ok: Some(false),
-                                code: Some(ErrorCode::UriIntegrityMismatch),
-                            },
-                        })
-                    }
-                }
-                AttemptOutcome::HeaderFailure { code } => {
-                    issues.push(VerifierIssue::new(
-                        code,
-                        enc_path(),
-                        match code {
-                            ErrorCode::WrongRecipientKey => {
-                                "no slot accepted any supplied recipient key — the key is not a recipient of this sealed PoE"
-                            }
-                            _ => {
-                                "a slot wrap-opened but no candidate content-encryption key reproduces slots_mac — the authenticated envelope header fails its integrity check"
-                            }
-                        },
-                    ));
-                    SourceDecision::Accept(ItemDecryptionResult {
-                        content_check: ContentCheck::NotChecked,
-                        decryption: DecryptionOutcome {
-                            decrypted: false,
-                            plaintext_hash_ok: None,
-                            code: Some(code),
-                        },
-                    })
-                }
-                AttemptOutcome::BlobFailure => {
-                    if blob.attributable() {
-                        issues.push(VerifierIssue::new(
-                            ErrorCode::TamperedCiphertext,
-                            enc_path(),
-                            "the ciphertext blob failed the decryption layer and is attributable (out-of-band, or content-address-bound to its URI); the record is condemned",
-                        ));
-                        SourceDecision::Accept(ItemDecryptionResult {
-                            content_check: ContentCheck::Mismatched,
-                            decryption: DecryptionOutcome {
-                                decrypted: false,
-                                plaintext_hash_ok: None,
-                                code: Some(ErrorCode::TamperedCiphertext),
-                            },
-                        })
-                    } else {
-                        issues.push(VerifierIssue::new(
-                            ErrorCode::UriProviderIntegrityMismatch,
-                            provider_mismatch_path(&item_path, blob),
-                            format!(
-                                "ciphertext bytes fetched from {:?} fail the decryption layer and could not be attributed to the URI's content address; the serving provider is indicted, not the record",
-                                blob.uri.unwrap_or("unknown source")
-                            ),
-                        ));
-                        SourceDecision::NextSource
-                    }
-                }
-                AttemptOutcome::InputFailure { code, message } => {
-                    issues.push(VerifierIssue::new(code, enc_path(), message));
-                    SourceDecision::Accept(ItemDecryptionResult {
-                        content_check: ContentCheck::NotChecked,
-                        decryption: DecryptionOutcome {
-                            decrypted: false,
-                            plaintext_hash_ok: None,
-                            code: Some(code),
-                        },
-                    })
+                        VerifyRunError::Callback(failure)
+                    });
                 }
             }
-        },
-    );
-
-    match walk {
-        BlobWalkEnd::Done(result) => result,
-        BlobWalkEnd::Exhausted { limit_exceeded } => {
-            let end_code = if limit_exceeded {
-                ErrorCode::ContentFetchLimitExceeded
-            } else {
-                ErrorCode::CiphertextUnavailable
-            };
-            issues.push(VerifierIssue::new(
-                end_code,
-                item_path,
-                if limit_exceeded {
-                    "a ciphertext fetch for this item was aborted at the max-fetch-bytes ceiling; decryption could not proceed"
-                } else {
-                    "no out-of-band ciphertext was supplied and no URI yielded an attributable blob; decryption could not proceed"
-                },
-            ));
             ItemDecryptionResult {
-                content_check: ContentCheck::NotChecked,
+                content_check: ContentCheck::Checked,
+                decryption: DecryptionOutcome {
+                    decrypted: true,
+                    plaintext_hash_ok: Some(true),
+                    code: None,
+                },
+            }
+        }
+        ClaimOutcome::Condemned { code, message, .. } => {
+            ctx.issues
+                .add_as(code, enc_path, message, None, Some(IssueClass::Record));
+            ItemDecryptionResult {
+                content_check: ContentCheck::Mismatched,
                 decryption: DecryptionOutcome {
                     decrypted: false,
                     plaintext_hash_ok: None,
-                    code: Some(end_code),
+                    code: Some(code),
                 },
             }
         }
-    }
+        ClaimOutcome::Final(Final::OtherPlaintext) => {
+            ctx.issues.add(
+                ErrorCode::UriIntegrityMismatch,
+                item_path,
+                "the ciphertext decrypts, and the plaintext does not have the digests the item \
+                 commits to: what was sealed is not what the record claims",
+            );
+            ItemDecryptionResult {
+                content_check: ContentCheck::Mismatched,
+                decryption: DecryptionOutcome {
+                    decrypted: true,
+                    plaintext_hash_ok: Some(false),
+                    code: Some(ErrorCode::UriIntegrityMismatch),
+                },
+            }
+        }
+        ClaimOutcome::Final(Final::NotARecipient) => {
+            ctx.issues.add(
+                ErrorCode::WrongRecipientKey,
+                enc_path,
+                "no slot of the item accepts a recipient key of the keyring: the key is not a \
+                 recipient of this item",
+            );
+            unopened(ErrorCode::WrongRecipientKey)
+        }
+        ClaimOutcome::Final(Final::HeaderAltered) => {
+            ctx.issues.add(
+                ErrorCode::TamperedHeader,
+                enc_path,
+                "a slot opened, and the authenticated header of the envelope does not hold",
+            );
+            unopened(ErrorCode::TamperedHeader)
+        }
+        ClaimOutcome::Final(Final::Refused(failure)) => {
+            refused.extend(failure);
+            let code = report_refused(&refused, &enc_path, ctx);
+            unopened(code.unwrap_or(ErrorCode::KdfDerivationFailed))
+        }
+        ClaimOutcome::Undecided { code, message } => {
+            report_refused(&refused, &enc_path, ctx);
+            ctx.issues
+                .add_as(code, enc_path, message, None, Some(IssueClass::Run));
+            unopened(code)
+        }
+        ClaimOutcome::Unavailable { limit } => {
+            report_refused(&refused, &enc_path, ctx);
+            let (code, message) = match limit {
+                Some(limit) => (
+                    ErrorCode::ContentFetchLimitExceeded,
+                    format!("the ciphertext was not opened: {limit}"),
+                ),
+                None => (
+                    ErrorCode::CiphertextUnavailable,
+                    "no ciphertext was supplied and no URI of the item yielded one that opens; \
+                     decryption could not proceed"
+                        .to_string(),
+                ),
+            };
+            ctx.issues.add(code, item_path, message);
+            unopened(code)
+        }
+        ClaimOutcome::NotAttempted => NOT_LOOKED_AT,
+    })
 }
 
 #[cfg(test)]
-mod cap_tests {
-    //! The pre-KDF passphrase length cap (4096 UTF-8 bytes), enforced by the
-    //! crypto layer before normalization / Argon2id, exercised through the
-    //! verifier's passphrase attempt: an over-cap passphrase is rejected as
-    //! KDF_DERIVATION_FAILED before any KDF work; an at-cap passphrase still
-    //! decrypts.
+mod key_derivation_tests {
+    //! One key derivation costs a good part of a second and 64 MiB. A record
+    //! decides how many items it has and a gateway how many copies it
+    //! serves, so the number of derivations must follow from the keyring and
+    //! the items alone, and none may begin once the run is over. The counter
+    //! is per thread, and a test runs on one.
 
-    use super::*;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use super::{decrypt_item, KEY_DERIVATIONS};
     use crate::hash::sha256;
-    use crate::sealed_poe::{passphrase_sealed_poe_seal, PassphraseSealArgs};
+    use crate::poe_standard::{
+        EncScheme1, EncryptionEnvelope, ErrorCode, ItemEntry, PassphraseBlock,
+    };
+    use crate::sealed_poe::{passphrase_sealed_poe_seal, PassphraseParams, PassphraseSealArgs};
+    use crate::verifier::content::ClaimContext;
+    use crate::verifier::fetch::{
+        wrap_fetch_outbound, EgressOptions, FetchTransport, Limit, OutboundError, TransportAnswer,
+        TransportRequest, VerifyLimits,
+    };
+    use crate::verifier::input::Gateways;
+    use crate::verifier::issues::IssueSink;
+    use crate::verifier::types::{ContentCheck, VerifyRunError};
 
-    // Floor-valued Argon2id params: the construction enforces the registry
-    // floors at both seal and open, so this is the cheapest set it accepts.
-    const M: u64 = 65536;
-    const T: u64 = 3;
-    const P: u64 = 1;
+    const PASSPHRASE: &str = "the passphrase";
+    const PLAINTEXT: &[u8] = b"sealed to a passphrase";
+    const GATEWAY: &str = "https://gw.example";
 
-    fn passphrase_block(salt: &[u8]) -> PassphraseBlock {
-        PassphraseBlock {
-            alg: "argon2id".to_string(),
-            salt: salt.to_vec(),
-            params: vec![
-                ("m".to_string(), M),
-                ("t".to_string(), T),
-                ("p".to_string(), P),
-            ],
-        }
+    fn txid(fill: char) -> String {
+        std::iter::repeat_n(fill, 43).collect()
     }
 
-    fn build_blob(passphrase: &str, salt: &[u8], nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let hashes: BTreeMap<String, Vec<u8>> =
-            [("sha2-256".to_string(), sha256(plaintext).to_vec())].into();
-        passphrase_sealed_poe_seal(PassphraseSealArgs {
-            plaintext,
-            passphrase,
-            salt,
-            m: M,
-            t: T,
-            p: P,
-            nonce,
+    /// An item sealed to [`PASSPHRASE`] that lists `uris`, and its blob.
+    fn sealed(uris: &[String]) -> (ItemEntry, Vec<u8>) {
+        let hashes = BTreeMap::from([("sha2-256".to_string(), sha256(PLAINTEXT).to_vec())]);
+        let sealed = passphrase_sealed_poe_seal(PassphraseSealArgs {
+            plaintext: PLAINTEXT,
             hashes: &hashes,
+            passphrase: PASSPHRASE,
+            params: Some(PassphraseParams {
+                m: 65536,
+                t: 3,
+                p: 1,
+            }),
         })
-        .expect("seal")
-    }
-
-    fn item_with(salt: &[u8], nonce: &[u8], plaintext: &[u8]) -> (ItemEntry, EncScheme1) {
-        let enc = EncScheme1 {
+        .expect("the seal");
+        let kdf = &sealed.envelope.passphrase;
+        let enc = EncryptionEnvelope::Scheme1(EncScheme1 {
             scheme: 1,
-            aead: "chacha20-poly1305-stream64k".to_string(),
-            nonce: nonce.to_vec(),
+            aead: sealed.envelope.aead.clone(),
+            nonce: sealed.envelope.nonce.clone(),
             kem: None,
             slots: None,
             slots_mac: None,
-            passphrase: Some(passphrase_block(salt)),
-        };
+            passphrase: Some(PassphraseBlock {
+                alg: kdf.alg.clone(),
+                salt: kdf.salt.clone(),
+                params: vec![
+                    ("m".to_string(), kdf.params.m),
+                    ("t".to_string(), kdf.params.t),
+                    ("p".to_string(), kdf.params.p),
+                ],
+            }),
+        });
         let item = ItemEntry {
-            hashes: vec![("sha2-256".to_string(), sha256(plaintext).to_vec())],
-            uris: None,
-            enc: Some(EncryptionEnvelope::Scheme1(enc.clone())),
+            hashes: hashes.into_iter().collect(),
+            uris: (!uris.is_empty()).then(|| uris.to_vec()),
+            enc: Some(enc),
         };
-        (item, enc)
+        (item, sealed.blob)
     }
 
-    fn attempt(
+    /// A network that knows the listed addresses.
+    struct Serves {
+        routes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl FetchTransport for Serves {
+        fn fetch(
+            &self,
+            url: &str,
+            _request: &TransportRequest<'_>,
+        ) -> Result<TransportAnswer, OutboundError> {
+            self.routes
+                .iter()
+                .find(|(served, _)| served == url)
+                .map(|(_, body)| TransportAnswer::new(200, body.clone()))
+                .ok_or_else(|| OutboundError::Transport {
+                    url: url.to_string(),
+                    message: "connection refused".to_string(),
+                })
+        }
+    }
+
+    /// What one call of `decrypt_item` came to, and how many keys it derived.
+    struct Outcome {
+        result: Result<(ContentCheck, Option<ErrorCode>), VerifyRunError>,
+        derivations: usize,
+        codes: Vec<&'static str>,
+    }
+
+    fn open(
         item: &ItemEntry,
-        enc: &EncScheme1,
-        blob: &[u8],
-        passphrase: &str,
-    ) -> AttemptOutcome {
-        let block = enc.passphrase.as_ref().expect("passphrase block");
-        attempt_passphrase_path(enc, block, item, blob, &[passphrase.to_string()])
-    }
-
-    #[test]
-    fn cap_constant_is_4096_bytes() {
-        assert_eq!(MAX_PASSPHRASE_INPUT_BYTES, 4096);
-    }
-
-    #[test]
-    fn over_byte_cap_is_rejected_kdf_failed() {
-        let salt = [0x42u8; 16];
-        let nonce = [0x00u8; 24];
-        let plaintext = b"cap test";
-        // The blob is sealed under an in-cap passphrase; the oversized entry is
-        // rejected at the input cap before any KDF work.
-        let blob = build_blob("in-cap passphrase", &salt, &nonce, plaintext);
-        let oversized = "a".repeat(MAX_PASSPHRASE_INPUT_BYTES + 1); // 4097 ASCII bytes
-        let (item, enc) = item_with(&salt, &nonce, plaintext);
-        let outcome = attempt(&item, &enc, &blob, &oversized);
-        assert!(matches!(
-            outcome,
-            AttemptOutcome::InputFailure {
-                code: ErrorCode::KdfDerivationFailed,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn exactly_at_cap_is_accepted() {
-        let salt = [0x42u8; 16];
-        let nonce = [0x00u8; 24];
-        let plaintext = b"cap test";
-        let at_cap = "a".repeat(MAX_PASSPHRASE_INPUT_BYTES); // 4096 ASCII bytes
-        let blob = build_blob(&at_cap, &salt, &nonce, plaintext);
-        let (item, enc) = item_with(&salt, &nonce, plaintext);
-        let outcome = attempt(&item, &enc, &blob, &at_cap);
-        let AttemptOutcome::Opened { plaintext: opened } = outcome else {
-            panic!("at-cap passphrase must decrypt");
+        passphrases: &[&str],
+        supplied: Option<&[u8]>,
+        routes: Vec<(String, Vec<u8>)>,
+        limits: VerifyLimits,
+        cancel: Option<&dyn Fn() -> bool>,
+        before: impl FnOnce(),
+    ) -> Outcome {
+        let transport = Serves { routes };
+        let egress = wrap_fetch_outbound(
+            &transport,
+            EgressOptions {
+                deny_hosts: &[],
+                limits,
+                cancel,
+            },
+        );
+        let gateways = Gateways {
+            arweave: vec![GATEWAY.to_string()],
+            ipfs: Vec::new(),
         };
-        assert_eq!(opened, plaintext);
+        let issues = IssueSink::new();
+        let ctx = ClaimContext::new(&egress, &gateways, true, None, &issues);
+        let passphrases: Vec<String> = passphrases.iter().map(|p| (*p).to_string()).collect();
+        before();
+        KEY_DERIVATIONS.with(|count| count.set(0));
+        let result = decrypt_item(item, 0, &[], &passphrases, supplied, None, &ctx)
+            .map(|outcome| (outcome.content_check, outcome.decryption.code));
+        Outcome {
+            result,
+            derivations: KEY_DERIVATIONS.with(Cell::get),
+            codes: issues
+                .sorted()
+                .iter()
+                .map(|issue| issue.code.code())
+                .collect(),
+        }
+    }
+
+    fn default_limits() -> VerifyLimits {
+        VerifyLimits::default()
     }
 
     #[test]
-    fn cap_measures_bytes_not_code_points() {
-        // U+1F680 (rocket) is 4 UTF-8 bytes per code point. 1025 of them = 4100
-        // bytes but only 1025 code points — under any char-count limit, over the
-        // byte cap.
-        let salt = [0x42u8; 16];
-        let nonce = [0x00u8; 24];
-        let plaintext = b"cap test";
-        let blob = build_blob("in-cap passphrase", &salt, &nonce, plaintext);
-        let multibyte_over_cap = "\u{1F680}".repeat(1025);
-        assert!(multibyte_over_cap.chars().count() < MAX_PASSPHRASE_INPUT_BYTES);
-        assert!(multibyte_over_cap.len() > MAX_PASSPHRASE_INPUT_BYTES);
-        let (item, enc) = item_with(&salt, &nonce, plaintext);
-        let outcome = attempt(&item, &enc, &blob, &multibyte_over_cap);
-        assert!(matches!(
-            outcome,
-            AttemptOutcome::InputFailure {
-                code: ErrorCode::KdfDerivationFailed,
-                ..
-            }
-        ));
+    fn a_key_is_derived_once_for_each_passphrase_that_is_tried() {
+        let (item, blob) = sealed(&[]);
+        // The right passphrase comes last: every one before it is tried.
+        let all = open(
+            &item,
+            &["wrong", "wrong too", PASSPHRASE],
+            Some(&blob),
+            Vec::new(),
+            default_limits(),
+            None,
+            || {},
+        );
+        assert_eq!(all.result.expect("an outcome").0, ContentCheck::Checked);
+        assert_eq!(all.derivations, 3);
+
+        // The right passphrase comes first: no other key is derived.
+        let first = open(
+            &item,
+            &[PASSPHRASE, "wrong", "wrong too"],
+            Some(&blob),
+            Vec::new(),
+            default_limits(),
+            None,
+            || {},
+        );
+        assert_eq!(first.result.expect("an outcome").0, ContentCheck::Checked);
+        assert_eq!(first.derivations, 1);
+    }
+
+    #[test]
+    fn copies_of_one_item_share_the_keys_however_many_a_record_lists() {
+        let uris: Vec<String> = ('a'..='f')
+            .map(|fill| format!("ar://{}", txid(fill)))
+            .collect();
+        let (item, blob) = sealed(&uris);
+        // Five copies whose stream is broken, and the good one last.
+        let mut broken = blob.clone();
+        if let Some(last) = broken.last_mut() {
+            *last ^= 0x01;
+        }
+        let routes: Vec<(String, Vec<u8>)> = ('a'..='f')
+            .map(|fill| {
+                let body = if fill == 'f' { &blob } else { &broken };
+                (format!("{GATEWAY}/{}", txid(fill)), body.clone())
+            })
+            .collect();
+        let outcome = open(
+            &item,
+            &["wrong", PASSPHRASE],
+            None,
+            routes,
+            default_limits(),
+            None,
+            || {},
+        );
+        assert_eq!(outcome.result.expect("an outcome").0, ContentCheck::Checked);
+        assert_eq!(
+            outcome.derivations, 2,
+            "six copies were judged with the keys of two passphrases"
+        );
+    }
+
+    #[test]
+    fn bytes_too_short_to_be_a_ciphertext_cost_no_derivation() {
+        let (item, blob) = sealed(&[]);
+        let short = blob.get(..47).expect("a blob of 48 bytes or more");
+        let outcome = open(
+            &item,
+            &["wrong", PASSPHRASE],
+            Some(short),
+            Vec::new(),
+            default_limits(),
+            None,
+            || {},
+        );
+        assert_eq!(outcome.derivations, 0);
+        let (check, code) = outcome.result.expect("an outcome");
+        assert_eq!(check, ContentCheck::Mismatched);
+        assert_eq!(code, Some(ErrorCode::TamperedCiphertext));
+    }
+
+    #[test]
+    fn the_shortest_ciphertext_costs_one_derivation_and_a_byte_less_costs_none() {
+        let uri = format!("ar://{}", txid('a'));
+        let (item, blob) = sealed(std::slice::from_ref(&uri));
+        let serving = |length: usize| {
+            let head = blob.get(..length).expect("a blob of 48 bytes or more");
+            vec![(format!("{GATEWAY}/{}", txid('a')), head.to_vec())]
+        };
+
+        // 47 bytes cannot hold the commitment and the tag of one chunk, under
+        // any key.
+        let short = open(
+            &item,
+            &["wrong", PASSPHRASE],
+            None,
+            serving(47),
+            default_limits(),
+            None,
+            || {},
+        );
+        assert_eq!(short.derivations, 0);
+        assert_eq!(
+            short.result.expect("an outcome"),
+            (
+                ContentCheck::NotChecked,
+                Some(ErrorCode::CiphertextUnavailable)
+            )
+        );
+
+        // 48 bytes can, so the key is derived to find out.
+        let shortest = open(
+            &item,
+            &[PASSPHRASE],
+            None,
+            serving(48),
+            default_limits(),
+            None,
+            || {},
+        );
+        assert_eq!(shortest.derivations, 1);
+    }
+
+    #[test]
+    fn no_key_is_derived_once_the_caller_gave_the_run_up() {
+        let (item, blob) = sealed(&[]);
+        let given_up = Cell::new(false);
+        let cancel = || given_up.get();
+        let outcome = open(
+            &item,
+            &[PASSPHRASE],
+            Some(&blob),
+            Vec::new(),
+            default_limits(),
+            Some(&cancel),
+            || given_up.set(true),
+        );
+        assert_eq!(outcome.derivations, 0);
+        assert!(matches!(outcome.result, Err(VerifyRunError::Cancelled)));
+    }
+
+    #[test]
+    fn no_key_is_derived_once_the_time_of_the_run_is_over() {
+        let (item, blob) = sealed(&[]);
+        let limits = VerifyLimits {
+            run_timeout_ms: Limit::At(1),
+            ..VerifyLimits::default()
+        };
+        let outcome = open(
+            &item,
+            &["wrong", PASSPHRASE],
+            Some(&blob),
+            Vec::new(),
+            limits,
+            None,
+            || std::thread::sleep(std::time::Duration::from_millis(20)),
+        );
+        assert_eq!(outcome.derivations, 0);
+        let (check, code) = outcome.result.expect("an outcome");
+        assert_eq!(check, ContentCheck::NotChecked);
+        assert_eq!(code, Some(ErrorCode::ContentFetchLimitExceeded));
+        assert_eq!(outcome.codes, ["CONTENT_FETCH_LIMIT_EXCEEDED"]);
     }
 }

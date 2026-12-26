@@ -1,14 +1,14 @@
-//! Byte-parity tests for the HKDF-SHA256 module.
+//! Byte-parity tests for the key-derivation module.
 //!
-//! Pins every RFC 5869 known-answer-test vector in the shared
-//! cross-implementation fixture. These are the same vectors the TypeScript and
-//! Python SDKs load, so passing them proves this crate's HKDF engine derives
-//! the exact same bytes.
+//! Pins every RFC 5869 (HKDF-SHA256) and RFC 9106 (Argon2id) known-answer-test
+//! vector in the shared cross-implementation fixtures. These are the same
+//! vectors the TypeScript and Python SDKs load, so passing them proves this
+//! crate derives the exact same bytes.
 
 mod common;
 
 use cardanowall::hex;
-use cardanowall::kdf::hkdf_sha256;
+use cardanowall::kdf::{argon2id_v13, hkdf_sha256};
 use common::{crypto_core_fixtures, read_fixture_json};
 use serde_json::Value;
 
@@ -95,6 +95,34 @@ fn hkdf_sha256_zero_length_salt_kat() {
             .unwrap_or_else(|e| panic!("vector {name}: derivation failed: {e}"));
         assert_eq!(
             hex::encode(&okm),
+            field(vector, "expected_hex"),
+            "vector {name}"
+        );
+    }
+}
+
+#[test]
+fn argon2id_known_answer_tests() {
+    let fixture = read_fixture_json(&crypto_core_fixtures().join("kdf/argon2id-v13-kat.json"));
+    let vectors = vectors(&fixture);
+    assert!(!vectors.is_empty(), "argon2id-v13-kat fixture is empty");
+    let cost = |vector: &Value, key: &str| {
+        u32::try_from(vector[key].as_u64().expect("a cost parameter")).expect("fits 32 bits")
+    };
+    for vector in vectors {
+        let name = field(vector, "name");
+        let mut tag = vec![0u8; vector["out_bytes"].as_u64().expect("out_bytes") as usize];
+        argon2id_v13(
+            &hex::decode(field(vector, "password_hex")).expect("password"),
+            &hex::decode(field(vector, "salt_hex")).expect("salt"),
+            cost(vector, "mem_size_kb"),
+            cost(vector, "iterations"),
+            cost(vector, "parallelism"),
+            &mut tag,
+        )
+        .unwrap_or_else(|e| panic!("vector {name}: {e}"));
+        assert_eq!(
+            hex::encode(&tag),
             field(vector, "expected_hex"),
             "vector {name}"
         );

@@ -11,6 +11,29 @@
 
 use serde::Deserialize;
 
+use crate::client::http::Answer;
+
+/// Read a member the client can do without. One that is absent, `null` or of
+/// another shape than expected is `None` instead of failing the whole answer.
+pub(crate) fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// Read a member that may be left out. When it is there it has to be a value:
+/// a `null` is an answer the gateway does not give.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// A Label 309 hash algorithm the high-level publish helpers support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportedHashAlg {
@@ -175,14 +198,17 @@ pub type ConformanceProfile = String;
 // ---------------------------------------------------------------------------
 
 /// Input to `client.poe.quote(...)`: the byte counts the server prices against.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct QuoteInput {
     /// Canonical-CBOR record length in bytes (header + items).
     pub record_bytes: u64,
     /// Number of sealed-PoE recipients (each adds an envelope slot).
     pub recipient_count: u64,
-    /// Sum of all file bytes uploaded for this record (`0` for hash-only).
-    pub file_bytes_total: u64,
+    /// The size in bytes of each file the publish stores (empty for a
+    /// hash-only record). Storage is charged per file, and a gateway can store
+    /// small files free of charge, so several files need their own sizes for
+    /// an exact price.
+    pub file_sizes: Vec<u64>,
 }
 
 /// The per-component cost breakdown a quote may carry, each value a decimal
@@ -195,9 +221,10 @@ pub struct QuoteInput {
 pub struct QuoteBreakdown {
     /// The Cardano network (transaction fee) component, USD micro-cents.
     pub network_usd_micros: String,
-    /// The off-chain storage component, USD micro-cents.
+    /// Storage of the files, the operator's margin on it included, USD
+    /// micro-cents.
     pub storage_usd_micros: String,
-    /// The operator service-margin component, USD micro-cents.
+    /// The operator's margin on the network component, USD micro-cents.
     pub service_usd_micros: String,
 }
 
@@ -206,8 +233,8 @@ pub struct QuoteBreakdown {
 /// The first four fields are the always-present opaque price token: pass
 /// `quote_id` to `/publish` and surface `amount` / `currency` / `expires_at` to
 /// the user. The remaining fields are an OPTIONAL pricing breakdown a gateway may
-/// expose for a dashboard; a gateway that does not is parsed unchanged (every
-/// added field is `Option` / `#[serde(default)]`).
+/// expose for a dashboard; one that is absent, or not of the shape described here,
+/// is `None`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct QuoteResponse {
     /// Opaque id of the persisted price lock; pass to `/publish`.
@@ -221,25 +248,40 @@ pub struct QuoteResponse {
     pub expires_at: String,
     /// The total price in USD micro-cents, as a decimal string. Present only on a
     /// gateway that exposes the breakdown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub usd_micros: Option<String>,
     /// The per-component cost breakdown. Present only on a gateway that exposes
     /// it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub breakdown: Option<QuoteBreakdown>,
     /// The operator margin as a fraction (a JSON number). Present only on a
     /// gateway that exposes the breakdown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub margin_pct: Option<f64>,
     /// How the margin was attributed (`"account-override"` or
     /// `"operator-default"`). Present only on a gateway that exposes the
     /// breakdown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub margin_source: Option<String>,
     /// The age in seconds of the FX snapshot the quote was priced from. Present
     /// only on a gateway that exposes the breakdown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub fx_age_seconds: Option<u64>,
+}
+
+impl Answer for QuoteResponse {
+    fn usable(&self) -> bool {
+        // A quote is a price to show and an id to pay with; without any of
+        // the four it is neither.
+        [
+            &self.quote_id,
+            &self.amount,
+            &self.currency,
+            &self.expires_at,
+        ]
+        .iter()
+        .all(|member| !member.is_empty())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +295,9 @@ pub struct UploadsInput {
     pub target: String,
     /// The file blobs; position `i` lands on the response as `uploads[i]`.
     pub data: Vec<Vec<u8>>,
-    /// Optional idempotency key.
+    /// Optional idempotency key, sent as given. The client never makes one up:
+    /// the gateway stores content under its hash, so the same bytes are stored
+    /// and charged once with or without a key.
     pub idempotency_key: Option<String>,
 }
 
@@ -320,9 +364,9 @@ pub type UploadSessionCreatedCallback = std::sync::Arc<dyn Fn(&str) + Send + Syn
 
 /// Input to [`upload_resumable`](crate::client::PoeNamespace::upload_resumable).
 ///
-/// The helper is threshold-gated: a source at or below `threshold_bytes` rides
-/// the existing single-shot [`uploads`](crate::client::PoeNamespace::uploads)
-/// path unchanged; a larger source runs the chunked session flow. Both defaults
+/// The helper is threshold-gated: a source at or below `threshold_bytes` goes
+/// out as one single-shot `POST /poe/uploads`; a larger source runs the
+/// chunked session flow. Both defaults
 /// (`threshold_bytes` and `chunk_bytes`) sit comfortably under the ~100 MB body
 /// cap a CDN or proxy commonly imposes; the server's `max_chunk_bytes` from the
 /// create response always clamps the effective chunk size down further when it is
@@ -345,16 +389,39 @@ pub struct ResumableUploadInput {
     pub chunk_bytes: Option<u64>,
     /// An existing session id to resume. When set, the helper GETs the session
     /// and re-`PUT`s only the missing chunks rather than creating a new session.
+    /// The source must be the one the session was opened for: a source of
+    /// another size is refused before anything is sent.
     pub resume_session_id: Option<String>,
+    /// The SHA-256 the source must have (hex, either case), for a caller that
+    /// already knows it, for example because it has put that digest into a
+    /// record. A fresh upload hashes the source before the first request and
+    /// sends nothing when the digest differs: a single request carries the
+    /// very buffer that was hashed, and a chunked upload opens no session. A
+    /// resume compares it with the digest the session was opened for and
+    /// refuses a session of other content. Either refusal is a
+    /// [`SourceMismatch`](crate::client::ResumableUploadErrorKind::SourceMismatch).
+    /// Without it a file that changed since the caller read it is stored and
+    /// charged as it is now, and a resume can only compare sizes.
+    pub expected_sha256: Option<String>,
     /// Optional idempotency key, carried on the single-shot upload and the
-    /// session `complete`.
+    /// session `complete` exactly as given. Without one neither request has
+    /// the header. Like every idempotency key the client takes, it may
+    /// contain visible ASCII characters only; any other value is refused
+    /// before anything is sent.
     pub idempotency_key: Option<String>,
+    /// How many times one request of the upload is sent again after a
+    /// transient failure (a network fault, a reached time limit, HTTP 408, 429
+    /// or 5xx). `None` uses
+    /// [`DEFAULT_MAX_RETRIES`](crate::client::DEFAULT_MAX_RETRIES); `Some(0)`
+    /// turns retries off. Every request has its own budget.
+    pub max_retries: Option<u32>,
     /// Optional progress sink, called after each durably-acknowledged chunk (and
     /// once at 100% on the single-shot path).
     pub on_progress: Option<UploadProgressCallback>,
     /// Optional cooperative-cancel predicate, polled before each cancellable
-    /// step. On cancel the helper attempts to abandon the session, then returns
-    /// [`ResumableUploadError::Cancelled`](crate::client::ResumableUploadError::Cancelled).
+    /// step and during every wait. On cancel the helper deletes the session,
+    /// then returns
+    /// [`ResumableUploadErrorKind::Cancelled`](crate::client::ResumableUploadErrorKind::Cancelled).
     pub cancel: Option<UploadCancelCallback>,
     /// Optional session-created callback, fired the instant a chunked-upload
     /// session is created (before any chunk), with the new `session_id`.
@@ -370,7 +437,9 @@ impl std::fmt::Debug for ResumableUploadInput {
             .field("threshold_bytes", &self.threshold_bytes)
             .field("chunk_bytes", &self.chunk_bytes)
             .field("resume_session_id", &self.resume_session_id)
+            .field("expected_sha256", &self.expected_sha256)
             .field("idempotency_key", &self.idempotency_key)
+            .field("max_retries", &self.max_retries)
             .field(
                 "on_progress",
                 &self.on_progress.as_ref().map(|_| "<callback>"),
@@ -384,9 +453,9 @@ impl std::fmt::Debug for ResumableUploadInput {
     }
 }
 
-/// A single upload outcome entry.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+/// A single upload outcome entry: the gateway answers each file of a
+/// `POST /poe/uploads` with exactly one of the three.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadEntry {
     /// A successful upload: the stored URI plus content hash and byte count.
     Success {
@@ -400,6 +469,10 @@ pub enum UploadEntry {
         sha256: String,
         /// The number of stored bytes.
         bytes: u64,
+        /// What storing the file cost, in micro-USD: `Some(0)` when it cost
+        /// nothing, `None` when the file matched bytes that were already
+        /// stored and the answer names no charge.
+        charged_usd_micros: Option<u64>,
     },
     /// A failed upload: the per-file error code and detail.
     Failure {
@@ -409,6 +482,18 @@ pub enum UploadEntry {
         ok: bool,
         /// The per-file error.
         error: UploadError,
+    },
+    /// The same bytes are already being stored for this account, by an earlier
+    /// or a concurrent upload. Nothing is known yet; the outcome is read from
+    /// `GET /poe/uploads/attempts/{attempt_id}`. The helpers that need a URI
+    /// follow the attempt themselves; the raw
+    /// [`uploads`](crate::client::PoeNamespace::uploads) call returns the entry
+    /// as it is.
+    Accepted {
+        /// The position of the file in the request.
+        idx: u64,
+        /// The attempt to poll for the outcome.
+        attempt_id: String,
     },
 }
 
@@ -423,7 +508,81 @@ impl UploadEntry {
     #[must_use]
     pub fn idx(&self) -> u64 {
         match self {
-            UploadEntry::Success { idx, .. } | UploadEntry::Failure { idx, .. } => *idx,
+            UploadEntry::Success { idx, .. }
+            | UploadEntry::Failure { idx, .. }
+            | UploadEntry::Accepted { idx, .. } => *idx,
+        }
+    }
+}
+
+/// The members an upload entry may carry on the wire. Which of them must be
+/// present depends on the kind, so the kind is decided first and the entry is
+/// refused when it fits none of the three.
+#[derive(Deserialize)]
+struct UploadEntryWire {
+    idx: u64,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    accepted: Option<bool>,
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    charged_usd_micros: Option<u64>,
+    #[serde(default)]
+    error: Option<UploadError>,
+    #[serde(default)]
+    attempt_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for UploadEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = UploadEntryWire::deserialize(deserializer)?;
+        let idx = wire.idx;
+        match (wire.ok, wire.accepted) {
+            (Some(true), _) => match (wire.uri, wire.sha256, wire.bytes) {
+                (Some(uri), Some(sha256), Some(bytes)) if !uri.is_empty() => {
+                    Ok(UploadEntry::Success {
+                        idx,
+                        ok: true,
+                        uri,
+                        sha256,
+                        bytes,
+                        charged_usd_micros: wire.charged_usd_micros,
+                    })
+                }
+                _ => Err(serde::de::Error::custom(
+                    "a stored upload entry lacks its uri, sha256 or bytes",
+                )),
+            },
+            (Some(false), _) => match wire.error {
+                Some(error) => Ok(UploadEntry::Failure {
+                    idx,
+                    ok: false,
+                    error,
+                }),
+                None => Err(serde::de::Error::custom(
+                    "a refused upload entry lacks its error",
+                )),
+            },
+            (None, Some(true)) => match wire.attempt_id {
+                Some(attempt_id) if !attempt_id.is_empty() => {
+                    Ok(UploadEntry::Accepted { idx, attempt_id })
+                }
+                _ => Err(serde::de::Error::custom(
+                    "an accepted upload entry lacks its attempt_id",
+                )),
+            },
+            _ => Err(serde::de::Error::custom(
+                "an upload entry is neither stored, refused nor accepted",
+            )),
         }
     }
 }
@@ -444,6 +603,8 @@ pub struct UploadsResponse {
     pub uploads: Vec<UploadEntry>,
 }
 
+impl Answer for UploadsResponse {}
+
 // ---------------------------------------------------------------------------
 // POST /poe/uploads/sessions — resumable / chunked upload
 // ---------------------------------------------------------------------------
@@ -463,12 +624,22 @@ pub struct UploadSessionCreated {
     /// `ceil(total_bytes / chunk_bytes)` — the number of chunks to send.
     pub chunk_count: u32,
     /// The chunk indices already on the server (empty on a fresh create).
-    #[serde(default)]
     pub received: Vec<u32>,
-    /// ISO 8601 expiry after which the server abandons the session.
+    /// ISO 8601 expiry after which the server abandons the session (empty
+    /// when the gateway does not report it).
+    #[serde(default)]
     pub expires_at: String,
-    /// The server's per-chunk ceiling, so the client can adapt without a release.
+    /// The server's per-chunk ceiling (zero when the gateway does not report
+    /// it). `chunk_bytes` above is already within it.
+    #[serde(default)]
     pub max_chunk_bytes: u64,
+}
+
+impl Answer for UploadSessionCreated {
+    fn usable(&self) -> bool {
+        // A session without an id cannot be addressed.
+        !self.session_id.is_empty()
+    }
 }
 
 /// The `200 OK` create short-circuit when the declared bytes are already a
@@ -477,6 +648,7 @@ pub struct UploadSessionCreated {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UploadSessionDeduplicated {
     /// Always `true`.
+    #[serde(default)]
     pub deduplicated: bool,
     /// The existing storage URI for the declared content.
     pub uri: String,
@@ -484,6 +656,15 @@ pub struct UploadSessionDeduplicated {
     pub sha256: String,
     /// The number of stored bytes.
     pub bytes: u64,
+    /// The charge the answer names: `0`, since nothing was stored anew.
+    #[serde(default, deserialize_with = "lenient")]
+    pub charged_usd_micros: Option<u64>,
+}
+
+impl Answer for UploadSessionDeduplicated {
+    fn usable(&self) -> bool {
+        !self.uri.is_empty()
+    }
 }
 
 /// The resume contract: `GET /poe/uploads/sessions/{sid}`.
@@ -505,19 +686,26 @@ pub struct UploadSessionStatus {
     /// The number of chunks in the grid.
     pub chunk_count: u32,
     /// The chunk indices the server has received.
-    #[serde(default)]
     pub received: Vec<u32>,
-    /// The chunk indices still outstanding (the resume set).
+    /// The chunk indices still outstanding (the resume set). `None` when the
+    /// gateway does not list them: they are then the grid minus `received`.
+    #[serde(default, deserialize_with = "present")]
+    pub missing: Option<Vec<u32>>,
+    /// ISO 8601 expiry timestamp, when the gateway reports it.
     #[serde(default)]
-    pub missing: Vec<u32>,
-    /// ISO 8601 expiry timestamp.
-    pub expires_at: String,
+    pub expires_at: Option<String>,
     /// The reserved attempt id, once `/complete` reserves one (else `None`).
     #[serde(default)]
     pub attempt_id: Option<String>,
     /// The terminal storage URI, on success (else `None`).
     #[serde(default)]
     pub uri: Option<String>,
+}
+
+impl Answer for UploadSessionStatus {
+    fn usable(&self) -> bool {
+        !self.session_id.is_empty() && !self.state.is_empty() && !self.sha256.is_empty()
+    }
 }
 
 /// The `200 OK` body of a chunk `PUT`.
@@ -529,10 +717,14 @@ pub struct UploadSessionChunkAck {
     #[serde(default)]
     pub received: Vec<u32>,
     /// The number of chunks still outstanding.
+    #[serde(default)]
     pub remaining: u32,
     /// Whether every chunk has now been received.
+    #[serde(default)]
     pub complete: bool,
 }
+
+impl Answer for UploadSessionChunkAck {}
 
 /// The terminal disposition of a resumable upload, returned by
 /// [`upload_resumable`](crate::client::PoeNamespace::upload_resumable).
@@ -540,20 +732,22 @@ pub struct UploadSessionChunkAck {
 /// The protocol converges every ingress path (single-shot, fresh chunked upload,
 /// resumed chunked upload, dedup short-circuit) on one storage URI, so the helper
 /// always yields a `uri`; `charged_usd_micros` is `Some(0)` for a dedup hit, the
-/// charge for a fresh commit, and `None` when the gateway returned `accepted`
-/// without a terminal charge figure.
+/// charge for a fresh commit, and `None` when the gateway did not report one
+/// (an upload that matched stored bytes before it was sent, a resumed session
+/// that had already finished).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumableUploadResult {
     /// The resulting storage URI (e.g. `ar://<tx>`).
     pub uri: String,
-    /// The SHA-256 of the stored bytes (lowercase hex), when the gateway reports
-    /// it.
-    pub sha256: Option<String>,
-    /// The number of stored bytes, when the gateway reports it.
-    pub bytes: Option<u64>,
+    /// The SHA-256 of the stored bytes (lowercase hex), as the gateway names
+    /// it. For a continued session this is the digest the session was opened
+    /// for, which is how a caller tells a session of its own from one that
+    /// belongs to other content.
+    pub sha256: String,
+    /// The number of stored bytes, as the gateway names it.
+    pub bytes: u64,
     /// The amount charged for storage in USD micro-cents, when known. `Some(0)`
-    /// is a dedup hit (no charge); `None` is a gateway that returned only an
-    /// `accepted` attempt handle.
+    /// is a dedup hit (no charge).
     pub charged_usd_micros: Option<u64>,
     /// Whether the upload short-circuited at create as an existing-content dedup
     /// hit (no bytes flowed).
@@ -570,50 +764,61 @@ pub struct ResumableUploadResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UploadAttemptStatus {
     /// The attempt id.
+    #[serde(default)]
     pub attempt_id: String,
     /// `reserved | committed | released`.
     pub state: String,
     /// The content digest (lowercase hex).
+    #[serde(default)]
     pub sha256: String,
     /// The byte count.
+    #[serde(default)]
     pub bytes: u64,
     /// The storage backend that holds (or will hold) the bytes.
+    #[serde(default)]
     pub backend: String,
     /// The storage URI, set once `committed`.
     #[serde(default)]
     pub uri: Option<String>,
     /// The amount charged in USD micro-cents, set once `committed`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub charged_usd_micros: Option<u64>,
     /// The failure reason, set once `released`.
     #[serde(default)]
     pub reason: Option<String>,
 }
 
+impl Answer for UploadAttemptStatus {
+    fn usable(&self) -> bool {
+        let present = |member: &Option<String>| member.as_deref().is_some_and(|m| !m.is_empty());
+        match self.state.as_str() {
+            "reserved" => true,
+            // A committed attempt is the upload's result; without a URI and
+            // the digest it stands for, it is none.
+            "committed" => present(&self.uri) && !self.sha256.is_empty(),
+            "released" => present(&self.reason),
+            // A state the client cannot act on is not an answer to wait on.
+            _ => false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // POST /poe/publish
 // ---------------------------------------------------------------------------
 
-/// A path-2 CIP-30 wallet signature sidecar for the `/publish` `signatures`
-/// parameter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordSignature {
-    /// The COSE_Sign1 hex.
-    pub cose_sign1: String,
-    /// The optional `cbor<COSE_Key>` sidecar hex.
-    pub cose_key: Option<String>,
-}
-
 /// Input to the low-level `client.poe.publish(...)`.
+///
+/// The record is published exactly as given. A signature belongs inside it, in
+/// its `sigs` array: build a signed record with the publish helpers or with
+/// [`assemble_cose_sign1`](crate::client::assemble_cose_sign1).
 #[derive(Debug, Clone)]
 pub struct PublishInput {
     /// The finalised canonical-CBOR record bytes.
     pub record: Vec<u8>,
     /// The quote id returned by `/poe/quote`.
     pub quote_id: String,
-    /// Optional path-2 wallet signature sidecars.
-    pub signatures: Option<Vec<RecordSignature>>,
-    /// Optional idempotency key.
+    /// Optional idempotency key, sent as given.
     pub idempotency_key: Option<String>,
 }
 
@@ -636,25 +841,40 @@ pub struct PublishResponse {
     /// Prefixed id (`poe_<26-char-crockford>`) of the inserted record row.
     pub id: String,
     /// The Cardano transaction hash, once known.
+    #[serde(default)]
     pub tx_hash: Option<String>,
     /// The lifecycle status.
     pub status: PoeStatus,
     /// The number of content items in the record.
+    #[serde(default)]
     pub items_count: u64,
     /// Whether the record carries a record-level signature.
+    #[serde(default)]
     pub signed: bool,
     /// Whether the record is a sealed PoE.
+    #[serde(default)]
     pub sealed: bool,
     /// The per-item projections.
+    #[serde(default)]
     pub items: Vec<PoeItemResponse>,
     /// The satisfied conformance profile.
+    #[serde(default)]
     pub conformance_profile: ConformanceProfile,
     /// Account balance after the debit (decimal string).
+    #[serde(default)]
     pub balance_after_usd_micros: String,
     /// `true` when the server returned 200 (dedup hit) rather than 202 (fresh).
     /// Populated by the client from the HTTP status, not the body.
     #[serde(default)]
     pub dedup_hit: bool,
+}
+
+impl Answer for PublishResponse {
+    fn usable(&self) -> bool {
+        // The id is how the record is followed and the status is what the
+        // caller acts on; the rest describes the record and may be absent.
+        !self.id.is_empty() && !self.status.as_str().is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -668,8 +888,6 @@ pub struct PublishBatchEntry {
     pub record: Vec<u8>,
     /// The quote id scoped to this record.
     pub quote_id: String,
-    /// Optional path-2 wallet signature sidecars.
-    pub signatures: Option<Vec<RecordSignature>>,
 }
 
 /// Input to `client.poe.publish_batch(...)`.
@@ -742,11 +960,16 @@ pub enum PublishBatchResultEntry {
 /// The response to `client.poe.publish_batch(...)`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PublishBatchResponse {
-    /// One result per submitted record (successes alongside failures).
+    /// One result per submitted record (successes alongside failures). Each
+    /// success keeps its own `status`, a failed one included: the batch call
+    /// reports per record and does not fail as a whole for one of them.
     pub results: Vec<PublishBatchResultEntry>,
     /// Aggregate balance after every successful debit (decimal string).
+    #[serde(default)]
     pub balance_after_usd_micros: String,
 }
+
+impl Answer for PublishBatchResponse {}
 
 // ---------------------------------------------------------------------------
 // GET /records/{tx_hash}
@@ -755,13 +978,22 @@ pub struct PublishBatchResponse {
 /// A single record resource projection.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RecordResource {
-    /// The Cardano transaction hash.
-    pub tx_hash: String,
+    /// The Cardano transaction hash. `None` while the record is still being
+    /// submitted: the owner sees such a row before a transaction exists, and
+    /// it is then identified by [`id`](Self::id).
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    /// The gateway's id of the record (`poe_…`), when the gateway reports it.
+    #[serde(default)]
+    pub id: Option<String>,
     /// The chain-derived lifecycle status.
+    #[serde(default)]
     pub status: Option<String>,
     /// The block height, when anchored.
+    #[serde(default)]
     pub block_height: Option<u64>,
     /// The block time, when anchored.
+    #[serde(default)]
     pub block_time: Option<String>,
     /// The confirmation depth.
     pub num_confirmations: u64,
@@ -770,12 +1002,20 @@ pub struct RecordResource {
     /// The number of content items.
     pub item_count: u64,
     /// The record-level Ed25519 signer (lowercase hex), when signed.
+    #[serde(default)]
     pub signer_ed25519: Option<String>,
     /// Base64-encoded canonical-CBOR record bytes.
     pub metadata_cbor_base64: String,
+    /// The conformance profile the record satisfies, when the gateway reports
+    /// it.
+    #[serde(default)]
+    pub conformance_profile: Option<ConformanceProfile>,
     /// Owner-only account id (present only for the row's authenticated owner).
+    #[serde(default)]
     pub account_id: Option<String>,
 }
+
+impl Answer for RecordResource {}
 
 // ---------------------------------------------------------------------------
 // GET /account/balance
@@ -788,8 +1028,21 @@ pub struct RecordResource {
 /// precision loss. An account with no ledger activity yet reads `"0"`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AccountBalance {
-    /// The current USD balance in micro-cents, as a decimal string.
+    /// The current USD balance in micro-cents, as a decimal string. Negative
+    /// (a leading `-`) for an account in arrears.
     pub balance_usd_micros: String,
+}
+
+impl Answer for AccountBalance {
+    fn usable(&self) -> bool {
+        // The value is money a caller will parse: decimal digits with an
+        // optional leading minus, and nothing else.
+        let digits = self
+            .balance_usd_micros
+            .strip_prefix('-')
+            .unwrap_or(&self.balance_usd_micros);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -798,37 +1051,60 @@ pub struct AccountBalance {
 
 /// Input to `client.records.list(...)`.
 ///
-/// The optional `sealed` filter narrows the page to sealed records addressed to
-/// the authenticated caller (the gateway resolves "addressed to me" from the
-/// identity behind the bearer token); omitting it lists every record the caller
-/// may read.
+/// Every filter is optional and narrows the page; with none set the page lists
+/// every record the caller may read. The filters are the ones
+/// [`RecordsCountInput`] has, so a list and a count over the same input
+/// describe the same records.
+///
+/// `sealed` selects sealed records as such. The feed does not know who a
+/// sealed record is for: a reader finds its own by trying to open each one
+/// with its key.
 #[derive(Debug, Clone, Default)]
 pub struct RecordsListInput {
     /// Opaque pagination cursor from a prior page.
     pub cursor: Option<String>,
     /// Page size (the gateway may clamp).
     pub limit: Option<u64>,
-    /// When `Some(true)`, restrict the page to sealed records addressed to the
-    /// authenticated caller. When `None`, list every record the caller may read.
+    /// When `Some(true)`, restrict the page to sealed records, whoever they
+    /// are addressed to. Otherwise sealed and plain records are listed alike.
     pub sealed: Option<bool>,
+    /// Restrict to records signed by this Ed25519 key (64 lowercase-hex
+    /// characters).
+    pub signer: Option<String>,
+    /// Restrict to one record scheme (`0` core, `1` sealed, …).
+    pub scheme: Option<u8>,
+    /// The inclusive lower block-height bound.
+    pub from_block: Option<u64>,
+    /// The inclusive upper block-height bound.
+    pub to_block: Option<u64>,
+    /// The inclusive lower block-time bound (ISO 8601).
+    pub from_time: Option<String>,
+    /// The inclusive upper block-time bound (ISO 8601).
+    pub to_time: Option<String>,
 }
 
 /// The response to `client.records.list(...)`.
 ///
 /// Each `data[]` entry is the same [`RecordResource`] projection
 /// `records.get` returns. Page with `cursor = next_cursor` until `has_more` is
-/// `false`.
+/// `false`. An answer that does not say whether more pages follow, or says so
+/// without naming the next one, is a
+/// [`MalformedResponseError`](crate::client::MalformedResponseError): the first
+/// would end a scan early, the second would start it over.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RecordsListResponse {
     /// Always `"list"`.
+    #[serde(default)]
     pub object: String,
     /// The record resources on this page.
     pub data: Vec<RecordResource>,
     /// Whether more pages remain.
     pub has_more: bool,
     /// The opaque cursor for the next page, when present.
+    #[serde(default)]
     pub next_cursor: Option<String>,
     /// The canonical URL of this list resource.
+    #[serde(default)]
     pub url: String,
     /// The chain tip block height observed when this page was served, used to
     /// compute confirmation depth during a sealed-record sync.
@@ -839,6 +1115,12 @@ pub struct RecordsListResponse {
     /// back to `None` for an empty page or rows without a block height.
     #[serde(default)]
     pub tip_block_height: Option<u64>,
+}
+
+impl Answer for RecordsListResponse {
+    fn usable(&self) -> bool {
+        !self.has_more || self.next_cursor.as_deref().is_some_and(|c| !c.is_empty())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -860,8 +1142,8 @@ pub struct RecordsCountInput {
     pub signer: String,
     /// Restrict to one record scheme (`0` core, `1` sealed, …).
     pub scheme: Option<u8>,
-    /// When `Some(true)`, restrict to sealed records addressed to the
-    /// authenticated caller.
+    /// When `Some(true)`, restrict to sealed records, whoever they are
+    /// addressed to.
     pub sealed: Option<bool>,
     /// The inclusive lower block-height bound.
     pub from_block: Option<u64>,
@@ -893,12 +1175,16 @@ impl RecordsCountInput {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RecordsCountResponse {
     /// Always `"count"`.
+    #[serde(default)]
     pub object: String,
     /// The number of records matching the filter.
     pub count: u64,
     /// The canonical URL of this count resource.
+    #[serde(default)]
     pub url: String,
 }
+
+impl Answer for RecordsCountResponse {}
 
 // ---------------------------------------------------------------------------
 // High-level publish helper inputs / responses
@@ -926,7 +1212,7 @@ pub struct PublishContentInput<'a> {
     pub supersedes: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
-    /// Optional idempotency key.
+    /// Optional idempotency key, sent as given.
     pub idempotency_key: Option<String>,
 }
 
@@ -944,7 +1230,7 @@ pub struct PublishPrehashedInput<'a> {
     pub supersedes: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
-    /// Optional idempotency key.
+    /// Optional idempotency key, sent as given.
     pub idempotency_key: Option<String>,
 }
 
@@ -952,9 +1238,14 @@ pub struct PublishPrehashedInput<'a> {
 /// (`seal_prepare` + `submit_sealed` in one call).
 ///
 /// The helper quotes internally from the exact-width record-size estimate;
-/// there is no caller-supplied quote id. Flows that must survive a crash
-/// (persist the prepared artifact, resume uploads from receipts) use the
-/// two-phase [`crate::client::sealed`] surface instead.
+/// there is no caller-supplied quote id, and no idempotency key: a retry gets
+/// a new quote, so its request differs, and the gateway recognises a repeated
+/// record by its bytes. A failure still hands back the prepared seal and
+/// whatever was uploaded
+/// ([`SubmitSealedError`](crate::client::sealed::SubmitSealedError)), and the
+/// retry is this same input with that error as [`retry`](Self::retry). Flows
+/// that must survive a crash of the process itself persist the prepared
+/// artifact first and use the two-phase [`crate::client::sealed`] surface.
 #[non_exhaustive]
 pub struct PublishSealedInput<'a> {
     /// The plaintext items to seal (1..=N). Every item is sealed to the same
@@ -971,14 +1262,13 @@ pub struct PublishSealedInput<'a> {
     pub kem: Option<SealedKemChoice>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
-    /// Refuse to publish when the quoted price exceeds this many USD
-    /// micro-cents (1 USD = 1,000,000).
+    /// Refuse to publish when the price exceeds this many USD micro-cents
+    /// (1 USD = 1,000,000); see
+    /// [`SubmitSealedInput::max_usd_micros`](crate::client::sealed::SubmitSealedInput::max_usd_micros)
+    /// for what is compared.
     pub max_usd_micros: Option<u64>,
     /// The 64-hex transaction hash of the record this one supersedes.
     pub supersedes: Option<String>,
-    /// Optional idempotency key for the publish call. Ciphertext uploads use
-    /// their own deterministic per-item keys.
-    pub idempotency_key: Option<String>,
     /// The intended chunk size in bytes for the ciphertext uploads. `None` uses
     /// the resumable helper's default. A ciphertext over the resumable threshold
     /// uploads in resumable chunks (so a multi-GB sealed blob over a flaky link
@@ -986,6 +1276,14 @@ pub struct PublishSealedInput<'a> {
     /// single-shot path unchanged. The server's `max_chunk_bytes` always clamps
     /// this down when it is tighter.
     pub chunk_bytes: Option<u64>,
+    /// The error an earlier call with this same input failed with. The call
+    /// then goes on from where that one stopped instead of starting over: it
+    /// does not seal again, skips the uploads that finished, continues the
+    /// one that was cut short, and publishes the record as it was assembled
+    /// if it got that far. Everything else in the input must be what it was,
+    /// which is why the retry is the same input value with the error put
+    /// into it.
+    pub retry: Option<Box<crate::client::sealed::SubmitSealedError>>,
 }
 
 impl<'a> PublishSealedInput<'a> {
@@ -1004,8 +1302,8 @@ impl<'a> PublishSealedInput<'a> {
             signer: None,
             max_usd_micros: None,
             supersedes: None,
-            idempotency_key: None,
             chunk_bytes: None,
+            retry: None,
         }
     }
 
@@ -1052,17 +1350,17 @@ impl<'a> PublishSealedInput<'a> {
         self
     }
 
-    /// Set the publish idempotency key.
-    #[must_use]
-    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
-        self.idempotency_key = Some(idempotency_key.into());
-        self
-    }
-
     /// Set the intended upload chunk size in bytes.
     #[must_use]
     pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Self {
         self.chunk_bytes = Some(chunk_bytes);
+        self
+    }
+
+    /// Go on from where an earlier call with this same input failed.
+    #[must_use]
+    pub fn with_retry(mut self, retry: Box<crate::client::sealed::SubmitSealedError>) -> Self {
+        self.retry = Some(retry);
         self
     }
 }
@@ -1079,7 +1377,9 @@ pub enum MerkleLeaf {
 /// Input to `client.poe.publish_merkle(...)`.
 ///
 /// The helper quotes internally from the exact-width record-size estimate;
-/// there is no caller-supplied quote id.
+/// there is no caller-supplied quote id, and no idempotency key: a retry gets
+/// a new quote, so its request differs, and the gateway recognises a repeated
+/// record by its bytes.
 #[non_exhaustive]
 pub struct PublishMerkleInput<'a> {
     /// The leaf hashes (raw 32-byte digests or hex).
@@ -1095,12 +1395,12 @@ pub struct PublishMerkleInput<'a> {
     pub supersedes: Option<String>,
     /// The optional record-level signer.
     pub signer: Option<&'a dyn crate::client::publish::Signer>,
-    /// Refuse to publish when the quoted price exceeds this many USD
-    /// micro-cents (1 USD = 1,000,000).
+    /// Refuse to publish when the price exceeds this many USD micro-cents
+    /// (1 USD = 1,000,000). Checked against the total of the quote before
+    /// the leaves-list is stored, and once it is stored against
+    /// [`price_after_storing`](crate::client::price_after_storing): what its
+    /// storage was charged plus what the publish will charge.
     pub max_usd_micros: Option<u64>,
-    /// Optional idempotency key for the publish call. The leaves-list upload
-    /// uses its own deterministic key derived from the leaves-list bytes.
-    pub idempotency_key: Option<String>,
     /// The intended chunk size in bytes for the leaves-list upload. `None` uses
     /// the resumable helper's default. A leaves-list over the resumable threshold
     /// uploads in resumable chunks; one at or under it rides the single-shot path
@@ -1121,7 +1421,6 @@ impl<'a> PublishMerkleInput<'a> {
             supersedes: None,
             signer: None,
             max_usd_micros: None,
-            idempotency_key: None,
             chunk_bytes: None,
         }
     }
@@ -1158,13 +1457,6 @@ impl<'a> PublishMerkleInput<'a> {
     #[must_use]
     pub fn with_max_usd_micros(mut self, max_usd_micros: u64) -> Self {
         self.max_usd_micros = Some(max_usd_micros);
-        self
-    }
-
-    /// Set the publish idempotency key.
-    #[must_use]
-    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
-        self.idempotency_key = Some(idempotency_key.into());
         self
     }
 

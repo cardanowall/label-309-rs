@@ -3,7 +3,7 @@
 //! `ReqwestTransport::pinned` is the user-supplied-URL (webhook) transport: it
 //! resolves the connection to the IP the SSRF guard already range-checked. reqwest
 //! honours `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` from the environment by default,
-//! which would route the socket through a proxy and *around* the IP pin — the
+//! which would route the socket through a proxy and *around* the IP pin: the
 //! proxy could then reach a private host the range-block thought it had excluded.
 //! The pinned client clears proxy inheritance; this test proves a proxy env var
 //! does not change the connection target.
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::thread;
 
 use cardanowall::verifier::fetch::{
-    FetchOutboundOptions, FetchTransport, HttpMethod, HttpPurpose, ReqwestTransport,
+    FetchTransport, HttpMethod, ReqwestTransport, TransportRequest,
 };
 
 /// A minimal HTTP/1.1 200 response with an honest Content-Length.
@@ -76,17 +76,20 @@ fn pinned_transport_ignores_proxy_env() {
     }
 
     let pinned = ReqwestTransport::pinned(host, IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Webhook);
-    opts.max_bytes = Some(1024);
-    let result = pinned.fetch(&url, &opts).unwrap();
+    let answered = pinned.fetch(&url, &TransportRequest::new(HttpMethod::Get));
+    let mut body = Vec::new();
+    let status = answered.map(|mut answer| {
+        let _ = answer.body.read_to_end(&mut body);
+        answer.status
+    });
 
     for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         std::env::remove_var(var);
     }
 
-    assert_eq!(result.status, 200);
+    assert_eq!(status.expect("an answer"), 200);
     assert_eq!(
-        result.bytes, b"direct-ok",
+        body, b"direct-ok",
         "the pinned client must return the target's body, not the proxy's"
     );
     assert!(

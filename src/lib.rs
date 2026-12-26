@@ -22,10 +22,13 @@
 //! Building with `--no-default-features` yields a transport-free crate that
 //! keeps the entire structural validator, the pure verifier pipeline, the
 //! SSRF / deny-host egress guards, and the cryptographic primitives. In that
-//! configuration the [`verifier::verify_tx`] entry point has no built-in
-//! transport: a caller injects its own
-//! [`FetchTransport`](crate::verifier::fetch::FetchTransport) via
-//! [`VerifyTxInput::fetch_outbound`](crate::verifier::types::VerifyTxInput).
+//! configuration [`verifier::verify_tx`], [`verifier::verify_resolved`],
+//! [`verifier::download_content`] and
+//! [`certificate::confirm_inclusion_certificate`] have no built-in transport:
+//! a caller injects its own
+//! [`FetchTransport`](crate::verifier::fetch::FetchTransport) through the
+//! `fetch_outbound` of their input or options. Without one every request
+//! fails, and the report or result says so.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]

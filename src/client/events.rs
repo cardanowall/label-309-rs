@@ -14,7 +14,9 @@
 //!   events ([`PoeStreamEvent`]) that reconnects with jittered backoff and
 //!   `Last-Event-ID` resume, and bounds the memory a hostile peer can force (a
 //!   64 KiB per-line cap and a 256 KiB per-event cap; overrunning either drops
-//!   the connection).
+//!   the connection). A stream has no limit on how long it stays open; a
+//!   connection that sends nothing for 90 seconds, keep-alives included, is
+//!   taken for dead and replaced.
 //! - [`wait`](crate::client::PoeNamespace::wait) — block until the record
 //!   reaches a target lifecycle state, a terminal failure, or a timeout.
 //!
@@ -29,11 +31,20 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::client::errors::{parse_http_error, Label309HttpError, ParseHttpErrorArgs};
-use crate::client::http::NamespaceConfig;
-use crate::client::records::encode_path_segment;
-use crate::client::transport::{StreamOpenOptions, StreamingResponse, StreamingTransport};
+use crate::client::http::{
+    encode_path_segment, is_header_value, not_a_header_value, MalformedResponseError,
+    NamespaceConfig,
+};
+use crate::client::retry::Clock;
+use crate::client::transport::{
+    StreamOpenOptions, StreamingResponse, StreamingTransport, MAX_RETRY_AFTER_SECONDS,
+};
 use crate::client::types::PoeStatus;
 use crate::verifier::fetch::OutboundError;
+
+/// The longest silence a connection may keep before it is taken for dead and
+/// replaced: three of the gateway's 30-second keep-alives.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The maximum length of a single SSE line. A line buffers until its terminating
 /// `\n`; without a bound a hostile gateway could stream one endless "line" and
@@ -143,7 +154,9 @@ impl PoeStreamEvent {
 #[derive(Debug, Clone)]
 pub struct PoeEventsOptions {
     /// Resume delivery after a previously seen SSE id (sent as `Last-Event-ID`
-    /// on the first connect). `None` starts from the current state.
+    /// on the first connect). `None` starts from the current state. Like every
+    /// value the caller supplies for a header it may contain visible ASCII
+    /// characters only.
     pub last_event_id: Option<String>,
     /// The reconnect backoff schedule, indexed by consecutive failed connections
     /// and capped at the last entry; full jitter is applied on top. An empty
@@ -152,11 +165,10 @@ pub struct PoeEventsOptions {
     /// An overall deadline for the subscription: once elapsed, the next pull
     /// returns [`PoeEventsError::TimedOut`]. `None` streams indefinitely.
     ///
-    /// The deadline is enforced at frame and reconnect boundaries, and the
-    /// remaining budget is passed to the transport as each connection's
-    /// total-lifetime cap ([`StreamOpenOptions::total_timeout`]) — so a
-    /// connection that is open but silent cannot hold a blocking read past the
-    /// deadline.
+    /// The deadline is enforced at frame and reconnect boundaries, and a
+    /// remaining budget shorter than the silence limit replaces it as each
+    /// connection's [`StreamOpenOptions::idle_timeout`] — so a connection that
+    /// is open but silent cannot hold a blocking read past the deadline.
     pub timeout: Option<Duration>,
 }
 
@@ -204,7 +216,10 @@ pub struct PoeWaitInput {
     /// The lifecycle state to wait for.
     pub target: PoeWaitTarget,
     /// The overall wait deadline. On expiry the wait returns
-    /// [`PoeWaitError::TimedOut`] carrying the last snapshot seen.
+    /// [`PoeWaitError::TimedOut`] carrying the last snapshot seen. A read that
+    /// is waiting for the next byte when the deadline comes is not cut short,
+    /// so the wait can end late by up to the time between two keep-alives of
+    /// the gateway.
     pub timeout: Duration,
     /// The reconnect backoff schedule (see [`PoeEventsOptions::backoff`]). An
     /// empty schedule falls back to [`DEFAULT_EVENTS_BACKOFF`].
@@ -238,8 +253,9 @@ pub enum PoeEventsError {
     /// (e.g. an authentication or ownership rejection).
     #[error(transparent)]
     Http(#[from] Box<Label309HttpError>),
-    /// An outbound egress rejection (deny-host or protocol) that no retry can
-    /// resolve.
+    /// An outbound failure that no retry can resolve: an egress rejection
+    /// (deny-host or protocol), or a client that cannot make the connection at
+    /// all (its configuration, or a certificate it refuses).
     #[error(transparent)]
     Outbound(#[from] OutboundError),
     /// The subscription's deadline elapsed before the next event arrived.
@@ -268,10 +284,15 @@ pub enum PoeWaitError {
         /// The last snapshot seen before the deadline, when any frame arrived.
         last_snapshot: Option<Box<PoeStatusSnapshot>>,
     },
-    /// The underlying event stream failed (auth, egress policy, or a missing
-    /// streaming transport).
+    /// The underlying event stream failed (auth, egress policy, a connection
+    /// that cannot be made, or a missing streaming transport).
     #[error(transparent)]
     Events(#[from] PoeEventsError),
+    /// The stream answered with a snapshot of another record than the one
+    /// asked for. Its status says nothing about this publish, so the wait
+    /// does not act on it.
+    #[error(transparent)]
+    Malformed(#[from] MalformedResponseError),
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +309,9 @@ pub enum PoeWaitError {
 /// internally and never surface.
 pub struct PoeEventStream<'t> {
     transport: &'t dyn StreamingTransport,
+    clock: &'t dyn Clock,
+    /// The resource path of the stream, as errors name it.
+    endpoint: String,
     url: String,
     api_key: Option<String>,
     backoff: Vec<Duration>,
@@ -302,7 +326,21 @@ pub struct PoeEventStream<'t> {
     /// A `Retry-After` from the last retryable rejection, honoured (as a floor
     /// on the delay) by the next backoff pause.
     pending_retry_after: Option<u64>,
+    /// The HTTP status the connection in use was opened under.
+    http_status: u16,
     conn: Option<Connection>,
+}
+
+impl std::fmt::Debug for PoeEventStream<'_> {
+    /// Leaves out the API key the stream authenticates with.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoeEventStream")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("last_event_id", &self.last_event_id)
+            .field("connected", &self.conn.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One live SSE connection and its parser state.
@@ -329,22 +367,46 @@ impl<'t> PoeEventStream<'t> {
         } else {
             options.backoff
         };
+        let endpoint = format!("/poe/events/{}", encode_path_segment(poe_id));
+        // The two values of the caller that open the stream as headers. One
+        // that a header cannot carry is turned down by name, never quoted.
+        for (setting, value) in [
+            ("api_key", config.api_key.as_deref()),
+            ("last_event_id", options.last_event_id.as_deref()),
+        ] {
+            if value.is_some_and(|value| !is_header_value(value)) {
+                return Err(PoeEventsError::Outbound(OutboundError::Configuration {
+                    url: format!("{}{endpoint}", config.base_url),
+                    message: not_a_header_value(setting),
+                }));
+            }
+        }
         Ok(Self {
             transport,
-            url: format!(
-                "{}/poe/events/{}",
-                config.base_url,
-                encode_path_segment(poe_id)
-            ),
+            clock: config.clock,
+            url: format!("{}{endpoint}", config.base_url),
+            endpoint,
             api_key: config.api_key.clone(),
             backoff,
-            deadline: options.timeout.map(|t| Instant::now() + t),
+            // A deadline the clock cannot name is never reached.
+            deadline: options
+                .timeout
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
             last_event_id: options.last_event_id,
             consecutive_failures: 0,
             ever_connected: false,
             pending_retry_after: None,
+            http_status: 0,
             conn: None,
         })
+    }
+
+    /// The error for a frame of this stream that parsed but cannot be right.
+    pub(crate) fn malformed(&self) -> MalformedResponseError {
+        MalformedResponseError {
+            http_status: self.http_status,
+            endpoint: self.endpoint.clone(),
+        }
     }
 
     /// The SSE id of the last fully delivered frame, usable to resume a new
@@ -360,9 +422,10 @@ impl<'t> PoeEventStream<'t> {
     ///
     /// Returns [`PoeEventsError::TimedOut`] once the subscription deadline
     /// elapses, [`PoeEventsError::Http`] on a non-retryable gateway rejection,
-    /// and [`PoeEventsError::Outbound`] on an egress-policy rejection. Transient
-    /// failures (disconnects, 429/5xx, transport errors) are retried internally
-    /// and never surface.
+    /// and [`PoeEventsError::Outbound`] on an egress-policy rejection or a
+    /// connection the client cannot make at all. Transient failures
+    /// (disconnects, a silent connection, 429/5xx, transport errors) are
+    /// retried internally and never surface.
     pub fn next_event(&mut self) -> Result<PoeStreamEvent, PoeEventsError> {
         loop {
             if self.past_deadline() {
@@ -376,16 +439,21 @@ impl<'t> PoeEventStream<'t> {
                 if self.past_deadline() {
                     return Err(PoeEventsError::TimedOut);
                 }
-                let Some(frame) = read_frame(&mut conn.reader, &mut self.last_event_id) else {
+                let read = read_frame(&mut conn.reader, &mut self.last_event_id, self.deadline);
+                let frame = match read {
+                    ReadFrame::Frame(frame) => frame,
+                    ReadFrame::PastDeadline => return Err(PoeEventsError::TimedOut),
                     // EOF, a read error, or an over-cap line/event: drop the
                     // connection and reconnect. A connection that yielded at
                     // least one event resets the backoff.
-                    self.consecutive_failures = if conn.yielded_event {
-                        0
-                    } else {
-                        self.consecutive_failures.saturating_add(1)
-                    };
-                    break;
+                    ReadFrame::Ended => {
+                        self.consecutive_failures = if conn.yielded_event {
+                            0
+                        } else {
+                            self.consecutive_failures.saturating_add(1)
+                        };
+                        break;
+                    }
                 };
                 if let Some(event) = classify_frame(&frame) {
                     conn.yielded_event = true;
@@ -400,7 +468,7 @@ impl<'t> PoeEventStream<'t> {
 
     /// Whether the subscription deadline has passed.
     fn past_deadline(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
+        is_past(self.deadline)
     }
 
     /// Attempt one connection: pause for the backoff (except on the very first
@@ -424,14 +492,13 @@ impl<'t> PoeEventStream<'t> {
             headers.push(("last-event-id".to_string(), id.clone()));
         }
 
-        // Hand the remaining deadline budget to the transport as this
-        // connection's total-lifetime cap, so a connection that opens and then
-        // goes silent is force-closed at the deadline rather than at the
-        // transport's own (much larger) backstop.
+        // A connection is given up on after the silence limit, or at the
+        // subscription's deadline when that comes sooner, so a connection that
+        // opens and then goes quiet never holds a read past either.
         let options = StreamOpenOptions {
-            total_timeout: self
-                .deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+            idle_timeout: self.deadline.map_or(STREAM_IDLE_TIMEOUT, |deadline| {
+                STREAM_IDLE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+            }),
         };
         match self.transport.open_stream(&self.url, &headers, &options) {
             Err(error) => {
@@ -443,6 +510,7 @@ impl<'t> PoeEventStream<'t> {
                 Ok(())
             }
             Ok(response) if (200..300).contains(&response.status) => {
+                self.http_status = response.status;
                 self.conn = Some(Connection {
                     reader: BufReader::new(response.body),
                     yielded_event: false,
@@ -455,7 +523,10 @@ impl<'t> PoeEventStream<'t> {
                 // Contention or a transient server failure (notably the 429 a
                 // gateway returns at its concurrent-stream cap): honour a
                 // Retry-After as the floor of the next pause, then retry.
-                self.pending_retry_after = response.headers.retry_after_seconds;
+                self.pending_retry_after = response
+                    .headers
+                    .retry_after_seconds
+                    .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECONDS));
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 Ok(())
             }
@@ -479,20 +550,26 @@ impl<'t> PoeEventStream<'t> {
             delay = delay.min(deadline - now);
         }
         if !delay.is_zero() {
-            std::thread::sleep(delay);
+            self.clock.sleep(delay);
         }
         Ok(())
     }
 }
 
-/// Whether a stream-open error is an egress-policy rejection no retry resolves.
+fn is_past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Whether a stream-open error is one no retry resolves: an egress-policy
+/// rejection, or a client that cannot make the connection at all (a broken
+/// configuration, a certificate it refuses). Waiting out a deadline on those
+/// would only hide the cause.
 fn open_error_is_fatal(error: &OutboundError) -> bool {
     matches!(
         error,
         OutboundError::DenyHost { .. }
             | OutboundError::UnsupportedProtocol { .. }
-            | OutboundError::UnsupportedMethod { .. }
-            | OutboundError::WebhookPurposeRejected { .. }
+            | OutboundError::Configuration { .. }
     )
 }
 
@@ -529,7 +606,7 @@ fn full_jitter(cap: Duration) -> Duration {
     }
     let mut buf = [0u8; 8];
     let jittered = match getrandom::fill(&mut buf) {
-        Ok(()) => u64::from_le_bytes(buf) % (cap_ms + 1),
+        Ok(()) => u64::from_le_bytes(buf) % cap_ms.saturating_add(1),
         // A CSPRNG failure must not stall the reconnect loop; a mid-band delay
         // keeps the retry cadence sane without jitter.
         Err(_) => cap_ms / 2,
@@ -563,6 +640,11 @@ pub(crate) fn wait_for_poe(
             Ok(event) => {
                 let submission_failed = matches!(event, PoeStreamEvent::SubmissionFailed(_));
                 let snapshot = event.into_snapshot();
+                // The stream is asked for one record. A snapshot of another is
+                // not an answer about this publish, whatever its status says.
+                if snapshot.id != poe_id {
+                    return Err(PoeWaitError::Malformed(stream.malformed()));
+                }
                 last_snapshot = Some(snapshot.clone());
                 if submission_failed || snapshot.status == Some(PoeStatus::Failed) {
                     return Err(PoeWaitError::Failed(Box::new(snapshot)));
@@ -597,8 +679,20 @@ struct SseFrame {
     data: String,
 }
 
-/// Read frames until one completes; return `None` on EOF, a read error, or an
-/// over-cap line/event (the caller drops the connection).
+/// What reading for the next frame came to.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadFrame {
+    Frame(SseFrame),
+    /// EOF, a read error, or an over-cap line or event: the caller drops the
+    /// connection.
+    Ended,
+    /// The subscription's deadline passed before the frame was complete.
+    PastDeadline,
+}
+
+/// Read until a frame completes. The deadline is looked at before every read,
+/// so a connection that keeps sending without ever completing a frame does not
+/// hold the caller past it.
 ///
 /// The resume id advances the moment a frame completes — before the caller
 /// decides whether the frame is usable — so a reconnect never replays a frame
@@ -606,14 +700,16 @@ struct SseFrame {
 fn read_frame(
     reader: &mut BufReader<Box<dyn Read>>,
     last_event_id: &mut Option<String>,
-) -> Option<SseFrame> {
+    deadline: Option<Instant>,
+) -> ReadFrame {
     let mut current = SseFrame::default();
     let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        match read_capped_line(reader, &mut line) {
+        match read_capped_line(reader, &mut line, deadline) {
             ReadLine::Line => {}
-            ReadLine::Eof | ReadLine::Error | ReadLine::TooLong => return None,
+            ReadLine::Eof | ReadLine::Error | ReadLine::TooLong => return ReadFrame::Ended,
+            ReadLine::PastDeadline => return ReadFrame::PastDeadline,
         }
 
         let Ok(text) = std::str::from_utf8(&line) else {
@@ -627,13 +723,13 @@ fn read_frame(
             if let Some(id) = &current.id {
                 *last_event_id = Some(id.clone());
             }
-            return Some(current);
+            return ReadFrame::Frame(current);
         }
 
         if !apply_field(&mut current, trimmed) {
             // The cumulative event data overran its cap: drop the connection
             // rather than keep buffering.
-            return None;
+            return ReadFrame::Ended;
         }
     }
 }
@@ -648,14 +744,23 @@ enum ReadLine {
     Error,
     /// The line exceeded [`MAX_SSE_LINE_BYTES`] before a `\n` was seen.
     TooLong,
+    /// The subscription's deadline passed before the line was complete.
+    PastDeadline,
 }
 
 /// Read one `\n`-terminated line into `out`, aborting if it exceeds
 /// [`MAX_SSE_LINE_BYTES`]. Unlike [`BufRead::read_line`] this bounds the memory a
 /// single line can consume, so a hostile gateway cannot force unbounded growth
 /// by withholding the newline.
-fn read_capped_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> ReadLine {
+fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    deadline: Option<Instant>,
+) -> ReadLine {
     loop {
+        if is_past(deadline) {
+            return ReadLine::PastDeadline;
+        }
         let available = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -746,6 +851,13 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn next_frame(reader: &mut BufReader<Box<dyn Read>>, last_id: &mut Option<String>) -> SseFrame {
+        match read_frame(reader, last_id, None) {
+            ReadFrame::Frame(frame) => frame,
+            other => panic!("expected a frame, got {other:?}"),
+        }
+    }
+
     #[test]
     fn field_parser_handles_multiline_data_and_comments() {
         let mut frame = SseFrame::default();
@@ -772,7 +884,7 @@ mod tests {
         let mut reader = BufReader::new(Cursor::new(hostile));
         let mut out = Vec::new();
         assert!(matches!(
-            read_capped_line(&mut reader, &mut out),
+            read_capped_line(&mut reader, &mut out, None),
             ReadLine::TooLong
         ));
         assert!(out.len() <= MAX_SSE_LINE_BYTES);
@@ -783,25 +895,25 @@ mod tests {
         let mut reader = BufReader::new(Cursor::new(b"id: 9\ndata: x\n\n".to_vec()));
         let mut out = Vec::new();
         assert!(matches!(
-            read_capped_line(&mut reader, &mut out),
+            read_capped_line(&mut reader, &mut out, None),
             ReadLine::Line
         ));
         assert_eq!(out, b"id: 9\n");
         out.clear();
         assert!(matches!(
-            read_capped_line(&mut reader, &mut out),
+            read_capped_line(&mut reader, &mut out, None),
             ReadLine::Line
         ));
         assert_eq!(out, b"data: x\n");
         out.clear();
         assert!(matches!(
-            read_capped_line(&mut reader, &mut out),
+            read_capped_line(&mut reader, &mut out, None),
             ReadLine::Line
         ));
         assert_eq!(out, b"\n");
         out.clear();
         assert!(matches!(
-            read_capped_line(&mut reader, &mut out),
+            read_capped_line(&mut reader, &mut out, None),
             ReadLine::Eof
         ));
     }
@@ -821,6 +933,8 @@ mod tests {
             assert!(full_jitter(Duration::from_millis(1000)) <= Duration::from_millis(1000));
         }
         assert_eq!(full_jitter(Duration::ZERO), Duration::ZERO);
+        // A step longer than the milliseconds count is still a step.
+        let _ = full_jitter(Duration::MAX);
     }
 
     #[test]
@@ -841,9 +955,9 @@ mod tests {
             b"id: 5\nevent: ping\ndata: {}\n\nid: 6\x00evil\nevent: ping\ndata: {}\n\n".to_vec();
         let mut reader: BufReader<Box<dyn Read>> = BufReader::new(Box::new(Cursor::new(body)));
         let mut last_id = None;
-        read_frame(&mut reader, &mut last_id).expect("first frame parses");
+        next_frame(&mut reader, &mut last_id);
         assert_eq!(last_id.as_deref(), Some("5"));
-        read_frame(&mut reader, &mut last_id).expect("second frame parses");
+        next_frame(&mut reader, &mut last_id);
         assert_eq!(
             last_id.as_deref(),
             Some("5"),
@@ -856,7 +970,7 @@ mod tests {
         let body = b"id: 12\nevent: ping\ndata: {}\n\n".to_vec();
         let mut reader: BufReader<Box<dyn Read>> = BufReader::new(Box::new(Cursor::new(body)));
         let mut last_id = None;
-        let frame = read_frame(&mut reader, &mut last_id).expect("frame parses");
+        let frame = next_frame(&mut reader, &mut last_id);
         assert_eq!(last_id.as_deref(), Some("12"));
         assert!(classify_frame(&frame).is_none(), "ping is not a poe event");
     }

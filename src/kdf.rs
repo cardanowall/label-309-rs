@@ -1,10 +1,11 @@
-//! HKDF-SHA256 key derivation (RFC 5869).
+//! Key derivation: HKDF-SHA256 (RFC 5869) and Argon2id (RFC 9106).
 //!
 //! A single HKDF-SHA256 engine that the identity layer's seed derivation and
-//! the sealed-PoE key-wrapping construction both build on. The output is
+//! the sealed-PoE key-wrapping construction both build on, and the one
+//! Argon2id call behind passphrase-sealed content. The output is
 //! byte-identical to the TypeScript (`@cardanowall/sdk-ts`) and Python
-//! (`cardanowall-sdk`) SDKs and is pinned against the shared RFC 5869
-//! known-answer-test fixtures.
+//! (`cardanowall-sdk`) SDKs and is pinned against the shared RFC 5869 and
+//! RFC 9106 known-answer-test fixtures.
 //!
 //! The two-stage RFC 5869 structure is exposed both as the all-in-one
 //! [`hkdf_sha256`] and as the separate [`extract`] / [`expand`] stages, mirroring
@@ -13,6 +14,7 @@
 //! a string of `HashLen` (32) zero bytes during extraction, and the expansion
 //! output length may run up to 255·`HashLen` (8160) bytes.
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use thiserror::Error;
@@ -109,6 +111,50 @@ pub fn expand(prk: &[u8; HASH_LEN], info: &[u8], length: usize) -> Result<Vec<u8
     hk.expand(info, &mut okm)
         .expect("length is bounded above by the RFC 5869 maximum checked above");
     Ok(okm)
+}
+
+/// Error returned when Argon2id refuses its parameters, the salt or the
+/// requested output length. Carries the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("argon2id: {0}")]
+pub struct Argon2idError(String);
+
+/// Fill `out` with the Argon2id tag of `password` under `salt`.
+///
+/// Argon2id version 1.3 (RFC 9106), without a secret key or associated data.
+/// `memory_kib` is the memory cost in kibibytes, `iterations` the number of
+/// passes and `parallelism` the number of lanes; the tag length is the length
+/// of `out`. The tag is written into the caller's buffer, so a derived key
+/// never passes through memory the caller does not own.
+///
+/// This is the bare primitive: it applies none of the floors or ceilings the
+/// passphrase path of sealed content puts on the parameters.
+///
+/// # Errors
+///
+/// Returns [`Argon2idError`] when the parameters are outside what RFC 9106
+/// allows (for example a memory cost below `8 * parallelism`), or the salt or
+/// the output is too short.
+///
+/// ```
+/// use cardanowall::kdf::argon2id_v13;
+/// let mut tag = [0u8; 16];
+/// argon2id_v13(b"password", b"somesalt", 8, 1, 1, &mut tag).unwrap();
+/// assert_eq!(tag[0], 0xf7);
+/// ```
+pub fn argon2id_v13(
+    password: &[u8],
+    salt: &[u8],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out: &mut [u8],
+) -> Result<(), Argon2idError> {
+    let params = Params::new(memory_kib, iterations, parallelism, Some(out.len()))
+        .map_err(|e| Argon2idError(e.to_string()))?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password, salt, out)
+        .map_err(|e| Argon2idError(e.to_string()))
 }
 
 #[cfg(test)]

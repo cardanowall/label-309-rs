@@ -15,9 +15,10 @@ import { fileURLToPath } from 'node:url';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { describe, it } from 'vitest';
 
+import { eciesSealedPoeWrapDeterministic } from '../../../src/testing';
 import { x25519PublicKey } from '../../../src/kem/x25519';
-import type { ItemHashes } from '../../../src/sealed-poe/transcript';
-import { eciesSealedPoeWrap, SEALED_POE_AEAD } from '../../../src/sealed-poe/wrap';
+import type { ItemHashes } from '../../../src/sealed-poe/content-hashes';
+import { SEALED_POE_AEAD } from '../../../src/sealed-poe/wrap';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PY_MIRROR = path.resolve(HERE, '../../../../sdk-py/tests/fixtures/sealed-poe');
@@ -132,14 +133,14 @@ function buildFixture(args: {
   }
 
   const hashes = honestHashes(args.plaintext);
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext: args.plaintext,
     hashes,
     recipientPublicKeys: recipientPubs,
     cek: args.cek,
     nonce: args.nonce,
     ephemeralSecrets: args.ephemeralSecrets,
-    skipShuffle: true,
+    kem: 'x25519',
   });
 
   return {
@@ -287,14 +288,14 @@ function buildNegativeAdditions(): void {
   const matchPub = x25519PublicKey({ secretKey: privs[1]! });
   const macFailPlaintext = sequentialBytes(16);
   const macFailHashes = honestHashes(macFailPlaintext);
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext: macFailPlaintext,
     hashes: macFailHashes,
     recipientPublicKeys: [matchPub],
     cek: fillBytes(0xa4, 32),
     nonce: fillBytes(0xb4, 24),
     ephemeralSecrets: [fillPriv(0xc7)],
-    skipShuffle: true,
+    kem: 'x25519',
   });
   const tamperedMac = new Uint8Array(out.envelope.slots_mac);
   tamperedMac[0] = tamperedMac[0]! ^ 0xff;

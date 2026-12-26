@@ -2,7 +2,7 @@
 //!
 //! The four profiles form a strict superset ladder
 //! `core ⊂ signed ⊂ sealed ⊂ recipient-sealed`. A verifier running at a lower
-//! profile that meets a higher-profile field does not fail the record — it emits
+//! profile that meets a higher-profile field does not fail the record: it emits
 //! one [`ErrorCode::OutOfProfileSkipped`] info issue per skipped surface and
 //! continues. `merkle[]` is read structurally at every profile and never produces
 //! a skip here.
@@ -26,14 +26,12 @@ pub fn profile_at_least(actual: Profile, required: Profile) -> bool {
 pub fn out_of_profile_issues(record: &PoeRecord, profile: Profile) -> Vec<VerifierIssue> {
     let mut out = Vec::new();
 
-    let has_sigs = record.sigs.as_ref().is_some_and(|s| !s.is_empty());
-    if !profile_at_least(profile, Profile::Signed) && has_sigs {
+    if !profile_at_least(profile, Profile::Signed) && record.sigs.is_some() {
         out.push(VerifierIssue::new(
             ErrorCode::OutOfProfileSkipped,
             vec![PathSegment::Key("sigs".to_string())],
             format!(
-                "record carries sigs[] but verifier profile '{}' does not read \
-                 record-level signatures (signed+ profile required)",
+                "sigs[] requires profile >= 'signed'; active profile is '{}'",
                 profile.as_str()
             ),
         ));
@@ -51,8 +49,7 @@ pub fn out_of_profile_issues(record: &PoeRecord, profile: Profile) -> Vec<Verifi
                             PathSegment::Key("enc".to_string()),
                         ],
                         format!(
-                            "item carries enc envelope but verifier profile '{}' does not \
-                             read sealed envelopes (sealed+ profile required)",
+                            "items[{i}].enc requires profile >= 'sealed'; active profile is '{}'",
                             profile.as_str()
                         ),
                     ));
@@ -67,7 +64,7 @@ pub fn out_of_profile_issues(record: &PoeRecord, profile: Profile) -> Vec<Verifi
 /// The minimum conformance profile a verifier must implement to read this record
 /// end-to-end, classified from record content only.
 ///
-/// Returns `core`, `signed`, or `sealed` — never `recipient-sealed`, which is a
+/// Returns `core`, `signed`, or `sealed`, never `recipient-sealed`, which is a
 /// verifier capability (whether it decrypts), not record content.
 #[must_use]
 pub fn detect_conformance_profile(record: &PoeRecord) -> Profile {

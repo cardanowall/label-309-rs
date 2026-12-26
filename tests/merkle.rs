@@ -439,6 +439,38 @@ fn leaf_bytes(i: usize) -> CborValue {
 }
 
 #[test]
+fn more_values_than_a_leaves_list_of_its_size_holds_are_not_decoded() {
+    let code_of = |values: usize| {
+        let document = CborValue::Map(vec![
+            (CborValue::text("format"), CborValue::text("another")),
+            (
+                CborValue::text("leaves"),
+                CborValue::Array(vec![CborValue::Null; values]),
+            ),
+        ]);
+        let bytes = encode_canonical_cbor(&document).expect("encodes");
+        decode_leaves_list(&bytes)
+            .expect_err("not a leaves list")
+            .code()
+    };
+    // The format is read only from a document that was decoded.
+    assert_eq!(
+        code_of(60_000),
+        MerkleLeavesListErrorCode::FormatUnsupported
+    );
+    assert_eq!(code_of(100_000), MerkleLeavesListErrorCode::Malformed);
+}
+
+#[test]
+fn a_list_of_several_thousand_leaves_is_read() {
+    let leaves: Vec<[u8; 32]> = (0..5_000).map(leaf_d).collect();
+    let root = merkle_root(&leaves).expect("a root");
+    let bytes = encode_leaves_list(&leaves, &root, None).expect("encodes");
+    let decoded = decode_leaves_list(&bytes).expect("reads");
+    assert_eq!(decoded.leaves, leaves);
+}
+
+#[test]
 fn decode_rejects_unknown_format() {
     let leaves = [leaf_d(0)];
     let root = merkle_root(&leaves).unwrap();

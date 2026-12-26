@@ -8,24 +8,21 @@
 //!   auxiliary-data envelope forms and the type/tag-only dispatch rule.
 //! - `cardano/tx-binding.json` pins the transaction-reference integrity
 //!   binding (body hash + `auxiliary_data_hash`, over the bytes as fetched).
-//! - `cardano/confirmation-depth.json` pins `depth = tip − block + 1` and the
-//!   threshold boundary, replayed through the full `verify_tx` pipeline.
+//! - `cardano/confirmation-depth.json` pins `depth = tip - block + 1` and the
+//!   threshold boundary, replayed through the whole `verify_tx` pipeline.
 
 mod common;
 
-use cardanowall::cbor::{encode_canonical_cbor, CborValue};
 use cardanowall::hash::blake2b256;
-use cardanowall::poe_standard::{
-    encode_poe_record, validate_poe_record, ItemEntry, PoeRecord, ValidatorOptions,
-};
-use cardanowall::verifier::fetch::{
-    FetchOutboundOptions, FetchOutboundResult, FetchTransport, OutboundError,
-};
+use cardanowall::poe_standard::{validate_poe_record, ItemEntry, ValidatorOptions};
 use cardanowall::verifier::{
-    bind_transaction, reassemble_label_309_value, unwrap_auxiliary_data, verify_report_to_dict,
-    verify_tx, Verdict, VerifyTxInput,
+    bind_transaction, reassemble_label_309_value, slice_tx, unwrap_auxiliary_data,
+    verify_report_to_dict, verify_tx, Verdict, VerifyTxInput,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
+
+use common::chain::{body_of, record_of, tx_carrying};
+use common::net::{Net, Reply};
 
 fn carriage_fixture(name: &str) -> Value {
     common::read_fixture_json(&common::crypto_core_fixtures().join("carriage").join(name))
@@ -156,6 +153,64 @@ fn aux_data_envelope_forms_unwrap_per_fixture() {
 }
 
 // ---------------------------------------------------------------------------
+// cardano/tx-envelope-encodings.json
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_record_is_found_in_every_transaction_encoding_the_ledger_accepts() {
+    let fixture = cardano_fixture("tx-envelope-encodings.json");
+    let vectors = vectors(&fixture);
+    assert!(!vectors.is_empty());
+    for v in vectors {
+        let name = v["name"].as_str().unwrap();
+        let expected = &v["expected"];
+        let slices = slice_tx(&hex_field(v, "transaction_cbor_hex"))
+            .unwrap_or_else(|e| panic!("vector {name} must slice: {e}"));
+        let aux = slices.aux_data.expect("every vector carries metadata");
+
+        let body_hash = hex_field(expected, "transaction_body_blake2b256");
+        assert_eq!(blake2b256(&slices.tx_body).as_slice(), body_hash, "{name}");
+        assert_eq!(
+            blake2b256(&aux).as_slice(),
+            hex_field(expected, "auxiliary_data_blake2b256"),
+            "{name}"
+        );
+        bind_transaction(&body_hash, &slices.tx_body, Some(&aux))
+            .unwrap_or_else(|e| panic!("vector {name} must bind: {e}"));
+
+        assert_eq!(
+            blake2b256(&slices.witness_set).as_slice(),
+            hex_field(expected, "witness_set_blake2b256"),
+            "{name}"
+        );
+
+        let unwrapped = unwrap_auxiliary_data(&aux)
+            .unwrap_or_else(|e| panic!("vector {name} must unwrap: {e}"));
+        let labels: Vec<String> = unwrapped.labels.iter().map(u64::to_string).collect();
+        assert_eq!(
+            serde_json::json!(labels),
+            expected["metadata_labels"],
+            "{name}"
+        );
+        let value = unwrapped
+            .label_309_value
+            .expect("every vector carries label 309");
+        match expected.get("error_code").and_then(Value::as_str) {
+            Some(code) => assert_eq!(
+                reassemble_label_309_value(&value).unwrap_err().code.code(),
+                code,
+                "{name}"
+            ),
+            None => assert_eq!(
+                reassemble_label_309_value(&value).unwrap(),
+                hex_field(expected, "record_body_hex"),
+                "{name}"
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // cardano/tx-binding.json
 // ---------------------------------------------------------------------------
 
@@ -220,75 +275,43 @@ fn tx_binding_vectors_pin_the_integrity_binding() {
 }
 
 // ---------------------------------------------------------------------------
-// cardano/confirmation-depth.json — replayed through the full pipeline
+// cardano/confirmation-depth.json, replayed through the whole pipeline
 // ---------------------------------------------------------------------------
 
-/// A koios transport whose `tx_info` carries only `block_height`, so the
-/// verifier derives depth from the `/tip` endpoint: depth = tip − block + 1.
-struct HeightsTransport {
-    tx_cbor: Vec<u8>,
-    tx_info: Vec<u8>,
-    tip: Vec<u8>,
+const KOIOS: &str = "https://koios.example/api/v1";
+
+/// A transaction around a minimal hash-only record: its hash and its bytes.
+fn core_tx() -> (String, Vec<u8>) {
+    let record = record_of(vec![ItemEntry {
+        hashes: vec![("sha2-256".to_string(), vec![0x11u8; 32])],
+        uris: None,
+        enc: None,
+    }]);
+    tx_carrying(&body_of(&record), &[])
 }
 
-impl FetchTransport for HeightsTransport {
-    fn fetch(
-        &self,
-        url: &str,
-        _opts: &FetchOutboundOptions,
-    ) -> Result<FetchOutboundResult, OutboundError> {
-        let bytes = if url.ends_with("/tx_cbor") {
-            self.tx_cbor.clone()
-        } else if url.ends_with("/tx_info") {
-            self.tx_info.clone()
-        } else if url.ends_with("/tip") {
-            self.tip.clone()
-        } else {
-            return Err(OutboundError::Transport {
-                url: url.to_string(),
-                message: "unexpected url".to_string(),
-            });
-        };
-        Ok(FetchOutboundResult {
-            status: 200,
-            bytes,
-            duration_ms: 1,
-        })
-    }
-}
-
-/// Build a fully bound transaction around a minimal hash-only record.
-fn bound_core_tx() -> (String, String) {
-    let record = PoeRecord {
-        v: 1,
-        items: Some(vec![ItemEntry {
-            hashes: vec![("sha2-256".to_string(), vec![0x11u8; 32])],
-            uris: None,
-            enc: None,
-        }]),
-        ..PoeRecord::default()
-    };
-    let record_body = encode_poe_record(&record).unwrap();
-    let chunks = CborValue::Array(
-        record_body
-            .chunks(64)
-            .map(|c| CborValue::Bytes(c.to_vec()))
-            .collect(),
-    );
-    let aux = CborValue::Map(vec![(CborValue::Unsigned(309), chunks)]);
-    let aux_bytes = encode_canonical_cbor(&aux).unwrap();
-    let body = CborValue::Map(vec![(
-        CborValue::Unsigned(7),
-        CborValue::Bytes(blake2b256(&aux_bytes).to_vec()),
-    )]);
-    let body_bytes = encode_canonical_cbor(&body).unwrap();
-    let tx_hash = hex::encode(blake2b256(&body_bytes));
-    let mut tx: Vec<u8> = vec![0x84];
-    tx.extend_from_slice(&body_bytes);
-    tx.push(0xa0);
-    tx.push(0xf5);
-    tx.extend_from_slice(&aux_bytes);
-    (tx_hash, hex::encode(tx))
+/// A Koios explorer that serves `tx` in a block at `block_height` under a
+/// tip at `tip_height`: the depth is tip minus block plus 1.
+fn koios_at_heights(tx_hash: &str, tx: &[u8], block_height: u64, tip_height: u64) -> Net {
+    Net::of(vec![
+        (
+            format!("{KOIOS}/tx_cbor"),
+            Reply::json(&json!([{ "tx_hash": tx_hash, "cbor": hex::encode(tx) }])),
+        ),
+        (
+            format!("{KOIOS}/tx_info"),
+            Reply::json(&json!([{
+                "tx_hash": tx_hash,
+                "block_height": block_height,
+                "tx_timestamp": 1_700_000_000,
+                "absolute_slot": 100_000_000,
+            }])),
+        ),
+        (
+            format!("{KOIOS}/tip"),
+            Reply::json(&json!([{ "block_height": tip_height }])),
+        ),
+    ])
 }
 
 #[test]
@@ -296,7 +319,7 @@ fn confirmation_depth_vectors_replay_through_the_pipeline() {
     let fixture = cardano_fixture("confirmation-depth.json");
     let vectors = vectors(&fixture);
     assert!(!vectors.is_empty());
-    let (tx_hash, tx_cbor_hex) = bound_core_tx();
+    let (tx_hash, tx) = core_tx();
 
     for v in vectors {
         let name = v["name"].as_str().unwrap();
@@ -306,30 +329,16 @@ fn confirmation_depth_vectors_replay_through_the_pipeline() {
         let expected_depth = v["expected_depth"].as_u64().unwrap();
         let expected_status = v["expected"]["status"].as_str().unwrap();
 
-        let transport = HeightsTransport {
-            tx_cbor: serde_json::to_vec(
-                &serde_json::json!([{"tx_hash": tx_hash, "cbor": tx_cbor_hex}]),
-            )
-            .unwrap(),
-            tx_info: serde_json::to_vec(&serde_json::json!([{
-                "tx_hash": tx_hash,
-                "block_height": block_height,
-                "tx_timestamp": 1_700_000_000,
-                "absolute_slot": 100_000_000,
-            }]))
-            .unwrap(),
-            tip: serde_json::to_vec(&serde_json::json!([{"block_height": tip_height}])).unwrap(),
-        };
-
+        let net = koios_at_heights(&tx_hash, &tx, block_height, tip_height);
         let mut input = VerifyTxInput::new(&tx_hash);
-        input.cardano_gateway_chain = Some(vec!["https://api.koios.rest/api/v1".to_string()]);
+        input.cardano_gateway_chain = Some(vec![KOIOS.to_string()]);
         input.confirmation_depth_threshold = Some(threshold);
-        input.fetch_outbound = Some(&transport);
+        input.fetch_outbound = Some(&net);
 
-        let report = verify_tx(&input);
+        let report = verify_tx(&input).expect("a report");
         assert_eq!(
             report.confirmation_depth,
-            Some(u32::try_from(expected_depth).unwrap()),
+            Some(expected_depth),
             "vector {name}: depth"
         );
         match expected_status {
@@ -449,70 +458,31 @@ fn assert_report_schema_invariants(dict: &Value) {
 
 #[test]
 fn emitted_reports_satisfy_the_schema_invariants() {
-    // A valid run.
-    let (tx_hash, tx_cbor_hex) = bound_core_tx();
-    let transport = HeightsTransport {
-        tx_cbor: serde_json::to_vec(
-            &serde_json::json!([{"tx_hash": tx_hash, "cbor": tx_cbor_hex}]),
-        )
-        .unwrap(),
-        tx_info: serde_json::to_vec(&serde_json::json!([{
-            "tx_hash": tx_hash,
-            "num_confirmations": 50,
-            "tx_timestamp": 1_700_000_000,
-            "absolute_slot": 100_000_000,
-        }]))
-        .unwrap(),
-        tip: Vec::new(),
+    let (tx_hash, tx) = core_tx();
+    let run = |net: &Net, hash: &str| {
+        let mut input = VerifyTxInput::new(hash);
+        input.cardano_gateway_chain = Some(vec![KOIOS.to_string()]);
+        input.fetch_outbound = Some(net);
+        verify_tx(&input).expect("a report")
     };
-    let mut input = VerifyTxInput::new(&tx_hash);
-    input.cardano_gateway_chain = Some(vec!["https://api.koios.rest/api/v1".to_string()]);
-    input.fetch_outbound = Some(&transport);
-    let report = verify_tx(&input);
+
+    // A valid run: the transaction lies 50 blocks deep.
+    let report = run(&koios_at_heights(&tx_hash, &tx, 100, 149), &tx_hash);
     assert_eq!(report.verdict, Verdict::Valid);
-    assert_report_schema_invariants(&verify_report_to_dict(&report));
+    let dict = verify_report_to_dict(&report);
+    assert_report_schema_invariants(&dict);
+    assert_eq!(dict["chainFactSources"][0]["source"], "explorer");
 
-    // An unverifiable run (no provider reachable).
-    struct FailTransport;
-    impl FetchTransport for FailTransport {
-        fn fetch(
-            &self,
-            url: &str,
-            _opts: &FetchOutboundOptions,
-        ) -> Result<FetchOutboundResult, OutboundError> {
-            Err(OutboundError::Transport {
-                url: url.to_string(),
-                message: "connection refused".to_string(),
-            })
-        }
-    }
-    let fail = FailTransport;
-    let mut input = VerifyTxInput::new("ab".repeat(32));
-    input.cardano_gateway_chain = Some(vec!["https://api.koios.rest/api/v1".to_string()]);
-    input.fetch_outbound = Some(&fail);
-    let report = verify_tx(&input);
+    // An unverifiable run: no explorer answers.
+    let report = run(&Net::silent(), &"ab".repeat(32));
     assert_eq!(report.verdict, Verdict::Unverifiable);
-    assert_report_schema_invariants(&verify_report_to_dict(&report));
+    let dict = verify_report_to_dict(&report);
+    assert_report_schema_invariants(&dict);
+    assert!(dict.get("confirmationDepth").is_none());
+    assert!(dict["auditTrail"][0]["status"].is_null());
 
-    // A pending run.
-    let pending_transport = HeightsTransport {
-        tx_cbor: serde_json::to_vec(
-            &serde_json::json!([{"tx_hash": tx_hash, "cbor": tx_cbor_hex}]),
-        )
-        .unwrap(),
-        tx_info: serde_json::to_vec(&serde_json::json!([{
-            "tx_hash": tx_hash,
-            "num_confirmations": 1,
-            "tx_timestamp": 1_700_000_000,
-            "absolute_slot": 100_000_000,
-        }]))
-        .unwrap(),
-        tip: Vec::new(),
-    };
-    let mut input = VerifyTxInput::new(&tx_hash);
-    input.cardano_gateway_chain = Some(vec!["https://api.koios.rest/api/v1".to_string()]);
-    input.fetch_outbound = Some(&pending_transport);
-    let report = verify_tx(&input);
+    // A pending run: the transaction is in the tip block.
+    let report = run(&koios_at_heights(&tx_hash, &tx, 100, 100), &tx_hash);
     assert_eq!(report.verdict, Verdict::Pending);
     assert_report_schema_invariants(&verify_report_to_dict(&report));
 }

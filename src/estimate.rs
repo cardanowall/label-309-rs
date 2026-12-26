@@ -417,11 +417,11 @@ pub(crate) const COSE_SIGN1_PATH1_BYTES: u64 = 109;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cbor::encode_canonical_cbor;
     use crate::poe_standard::{
-        encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, MerkleCommit,
-        PassphraseBlock, PoeRecord, Slot,
+        EncScheme1, EncryptionEnvelope, ItemEntry, MerkleCommit, PassphraseBlock, PoeRecord, Slot,
     };
-    use crate::sealed_poe::{ecies_sealed_poe_wrap_secure, SealedSlots, WrapArgs};
+    use crate::sealed_poe::{ecies_sealed_poe_wrap, SealedPoeOutput, SealedSlots, WrapArgs};
     use crate::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
     use std::collections::BTreeMap;
 
@@ -445,18 +445,51 @@ mod tests {
         }
     }
 
+    /// A well-formed Arweave transaction URI, for the records that go through
+    /// the signing path, which refuses an invalid record.
+    #[cfg(feature = "client")]
+    const VALID_URI: &str = "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+
     /// Build a real signed COSE_Sign1 `sigs[0]` from a seed so the estimate is
     /// compared against an actually-signed record.
     #[cfg(feature = "client")]
     fn sign_record(record: &mut PoeRecord, seed: &[u8; 32]) {
         use crate::client::off_host_sign::{assemble_cose_sign1, prepare_sig_structure};
         use crate::client::Signer;
+        use crate::poe_standard::EncodeRecordOptions;
+        let options = EncodeRecordOptions::default();
         let signer = crate::seed_derive::signer_from_seed(seed).unwrap();
         let pubkey = signer.signer_pubkey();
-        let prepared = prepare_sig_structure(record, &pubkey).unwrap();
+        let prepared = prepare_sig_structure(record, &pubkey, &options).unwrap();
         let sig = signer.sign(&prepared.sig_structure_bytes).unwrap();
-        let assembled = assemble_cose_sign1(record, &pubkey, &sig).unwrap();
+        let assembled = assemble_cose_sign1(record, &pubkey, &sig, &options).unwrap();
         record.sigs = Some(vec![assembled.sig_entry]);
+    }
+
+    /// The size of a record as the canonical encoder writes it. The records
+    /// here are sized, not published: their digests and URIs are placeholders
+    /// that the record encoder would refuse.
+    fn encoded_len(record: &PoeRecord) -> u64 {
+        encode_canonical_cbor(&record.to_cbor()).unwrap().len() as u64
+    }
+
+    /// Seal a plaintext to `recipients`. The size of an envelope does not
+    /// depend on the hashes it is bound to, so the records keep their
+    /// placeholder digests.
+    fn seal_for_size(recipients: &[Vec<u8>], kem: SealedKem) -> SealedPoeOutput {
+        let plaintext = b"estimate-bound plaintext";
+        let hashes: BTreeMap<String, Vec<u8>> = [(
+            "sha2-256".to_string(),
+            crate::hash::sha256(plaintext).to_vec(),
+        )]
+        .into();
+        ecies_sealed_poe_wrap(WrapArgs {
+            plaintext,
+            hashes: &hashes,
+            recipient_public_keys: recipients,
+            kem,
+        })
+        .unwrap()
     }
 
     fn envelope_from_sealed(env: &crate::sealed_poe::SealedEnvelope) -> EncryptionEnvelope {
@@ -491,7 +524,7 @@ mod tests {
 
     /// The core property: the estimate is `≥` the real encoded size.
     fn assert_upper_bound(shape: &RecordShape, record: &PoeRecord) {
-        let actual = encode_poe_record(record).unwrap().len() as u64;
+        let actual = encoded_len(record);
         let estimate = shape.estimate_record_bytes();
         assert!(
             estimate >= actual,
@@ -505,7 +538,7 @@ mod tests {
     /// (AEAD/KEM identifier maxima, the path-1 COSE maximum), so a record whose real
     /// CBOR sits just under [`MAX_RECORD_BYTES`] is not falsely rejected.
     fn assert_tight(shape: &RecordShape, record: &PoeRecord, slack: u64) {
-        let actual = encode_poe_record(record).unwrap().len() as u64;
+        let actual = encoded_len(record);
         let estimate = shape.estimate_record_bytes();
         assert!(
             estimate >= actual,
@@ -673,14 +706,7 @@ mod tests {
             .collect();
         let uri = "ar://sealed-ciphertext-tx-id-000000000000000000000000000".to_string();
         let hashes: BTreeMap<String, Vec<u8>> = [("sha2-256".to_string(), vec![0x07; 32])].into();
-        let sealed = ecies_sealed_poe_wrap_secure(WrapArgs {
-            plaintext: b"some plaintext",
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: Some(SealedKem::X25519),
-            ..WrapArgs::default()
-        })
-        .unwrap();
+        let sealed = seal_for_size(&recipients, SealedKem::X25519);
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
@@ -715,16 +741,9 @@ mod tests {
                     .to_vec()
             })
             .collect();
-        let uri = "ar://xwing-ct".to_string();
+        let uri = VALID_URI.to_string();
         let hashes: BTreeMap<String, Vec<u8>> = [("sha2-256".to_string(), vec![0x09; 32])].into();
-        let sealed = ecies_sealed_poe_wrap_secure(WrapArgs {
-            plaintext: b"hybrid plaintext",
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            ..WrapArgs::default()
-        })
-        .unwrap();
+        let sealed = seal_for_size(&recipients, SealedKem::Mlkem768X25519);
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
@@ -781,11 +800,12 @@ mod tests {
             }]),
             ..PoeRecord::default()
         };
+        let options = crate::poe_standard::EncodeRecordOptions::default();
         let signer = crate::seed_derive::signer_from_seed(&seed).unwrap();
         let pubkey = signer.signer_pubkey();
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared = prepare_sig_structure(&record, &pubkey, &options).unwrap();
         let sig = signer.sign(&prepared.sig_structure_bytes).unwrap();
-        let assembled = assemble_cose_sign1(&record, &pubkey, &sig).unwrap();
+        let assembled = assemble_cose_sign1(&record, &pubkey, &sig, &options).unwrap();
         assert_eq!(
             assembled.cose_sign1_bytes.len() as u64,
             COSE_SIGN1_PATH1_BYTES,
@@ -813,16 +833,9 @@ mod tests {
                     .to_vec()
             })
             .collect();
-        let uri = "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEF".to_string();
+        let uri = VALID_URI.to_string();
         let hashes: BTreeMap<String, Vec<u8>> = [("sha2-256".to_string(), vec![0x09; 32])].into();
-        let sealed = ecies_sealed_poe_wrap_secure(WrapArgs {
-            plaintext: b"hybrid plaintext",
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            ..WrapArgs::default()
-        })
-        .unwrap();
+        let sealed = seal_for_size(&recipients, SealedKem::Mlkem768X25519);
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
@@ -869,16 +882,9 @@ mod tests {
                     .to_vec()
             })
             .collect();
-        let uri = "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEF".to_string();
+        let uri = VALID_URI.to_string();
         let hashes: BTreeMap<String, Vec<u8>> = [("sha2-256".to_string(), vec![0x09; 32])].into();
-        let sealed = ecies_sealed_poe_wrap_secure(WrapArgs {
-            plaintext: b"a realistic sealed payload to many recipients",
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            ..WrapArgs::default()
-        })
-        .unwrap();
+        let sealed = seal_for_size(&recipients, SealedKem::Mlkem768X25519);
         let shape = single_item_shape(
             vec!["sha2-256".to_string()],
             vec![uri.clone()],
@@ -899,7 +905,7 @@ mod tests {
             ..PoeRecord::default()
         };
         sign_record(&mut record, &[0x5au8; 32]);
-        let actual = encode_poe_record(&record).unwrap().len() as u64;
+        let actual = encoded_len(&record);
         // Precondition: the real record is genuinely sub-ceiling (otherwise the
         // test would be vacuous).
         assert!(
@@ -1103,8 +1109,8 @@ mod tests {
         let mut signed = unsigned.clone();
         sign_record(&mut signed, &[0x44u8; 32]);
 
-        let unsigned_len = encode_poe_record(&unsigned).unwrap().len() as u64;
-        let signed_len = encode_poe_record(&signed).unwrap().len() as u64;
+        let unsigned_len = encoded_len(&unsigned);
+        let signed_len = encoded_len(&signed);
         let measured_sigs_component = signed_len - unsigned_len;
 
         // The estimator's charge for the same component: the `"sigs"` key, the
@@ -1190,7 +1196,7 @@ mod tests {
     #[cfg(feature = "client")]
     #[test]
     fn sealed_passphrase_signed_is_a_tight_upper_bound() {
-        let uri = "ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEF".to_string();
+        let uri = VALID_URI.to_string();
         let shape = single_item_shape(
             vec!["sha2-256".to_string(), "blake2b-256".to_string()],
             vec![uri.clone()],
@@ -1242,7 +1248,7 @@ mod tests {
                 }]),
                 ..PoeRecord::default()
             };
-            let actual = encode_poe_record(&record).unwrap().len() as u64;
+            let actual = encoded_len(&record);
             let estimate = shape.estimate_record_bytes();
             assert!(
                 estimate >= actual,

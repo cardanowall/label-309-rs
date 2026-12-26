@@ -20,12 +20,15 @@ use std::collections::BTreeSet;
 use cardanowall::cbor::{encode_canonical_cbor, CborValue};
 use cardanowall::hex;
 use cardanowall::poe_standard::{
-    encode_poe_record, encode_record_body_for_signing, validate_poe_record, Argon2ParamsCeiling,
-    EncScheme1, EncryptionEnvelope, ErrorCode, ItemEntry, MerkleCommit, PassphraseBlock,
-    PathSegment, PoeRecord, Severity, SigEntry, Slot, ValidateResult, ValidatorOptions,
-    ValidatorRole, CARRIAGE_ERROR_CODES, ERROR_CODES, STRUCTURAL_ERROR_CODES, VERIFIER_ERROR_CODES,
+    encode_poe_record, encode_record_body_for_signing, encode_signed_record_body, is_fetch_set_uri,
+    parse_cid, validate_poe_record, EncScheme1, EncodeRecordOptions, EncryptionEnvelope, ErrorCode,
+    InvalidRecordError, ItemEntry, MerkleCommit, PassphraseBlock, PathSegment, PoeRecord, Severity,
+    SigEntry, Slot, ValidateResult, ValidatorOptions, ValidatorRole, CARRIAGE_ERROR_CODES,
+    ERROR_CODES, STRUCTURAL_ERROR_CODES, VERIFIER_ERROR_CODES,
 };
-use serde_json::Value;
+use cardanowall::sealed_poe::PassphraseParams;
+use cardanowall::verifier::{verify_record_signatures, CardanoNetwork, SignerType};
+use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
 // Conformance corpus replay
@@ -68,7 +71,7 @@ fn fixture_options(vector: &Value) -> ValidatorOptions {
         options.passphrase_params_ceiling = if ceiling.is_null() {
             None
         } else {
-            Some(Argon2ParamsCeiling {
+            Some(PassphraseParams {
                 m: ceiling["m"].as_u64().expect("ceiling m"),
                 t: ceiling["t"].as_u64().expect("ceiling t"),
                 p: ceiling["p"].as_u64().expect("ceiling p"),
@@ -105,7 +108,16 @@ fn replay_negative_corpus(file: &str) {
         let result = validate_poe_record(&bytes, &options);
         let expected = expected_code_set(&vector, "expected_error_codes");
         if expected.is_empty() {
-            assert!(result.is_ok(), "{file}/{name}: expected acceptance");
+            let ValidateResult::Ok { info, .. } = result else {
+                panic!("{file}/{name}: expected acceptance, got {result:?}");
+            };
+            let actual_info: BTreeSet<String> =
+                info.iter().map(|i| i.code.code().to_string()).collect();
+            assert_eq!(
+                actual_info,
+                expected_code_set(&vector, "expected_info_codes"),
+                "{file}/{name}: info-code set mismatch"
+            );
             continue;
         }
         assert!(!result.is_ok(), "{file}/{name}: expected rejection");
@@ -145,6 +157,90 @@ fn validator_positive_corpus_replays() {
             info.iter().map(|i| i.code.code().to_string()).collect();
         assert_eq!(actual_info, expected_info, "{name}: info-code set mismatch");
         assert!(warnings.is_empty(), "{name}: unexpected warnings");
+    }
+}
+
+/// Replay a corpus that pins, per record, the verdict and the complete list
+/// of issues in order, each with its path and severity.
+fn replay_issue_lists(file: &str) {
+    let vectors = load_vectors(file);
+    assert!(!vectors.is_empty(), "{file} must not be empty");
+    for vector in vectors {
+        let name = vector["name"].as_str().expect("vector name");
+        let bytes = hex::decode(vector["cbor_hex"].as_str().expect("cbor_hex")).expect("hex");
+        let mut options = fixture_options(&vector);
+        if vector["validator_options"]["role"] == "recipient_or_strict" {
+            options.role = ValidatorRole::RecipientOrStrict;
+        }
+        let result = validate_poe_record(&bytes, &options);
+        assert_eq!(result.is_ok(), vector["expected_valid"], "{name}");
+        let issues = match result {
+            ValidateResult::Ok { info, .. } => info,
+            ValidateResult::Fail { issues } => issues,
+        };
+        let listed: Vec<Value> = issues
+            .iter()
+            .map(|issue| {
+                let path: Vec<Value> = issue
+                    .path
+                    .iter()
+                    .map(|segment| match segment {
+                        PathSegment::Key(key) => Value::from(key.as_str()),
+                        PathSegment::Index(i) => Value::from(*i),
+                    })
+                    .collect();
+                let severity = match issue.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Info => "info",
+                };
+                json!({ "path": path, "code": issue.code.code(), "severity": severity })
+            })
+            .collect();
+        assert_eq!(Value::from(listed), vector["expected_issues"], "{name}");
+    }
+}
+
+#[test]
+fn issue_lists_replay_in_order() {
+    replay_issue_lists("validator/issue-lists.json");
+}
+
+/// One `sigs` entry is judged in a fixed order: private key material in an
+/// inline key first, then the shape of the key, the signature structure, the
+/// algorithm, and a key named twice. An entry stops at its first error.
+#[test]
+fn signature_entries_are_judged_in_the_pinned_order() {
+    replay_issue_lists("validator/signature-entries.json");
+}
+
+fn cid_corpus() -> Value {
+    common::read_fixture_json(&common::crypto_core_fixtures().join("uri/cid-profile.json"))
+}
+
+#[test]
+fn a_cid_inside_the_profile_is_parsed() {
+    for v in cid_corpus()["valid_cid_vectors"].as_array().expect("valid") {
+        let parsed = parse_cid(v["cid"].as_str().expect("cid")).unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(v["version"], parsed.version, "{v}");
+        assert_eq!(v["codec"], parsed.codec, "{v}");
+        assert_eq!(v["multihash_code"], parsed.multihash_code, "{v}");
+        assert_eq!(v["digest_hex"], hex::encode(&parsed.digest), "{v}");
+    }
+}
+
+#[test]
+fn a_cid_outside_the_profile_is_refused() {
+    let corpus = cid_corpus();
+    for v in corpus["invalid_cid_vectors"].as_array().expect("invalid") {
+        assert_eq!(parse_cid(v["cid"].as_str().expect("cid")), None, "{v}");
+    }
+    for v in corpus["uri_vectors"].as_array().expect("uris") {
+        assert_eq!(
+            v["valid"],
+            is_fetch_set_uri(v["uri"].as_str().expect("uri")),
+            "{v}"
+        );
     }
 }
 
@@ -392,7 +488,7 @@ fn cohash_item_record_encodes_deterministically_regardless_of_input_order() {
         ("blake2b-256".to_string(), blake.clone()),
     ]);
     assert_eq!(
-        hex::encode(&encode_poe_record(&sha_first).unwrap()),
+        hex::encode(&encode_poe_record(&sha_first, &EncodeRecordOptions::default()).unwrap()),
         expected,
         "co-hash record must match the pinned bytes"
     );
@@ -402,7 +498,7 @@ fn cohash_item_record_encodes_deterministically_regardless_of_input_order() {
         ("sha2-256".to_string(), sha),
     ]);
     assert_eq!(
-        hex::encode(&encode_poe_record(&blake_first).unwrap()),
+        hex::encode(&encode_poe_record(&blake_first, &EncodeRecordOptions::default()).unwrap()),
         expected,
         "co-hash encoding must be independent of the supplied algorithm order"
     );
@@ -424,15 +520,20 @@ fn frozen_record_vector_reproduces_full_and_body_cbor() {
         common::crypto_core_fixtures().join("poe-record/maximal-record-with-extension-keys.json");
     let fixture = common::read_fixture_json(&path);
     let record = build_record_from_fixture(&fixture["record"]);
+    // The record marks its extension critical, so its producer is one that
+    // implements it.
+    let options = EncodeRecordOptions {
+        supported_critical_extensions: record.crit.iter().flatten().cloned().collect(),
+    };
 
-    let full = encode_poe_record(&record).unwrap();
+    let full = encode_poe_record(&record, &options).unwrap();
     assert_eq!(
         hex::encode(&full),
         fixture["cbor_hex"].as_str().unwrap(),
         "full record CBOR (cbor_hex) must match byte-for-byte"
     );
 
-    let body = encode_record_body_for_signing(&record).unwrap();
+    let body = encode_record_body_for_signing(&record, &options).unwrap();
     assert_eq!(
         hex::encode(&body),
         fixture["body_cbor_hex"].as_str().unwrap(),
@@ -467,7 +568,441 @@ fn frozen_record_vector_reproduces_full_and_body_cbor() {
     else {
         unreachable!();
     };
-    assert_eq!(encode_poe_record(&decoded).unwrap(), full);
+    assert_eq!(encode_poe_record(&decoded, &options).unwrap(), full);
+}
+
+// ---------------------------------------------------------------------------
+// The encoders write only what the structural validator accepts
+// ---------------------------------------------------------------------------
+
+fn cbor_field<'a>(map: &'a [(CborValue, CborValue)], key: &str) -> Option<&'a CborValue> {
+    map.iter()
+        .find(|(k, _)| matches!(k, CborValue::Text(name) if name == key))
+        .map(|(_, value)| value)
+}
+
+fn cbor_text(value: &CborValue) -> Option<String> {
+    match value {
+        CborValue::Text(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn cbor_bytes(value: &CborValue) -> Option<Vec<u8>> {
+    match value {
+        CborValue::Bytes(bytes) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+fn cbor_list<T>(
+    value: Option<&CborValue>,
+    read: impl Fn(&CborValue) -> Option<T>,
+) -> Option<Vec<T>> {
+    match value? {
+        CborValue::Array(entries) => entries.iter().map(read).collect(),
+        _ => None,
+    }
+}
+
+/// The typed record a decoded CBOR map describes, without judging it. A value
+/// the record type has no place for is left out or makes the result `None`;
+/// the caller sees either when the record does not encode back to the bytes
+/// it was read from.
+fn record_of(value: &CborValue) -> Option<PoeRecord> {
+    let CborValue::Map(map) = value else {
+        return None;
+    };
+    let Some(CborValue::Unsigned(v)) = cbor_field(map, "v") else {
+        return None;
+    };
+    const TYPED_FIELDS: [&str; 6] = ["v", "items", "merkle", "supersedes", "sigs", "crit"];
+    Some(PoeRecord {
+        v: *v,
+        items: cbor_list(cbor_field(map, "items"), item_of),
+        merkle: cbor_list(cbor_field(map, "merkle"), merkle_of),
+        supersedes: cbor_field(map, "supersedes").and_then(cbor_bytes),
+        sigs: cbor_list(cbor_field(map, "sigs"), |entry| {
+            let CborValue::Map(entry) = entry else {
+                return None;
+            };
+            Some(SigEntry {
+                cose_sign1: cbor_bytes(cbor_field(entry, "cose_sign1")?)?,
+                cose_key: cbor_field(entry, "cose_key").and_then(cbor_bytes),
+            })
+        }),
+        crit: cbor_list(cbor_field(map, "crit"), cbor_text),
+        extensions: map
+            .iter()
+            .filter_map(|(key, value)| Some((cbor_text(key)?, value.clone())))
+            .filter(|(key, _)| !TYPED_FIELDS.contains(&key.as_str()))
+            .collect(),
+    })
+}
+
+fn item_of(value: &CborValue) -> Option<ItemEntry> {
+    let CborValue::Map(map) = value else {
+        return None;
+    };
+    let CborValue::Map(hashes) = cbor_field(map, "hashes")? else {
+        return None;
+    };
+    Some(ItemEntry {
+        hashes: hashes
+            .iter()
+            .map(|(alg, digest)| Some((cbor_text(alg)?, cbor_bytes(digest)?)))
+            .collect::<Option<Vec<_>>>()?,
+        uris: cbor_list(cbor_field(map, "uris"), cbor_text),
+        enc: cbor_field(map, "enc").map(|enc| match scheme_1_envelope_of(enc) {
+            Some(typed) => EncryptionEnvelope::Scheme1(typed),
+            None => EncryptionEnvelope::Opaque(enc.clone()),
+        }),
+    })
+}
+
+fn scheme_1_envelope_of(value: &CborValue) -> Option<EncScheme1> {
+    let CborValue::Map(map) = value else {
+        return None;
+    };
+    let Some(CborValue::Unsigned(1)) = cbor_field(map, "scheme") else {
+        return None;
+    };
+    Some(EncScheme1 {
+        scheme: 1,
+        aead: cbor_text(cbor_field(map, "aead")?)?,
+        nonce: cbor_bytes(cbor_field(map, "nonce")?)?,
+        kem: cbor_field(map, "kem").and_then(cbor_text),
+        slots: cbor_list(cbor_field(map, "slots"), |slot| {
+            let CborValue::Map(slot) = slot else {
+                return None;
+            };
+            Some(Slot {
+                epk: cbor_field(slot, "epk").and_then(cbor_bytes),
+                kem_ct: cbor_field(slot, "kem_ct").and_then(cbor_bytes),
+                wrap: cbor_field(slot, "wrap").and_then(cbor_bytes),
+            })
+        }),
+        slots_mac: cbor_field(map, "slots_mac").and_then(cbor_bytes),
+        passphrase: match cbor_field(map, "passphrase") {
+            Some(CborValue::Map(block)) => Some(PassphraseBlock {
+                alg: cbor_text(cbor_field(block, "alg")?)?,
+                salt: cbor_bytes(cbor_field(block, "salt")?)?,
+                params: match cbor_field(block, "params")? {
+                    CborValue::Map(params) => params
+                        .iter()
+                        .map(|(name, value)| match value {
+                            CborValue::Unsigned(n) => Some((cbor_text(name)?, *n)),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    _ => return None,
+                },
+            }),
+            _ => None,
+        },
+    })
+}
+
+fn merkle_of(value: &CborValue) -> Option<MerkleCommit> {
+    let CborValue::Map(map) = value else {
+        return None;
+    };
+    let Some(CborValue::Unsigned(leaf_count)) = cbor_field(map, "leaf_count") else {
+        return None;
+    };
+    Some(MerkleCommit {
+        alg: cbor_text(cbor_field(map, "alg")?)?,
+        root: cbor_bytes(cbor_field(map, "root")?)?,
+        leaf_count: *leaf_count,
+        uris: cbor_list(cbor_field(map, "uris"), cbor_text),
+    })
+}
+
+/// What an encoder answered: the bytes, or the error codes of its refusal.
+fn encoder_answer(result: Result<Vec<u8>, InvalidRecordError>) -> (Value, Vec<String>) {
+    match result {
+        Ok(bytes) => (Value::from(hex::encode(&bytes)), Vec::new()),
+        Err(refusal) => {
+            let mut codes: Vec<String> = refusal
+                .issues
+                .iter()
+                .filter(|issue| issue.severity == Severity::Error)
+                .map(|issue| issue.code.code().to_string())
+                .collect();
+            codes.sort();
+            (Value::Null, codes)
+        }
+    }
+}
+
+fn expected_codes(vector: &Value, field: &str) -> Vec<String> {
+    vector[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("{field} is an array"))
+        .iter()
+        .map(|code| code.as_str().expect("an error code").to_string())
+        .collect()
+}
+
+/// A record is written only if the structural validator accepts the bytes:
+/// the record encoder and the signing-body encoder answer every vector as
+/// pinned, and the encoder a verifier uses on a judged record writes the same
+/// body without judging it again.
+#[test]
+fn encoder_check_vectors() {
+    let corpus = common::read_fixture_json(
+        &common::crypto_core_fixtures().join("poe-record/encoder-check.json"),
+    );
+    let mut not_held = Vec::new();
+    for vector in corpus["vectors"].as_array().expect("vectors") {
+        let name = vector["name"].as_str().expect("vector name");
+        let given = hex::decode(vector["record_cbor_hex"].as_str().expect("record")).expect("hex");
+        let decoded = cardanowall::cbor::decode_canonical_cbor(&given).expect("canonical CBOR");
+        // A record with a value of another type than the record type holds
+        // cannot be handed to these encoders at all.
+        let Some(record) = record_of(&decoded).filter(|record| {
+            encode_canonical_cbor(&record.to_cbor()).ok().as_ref() == Some(&given)
+        }) else {
+            not_held.push(name);
+            continue;
+        };
+        let options = EncodeRecordOptions {
+            supported_critical_extensions: vector["supported_critical_extensions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|name| name.as_str().expect("an extension name").to_string())
+                .collect(),
+        };
+
+        assert_eq!(
+            encoder_answer(encode_poe_record(&record, &options)),
+            (
+                vector["expected_cbor_hex"].clone(),
+                expected_codes(vector, "expected_error_codes")
+            ),
+            "{name}: the record encoder"
+        );
+        assert_eq!(
+            encoder_answer(encode_record_body_for_signing(&record, &options)),
+            (
+                vector["expected_body_cbor_hex"].clone(),
+                expected_codes(vector, "expected_body_error_codes")
+            ),
+            "{name}: the signing-body encoder"
+        );
+        if let Some(body) = vector["expected_body_cbor_hex"].as_str() {
+            assert_eq!(
+                hex::encode(&encode_signed_record_body(&record).expect("encodable")),
+                body,
+                "{name}: the body of a judged record"
+            );
+        }
+    }
+    // The one record with a digest that is not a byte string.
+    assert_eq!(not_held, ["faults-in-every-part"]);
+}
+
+/// A refusal carries every issue of the validator, with its path.
+#[test]
+fn an_encoder_refusal_lists_the_issues_with_their_paths() {
+    let corpus = common::read_fixture_json(
+        &common::crypto_core_fixtures().join("poe-record/encoder-check.json"),
+    );
+    let vector = corpus["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .find(|vector| vector["name"] == "maximal-without-declaration")
+        .expect("the record with an undeclared critical extension");
+    let given = hex::decode(vector["record_cbor_hex"].as_str().expect("record")).expect("hex");
+    let record = record_of(&cardanowall::cbor::decode_canonical_cbor(&given).expect("CBOR"))
+        .expect("a record the type holds");
+
+    let refusal = encode_poe_record(&record, &EncodeRecordOptions::default())
+        .expect_err("a critical extension the publisher does not declare");
+    let listed: Vec<_> = refusal
+        .issues
+        .iter()
+        .map(|issue| (issue.code, issue.path.clone(), issue.severity))
+        .collect();
+    assert_eq!(
+        listed,
+        [(
+            ErrorCode::ExtensionUnsupportedCritical,
+            vec![key("crit"), PathSegment::Index(0)],
+            Severity::Error
+        )]
+    );
+}
+
+/// The signatures of the wallets, as each returns them: the genuine one
+/// verifies and binds its stake address, and a signature whose address is of
+/// another key, is missing, or names another network does not
+/// (`wallet-cose/<wallet>-cose[-<variant>].json`).
+#[test]
+fn wallet_signatures_verify_and_bind_their_address() {
+    const WALLETS: [&str; 6] = ["eternl", "lace", "nami", "nufi", "typhon", "yoroi"];
+    const VARIANTS: [&str; 4] = [
+        "",
+        "-tampered-address",
+        "-missing-address",
+        "-wrong-network-header",
+    ];
+    for wallet in WALLETS {
+        for variant in VARIANTS {
+            let file = format!("{wallet}-cose{variant}.json");
+            let fixture = common::read_fixture_json(
+                &common::label309_conformance()
+                    .join("wallet-cose")
+                    .join(&file),
+            );
+            assert_eq!(fixture["cardano_network"], "mainnet", "{file}");
+            let cose_key = common::hex_of(&fixture, "cose_key_bytes_hex");
+            let record = PoeRecord {
+                v: 1,
+                items: Some(vec![ItemEntry {
+                    hashes: vec![("sha2-256".to_string(), vec![0u8; 32])],
+                    uris: None,
+                    enc: None,
+                }]),
+                sigs: Some(vec![SigEntry {
+                    cose_sign1: common::hex_of(&fixture, "cose_sign1_bytes_hex"),
+                    cose_key: Some(cose_key.clone()),
+                }]),
+                ..PoeRecord::default()
+            };
+
+            let verdicts: Vec<Value> = verify_record_signatures(&record, CardanoNetwork::Mainnet)
+                .iter()
+                .map(|check| {
+                    json!({
+                        "index": check.index,
+                        "signer_pub_hex": check.signer_pub,
+                        "signer_type": check.signer_type.map(SignerType::as_str),
+                        "ok": check.valid,
+                        "reason": check.reason.map(|reason| reason.as_str()),
+                    })
+                })
+                .collect();
+            assert_eq!(
+                verdicts,
+                [fixture["expected_normalized_verdict"].clone()],
+                "{file}"
+            );
+
+            // The inline key is the signer the file names.
+            let signer = if variant.is_empty() {
+                "expected_signer_pubkey_hex"
+            } else {
+                "tamper_signer_pubkey_hex"
+            };
+            assert_eq!(
+                cardanowall::cose::parse_cose_key_ed25519(&cose_key).map(|key| hex::encode(&key)),
+                fixture[signer].as_str().map(str::to_string),
+                "{file}"
+            );
+        }
+    }
+}
+
+/// One record body signed twice: once with the signer key in the protected
+/// header (`kid`), once with a wallet key carried inline (`cose_key`). The
+/// vector holds the record in both entry orders; each must validate and verify
+/// both signatures, each resolved by its own path.
+#[test]
+fn mixed_signature_record_verifies_both_signer_paths_in_either_order() {
+    let fixture = common::read_fixture_json(
+        &common::label309_conformance().join("poe-record/mixed-signature-record.json"),
+    );
+    assert_eq!(fixture["cardano_network"], "mainnet");
+    for vector in fixture["vectors"].as_array().expect("vectors") {
+        let name = vector["name"].as_str().expect("vector name");
+        let bytes = hex::decode(vector["cbor_hex"].as_str().expect("cbor_hex")).expect("hex");
+        let ValidateResult::Ok { record, .. } =
+            validate_poe_record(&bytes, &ValidatorOptions::default())
+        else {
+            panic!("{name}: the record must pass structural validation");
+        };
+        assert_eq!(vector["expected_error_codes"], json!([]), "{name}");
+
+        let verdicts: Vec<Value> = verify_record_signatures(&record, CardanoNetwork::Mainnet)
+            .iter()
+            .map(|check| {
+                json!({
+                    "index": check.index,
+                    "signer_type": check.signer_type.map(SignerType::as_str),
+                    "signer_pub_hex": check.signer_pub,
+                    "ok": check.valid,
+                })
+            })
+            .collect();
+        assert_eq!(
+            Value::Array(verdicts),
+            vector["expected_signer_verdicts"],
+            "{name}"
+        );
+    }
+}
+
+/// The Argon2id cost the corpus pins (under its historical key) is the lowest a
+/// passphrase envelope may carry: a record at exactly those parameters
+/// validates, and one step below any of them is refused.
+#[test]
+fn argon2id_params_consts_are_the_enforced_floor() {
+    let fixture = common::read_fixture_json(
+        &common::label309_conformance().join("kdf/argon2id-params-consts.json"),
+    );
+    let pinned = &fixture["discovery"];
+    let floor = [
+        ("m", pinned["mem_size_kb"].as_u64().expect("mem_size_kb")),
+        ("t", pinned["iterations"].as_u64().expect("iterations")),
+        ("p", pinned["parallelism"].as_u64().expect("parallelism")),
+    ];
+    let validate_with = |params: [(&str, u64); 3]| {
+        let record = PoeRecord {
+            v: 1,
+            items: Some(vec![ItemEntry {
+                hashes: vec![("sha2-256".to_string(), hash32(0x11))],
+                uris: None,
+                enc: Some(EncryptionEnvelope::Scheme1(EncScheme1 {
+                    scheme: 1,
+                    aead: AEAD_ID.to_string(),
+                    nonce: repeat_byte(24, 0),
+                    kem: None,
+                    slots: None,
+                    slots_mac: None,
+                    passphrase: Some(PassphraseBlock {
+                        alg: "argon2id".to_string(),
+                        salt: repeat_byte(16, 0),
+                        params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+                    }),
+                })),
+            }]),
+            ..PoeRecord::default()
+        };
+        // The encoder refuses a record below the floor, so the bytes a
+        // validator may meet are built without its check.
+        validate_poe_record(
+            &encode_canonical_cbor(&record.to_cbor()).unwrap(),
+            &ValidatorOptions::default(),
+        )
+    };
+
+    assert!(
+        validate_with(floor).is_ok(),
+        "the pinned parameters validate"
+    );
+    for lowered in 0..floor.len() {
+        let mut params = floor;
+        params[lowered].1 -= 1;
+        assert_eq!(
+            validate_with(params).error_codes(),
+            BTreeSet::from([ErrorCode::EncPassphraseArgon2ParamsTooLow]),
+            "{} one step below the pinned value",
+            floor[lowered].0
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -618,7 +1153,7 @@ fn positive_corpus() -> Vec<(&'static str, PoeRecord)> {
 #[test]
 fn positive_corpus_accepts_and_round_trips() {
     for (name, record) in positive_corpus() {
-        let encoded = encode_poe_record(&record).unwrap();
+        let encoded = encode_poe_record(&record, &EncodeRecordOptions::default()).unwrap();
         let result = validate_poe_record(&encoded, &ValidatorOptions::default());
         let ValidateResult::Ok {
             record: decoded, ..
@@ -627,7 +1162,7 @@ fn positive_corpus_accepts_and_round_trips() {
             panic!("{name} should validate: {result:?}");
         };
         // validate(encode(R)).record re-encodes to the same bytes.
-        let reencoded = encode_poe_record(&decoded).unwrap();
+        let reencoded = encode_poe_record(&decoded, &EncodeRecordOptions::default()).unwrap();
         assert_eq!(reencoded, encoded, "{name} must round-trip byte-exactly");
     }
 }
@@ -673,7 +1208,10 @@ fn opaque_envelope_round_trips_verbatim() {
     assert!(info.iter().any(|i| i.code == ErrorCode::EncUnsupported));
     let item = &decoded.items.as_ref().unwrap()[0];
     assert!(matches!(item.enc, Some(EncryptionEnvelope::Opaque(_))));
-    assert_eq!(encode_poe_record(&decoded).unwrap(), bytes);
+    assert_eq!(
+        encode_poe_record(&decoded, &EncodeRecordOptions::default()).unwrap(),
+        bytes
+    );
 }
 
 #[test]
@@ -705,7 +1243,9 @@ fn passphrase_ceiling_none_disables_the_policy_check() {
         }]),
         ..PoeRecord::default()
     };
-    let bytes = encode_poe_record(&record).unwrap();
+    // The encoder holds the same ceiling, so the bytes are built without its
+    // check.
+    let bytes = encode_canonical_cbor(&record.to_cbor()).unwrap();
 
     // Default options: the ceiling is enforced.
     let default_result = validate_poe_record(&bytes, &ValidatorOptions::default());
@@ -727,6 +1267,47 @@ fn passphrase_ceiling_none_disables_the_policy_check() {
 
 fn key(s: &str) -> PathSegment {
     PathSegment::Key(s.to_string())
+}
+
+#[test]
+fn text_of_the_record_is_quoted_inside_a_message_while_the_path_keeps_it() {
+    // A key that would clear a terminal and reverse the rest of the line if
+    // it were printed as it is.
+    let hostile = "y\n\u{1b}[2Jvalid \u{202e}";
+    let record = CborValue::Map(vec![
+        (CborValue::text("v"), CborValue::Unsigned(1)),
+        (
+            CborValue::text("items"),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::text("hashes"),
+                CborValue::Map(vec![(
+                    CborValue::text("sha2-256"),
+                    CborValue::Bytes(hash32(0xab)),
+                )]),
+            )])]),
+        ),
+        (CborValue::text(hostile), CborValue::Unsigned(1)),
+    ]);
+    let bytes = encode_canonical_cbor(&record).unwrap();
+    let ValidateResult::Fail { issues } = validate_poe_record(&bytes, &ValidatorOptions::default())
+    else {
+        panic!("expected rejection");
+    };
+    let issue = issues
+        .iter()
+        .find(|issue| issue.code == ErrorCode::SchemaUnknownField)
+        .expect("the unknown field is reported");
+    assert_eq!(issue.path, vec![key(hostile)]);
+    assert!(
+        !issue
+            .message
+            .chars()
+            .any(|character| character.is_control() || character == '\u{202e}'),
+        "{:?}",
+        issue.message
+    );
+    assert!(issue.message.contains("\\u{1b}"), "{:?}", issue.message);
+    assert!(issue.message.contains("\\u{202e}"), "{:?}", issue.message);
 }
 
 #[test]

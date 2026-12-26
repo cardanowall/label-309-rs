@@ -1,21 +1,19 @@
 //! Pins the passphrase prepared-seal cross-SDK parity vector
-//! (`tests/fixtures/prepared-seal/single-item-passphrase.json`): the
-//! byte-deterministic derivations a deterministic `passphrase_seal_prepare`
-//! run produces. The passphrase artifact has no portable `to_json` form (its
-//! content key is delivered through an Argon2id-stretched passphrase, not
-//! per-recipient KEM slots, so there is nothing recipient-blind to serialize),
-//! so this vector pins the values the TypeScript and Python twins must
-//! reproduce byte-for-byte: the prepare fingerprint, each `item_id`, each
-//! deterministic upload key, and the assembled record bytes.
+//! (`tests/fixtures/prepared-seal/single-item-passphrase.json`): what a
+//! deterministic `passphrase_seal_prepare` run produces, byte for byte. The
+//! TypeScript and Python twins reproduce the same values: the portable
+//! serialization, the prepare fingerprint, each `item_id`, and the assembled
+//! record bytes.
 #![cfg(feature = "client")]
 
+use cardanowall::client::testing::passphrase_seal_prepare_with_rng;
 use cardanowall::client::{
-    encode_passphrase_sealed_record, passphrase_seal_prepare_with_rng, passphrase_sealed_record,
-    PassphraseKdfParams, PassphraseSealPrepareInput, SealPrepareItem, SupportedHashAlg,
+    encode_passphrase_sealed_record, passphrase_sealed_record, PassphraseKdfParams,
+    PassphraseSealPrepareInput, PreparedPassphraseSeal, SealPrepareItem, SupportedHashAlg,
 };
 use cardanowall::poe_standard::EncryptionEnvelope;
 use cardanowall::sealed_poe::{
-    passphrase_sealed_poe_open, PassphraseOpenArgs, PassphraseOpenResult,
+    passphrase_sealed_poe_open, PassphraseOpenArgs, PassphraseOpenLimits, PassphraseOpenResult,
 };
 
 /// The counter byte source the fixture declares: byte `n` is
@@ -59,10 +57,10 @@ fn parse_alg(name: &str) -> SupportedHashAlg {
 }
 
 /// One item sealed under a shared passphrase at the Argon2id producer defaults
-/// (`m = 65536`, `t = 3`, `p = 4`). Pins the prepare fingerprint, the item
-/// identity, the deterministic upload key, and the assembled record bytes, then
-/// recovers the plaintext through a round-trip open — so a divergence in the
-/// passphrase seal, the fingerprint recipe, the upload-key format, or the
+/// (`m = 65536`, `t = 3`, `p = 4`). Pins the portable serialization, the
+/// prepare fingerprint, the item identity, and the assembled record bytes,
+/// then recovers the plaintext through a round-trip open, so a divergence in
+/// the passphrase seal, the serialization, the fingerprint recipe, or the
 /// record assembly surfaces here and in the mirrored TypeScript / Python twins.
 #[test]
 fn single_item_passphrase_vector_is_pinned() {
@@ -104,11 +102,24 @@ fn single_item_passphrase_vector_is_pinned() {
     let prepared = passphrase_seal_prepare_with_rng(&input, &mut rng).unwrap();
 
     let expected = &vector["expected"];
+    let pinned_json = expected["prepared_seal_json"].as_str().unwrap();
+    assert_eq!(
+        prepared.to_json(),
+        pinned_json,
+        "the portable serialization must match byte-for-byte"
+    );
     assert_eq!(
         prepared.prepared_sha256(),
         expected["prepared_sha256"].as_str().unwrap(),
         "the prepare fingerprint must match byte-for-byte"
     );
+    // The serialization is what a caller stores between the upload and a
+    // retry. It never holds the passphrase, and it reads back as the same
+    // seal, fingerprint verified.
+    assert!(!pinned_json.contains(passphrase.as_str()));
+    let parsed = PreparedPassphraseSeal::from_json(pinned_json).unwrap();
+    assert_eq!(parsed, prepared);
+    assert_eq!(parsed.to_json(), pinned_json);
     assert_eq!(
         prepared
             .items()
@@ -117,13 +128,6 @@ fn single_item_passphrase_vector_is_pinned() {
             .collect::<Vec<_>>(),
         string_array(&expected["item_ids"])
     );
-    assert_eq!(
-        (0..prepared.items().len())
-            .map(|i| prepared.upload_idempotency_key(i))
-            .collect::<Vec<_>>(),
-        string_array(&expected["upload_idempotency_keys"])
-    );
-
     // The record bytes for the pinned uris, unsigned, no supersedes — matching
     // the recipient vectors' shape.
     let uris = string_array(&vector["uris"]);
@@ -144,19 +148,13 @@ fn single_item_passphrase_vector_is_pinned() {
         let EncryptionEnvelope::Scheme1(enc) = entry.enc.as_ref().unwrap() else {
             panic!("passphrase enc must be scheme-1");
         };
-        let pw = enc.passphrase.as_ref().unwrap();
-        let param = |name: &str| pw.params.iter().find(|(n, _)| n == name).unwrap().1;
+        let envelope = enc.passphrase_envelope().unwrap();
         let result = passphrase_sealed_poe_open(PassphraseOpenArgs {
+            envelope: &envelope,
             blob: item.ciphertext(),
             passphrase: &passphrase,
-            aead: &enc.aead,
-            alg: &pw.alg,
-            salt: &pw.salt,
-            m: param("m"),
-            t: param("t"),
-            p: param("p"),
-            nonce: &enc.nonce,
             hashes: item.hashes(),
+            limits: PassphraseOpenLimits::default(),
         })
         .unwrap();
         assert_eq!(

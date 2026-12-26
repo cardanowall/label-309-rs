@@ -16,8 +16,8 @@ use cardanowall::recipient::{
     bech32_encode_no_limit, encode_age_x25519_recipient, encode_age_xwing_recipient,
     parse_age_recipient, ParsedAgeRecipient, RecipientError, RecipientKem,
 };
-use cardanowall::seed_derive::derive_mlkem768x25519_keypair;
-use common::{crypto_core_fixtures, read_fixture_json, sdk_py_fixtures};
+use cardanowall::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
+use common::{crypto_core_fixtures, label309_conformance, read_fixture_json, sdk_py_fixtures};
 use serde_json::Value;
 
 fn vectors(fixture: &Value) -> &Vec<Value> {
@@ -88,6 +88,34 @@ fn recipients_fixture_pins_x25519_and_xwing_round_trips() {
             .unwrap_or_else(|e| panic!("vector {name}: x-wing parse failed: {e}"));
         assert_eq!(parsed_xwing.kem, RecipientKem::MlKem768X25519);
         assert_eq!(parsed_xwing.public_key, xwing.public_key.to_vec());
+    }
+}
+
+/// Both recipient strings of an identity, from its seed alone.
+#[test]
+fn recipients_from_seed_vectors() {
+    let fixture =
+        read_fixture_json(&label309_conformance().join("seed-derive/recipients-from-seed.json"));
+    let vectors = vectors(&fixture);
+    assert!(!vectors.is_empty(), "recipients-from-seed fixture is empty");
+    for vector in vectors {
+        let name = field(vector, "name");
+        let seed: [u8; 32] = hex::decode(field(vector, "seed_hex"))
+            .expect("seed_hex")
+            .try_into()
+            .expect("a 32-byte seed");
+        let classical = derive_x25519_keypair(&seed).expect("x25519 derive");
+        assert_eq!(
+            encode_age_x25519_recipient(&classical.public_key).expect("encode"),
+            field(vector, "age"),
+            "vector {name}: age"
+        );
+        let hybrid = derive_mlkem768x25519_keypair(&seed).expect("x-wing derive");
+        assert_eq!(
+            encode_age_xwing_recipient(&hybrid.public_key).expect("encode"),
+            field(vector, "age1pqc"),
+            "vector {name}: age1pqc"
+        );
     }
 }
 
@@ -170,11 +198,36 @@ fn parse_round_trips_both_kems_on_synthetic_keys() {
     assert_eq!(q.public_key, q_pub);
 }
 
+/// White space around a recipient string is exactly the Unicode `White_Space`
+/// set: a byte order mark or a control character around it, and a space inside
+/// it, are refused.
 #[test]
-fn parse_tolerates_surrounding_whitespace() {
-    let s = encode_age_x25519_recipient(&[1u8; 32]).unwrap();
-    let parsed = parse_age_recipient(&format!("  {s}\n")).unwrap();
-    assert_eq!(parsed.public_key, vec![1u8; 32]);
+fn white_space_around_a_recipient_is_the_unicode_set_and_nothing_else() {
+    let fixture =
+        read_fixture_json(&crypto_core_fixtures().join("seed-derive/seed-white-space.json"));
+    let vectors = fixture["recipient_vectors"]
+        .as_array()
+        .expect("recipient_vectors array");
+    assert!(!vectors.is_empty(), "recipient vectors must not be empty");
+    for vector in vectors {
+        let name = field(vector, "name");
+        let parsed = parse_age_recipient(field(vector, "input"));
+        if vector["expected_rejected"] == true {
+            assert!(parsed.is_err(), "vector {name}: input must be rejected");
+            continue;
+        }
+        let parsed = parsed.unwrap_or_else(|e| panic!("vector {name}: {e}"));
+        let kem = match parsed.kem {
+            RecipientKem::X25519 => "x25519",
+            RecipientKem::MlKem768X25519 => "mlkem768x25519",
+        };
+        assert_eq!(kem, field(vector, "expected_kem"), "vector {name}");
+        assert_eq!(
+            hex::encode(&parsed.public_key),
+            field(vector, "expected_public_key_hex"),
+            "vector {name}"
+        );
+    }
 }
 
 #[test]

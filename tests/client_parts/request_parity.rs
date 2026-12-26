@@ -52,11 +52,11 @@ fn poe_publish_request_matches_fixture() {
     // The key is opaque to the client; derive it from the fixture's own
     // Authorization value so the test pins the verbatim forwarding, not a format.
     let key = bearer_from_fixture(&fixture);
-    let transport = Box::new(MockTransport::single(StubResponse::json(
+    let transport = MockTransport::single(StubResponse::json(
         202,
         publish_success_body(),
-    )));
-    let (client, ptr) = client_with("http://test.example/api/v1",Some(&key), transport);
+    ));
+    let (client, mock) = client_with("http://test.example/api/v1",Some(&key), transport);
 
     // 16 bytes of canonical-CBOR-shaped placeholder: the fixture pins the wire
     // shape, not record contents.
@@ -66,12 +66,11 @@ fn poe_publish_request_matches_fixture() {
         .publish(&PublishInput {
             record,
             quote_id: QUOTE_ID.to_string(),
-            signatures: None,
             idempotency_key: None,
         })
         .unwrap();
 
-    let captured = mock(ptr).first();
+    let captured = mock.first();
     assert_eq!(captured.url, fixture["url"].as_str().unwrap());
     assert_eq!(captured.method, HttpMethod::Post);
     assert_eq!(
@@ -111,12 +110,12 @@ fn records_get_request_matches_fixture() {
         "signer_ed25519": null,
         "metadata_cbor_base64": "oWNmb29jYmFy",
     });
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, record_body)));
-    let (client, ptr) = client_with("http://test.example/api/v1",Some(&key), transport);
+    let transport = MockTransport::single(StubResponse::json(200, record_body));
+    let (client, mock) = client_with("http://test.example/api/v1",Some(&key), transport);
 
     client.records().get(&"a".repeat(64)).unwrap();
 
-    let captured = mock(ptr).first();
+    let captured = mock.first();
     assert_eq!(captured.url, fixture["url"].as_str().unwrap());
     assert_eq!(captured.method, HttpMethod::Get);
     assert_eq!(
@@ -142,12 +141,12 @@ fn records_list_request_emits_json_headers_and_no_body() {
     // The records.list GET carries the same json-headers set records.get emits
     // (content-type + accept + bearer) and never a request body.
     let page = records_list_body(serde_json::json!([]), false, None);
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, page)));
-    let (client, ptr) = client_with("http://test.example/api/v1",Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, page));
+    let (client, mock) = client_with("http://test.example/api/v1",Some(&bearer_key()), transport);
 
     client.records().list(None).unwrap();
 
-    let captured = mock(ptr).first();
+    let captured = mock.first();
     assert_eq!(captured.method, HttpMethod::Get);
     assert_eq!(
         header(&captured, "content-type").as_deref(),
@@ -173,16 +172,16 @@ fn quote_posts_byte_counts_and_parses_opaque_price_lock() {
         "currency": "USD",
         "expires_at": "2026-05-26T12:15:00.000Z",
     });
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, body)));
+    let transport = MockTransport::single(StubResponse::json(200, body));
     // The caller names the gateway; the bearer is forwarded verbatim.
-    let (client, ptr) = client_with("https://gateway.example.com/api/v1",Some(&bearer_key()), transport);
+    let (client, mock) = client_with("https://gateway.example.com/api/v1",Some(&bearer_key()), transport);
 
     let out = client
         .poe()
         .quote(&QuoteInput {
             record_bytes: 256,
             recipient_count: 1,
-            file_bytes_total: 1_048_576,
+            file_sizes: vec![1_048_576],
         })
         .unwrap();
     assert_eq!(out.quote_id, QUOTE_ID);
@@ -190,7 +189,7 @@ fn quote_posts_byte_counts_and_parses_opaque_price_lock() {
     assert_eq!(out.currency, "USD");
     assert_eq!(out.expires_at, "2026-05-26T12:15:00.000Z");
 
-    let captured = mock(ptr).first();
+    let captured = mock.first();
     assert_eq!(captured.url, "https://gateway.example.com/api/v1/poe/quote");
     let sent: serde_json::Value = serde_json::from_str(captured.body.as_json()).unwrap();
     assert_eq!(
@@ -203,41 +202,90 @@ fn quote_posts_byte_counts_and_parses_opaque_price_lock() {
     );
 }
 
+/// Every case of the vector the SDKs share on how a quote request describes
+/// the files a publish stores.
+#[test]
+fn quote_describes_the_files_to_the_gateway() {
+    let document: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/client/quote-request.json")).unwrap();
+    let cases = document["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let file_sizes: Vec<u64> = case["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|run| {
+                let count = usize::try_from(run[1].as_u64().unwrap()).unwrap();
+                vec![run[0].as_u64().unwrap(); count]
+            })
+            .collect();
+        let transport = MockTransport::single(StubResponse::json(
+            200,
+            serde_json::json!({
+                "quote_id": QUOTE_ID,
+                "amount": "180000",
+                "currency": "USD",
+                "expires_at": "2026-05-26T12:15:00.000Z",
+            }),
+        ));
+        let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        client
+            .poe()
+            .quote(&QuoteInput {
+                record_bytes: 300,
+                recipient_count: 2,
+                file_sizes: file_sizes.clone(),
+            })
+            .unwrap();
+
+        let mut expected = serde_json::json!({
+            "record_bytes": 300,
+            "recipient_count": 2,
+            "file_bytes_total": case["file_bytes_total"],
+        });
+        if case["lists_sizes"].as_bool().unwrap() {
+            expected["file_sizes"] = file_sizes.into();
+        }
+        let sent: serde_json::Value =
+            serde_json::from_str(mock.first().body.as_json()).unwrap();
+        assert_eq!(sent, expected, "{}", case["name"]);
+    }
+}
+
 #[test]
 fn publish_hex_encodes_record_and_reports_dedup_hit_from_status() {
     // 202 → fresh (dedup_hit false).
-    let transport = Box::new(MockTransport::single(StubResponse::json(
+    let transport = MockTransport::single(StubResponse::json(
         202,
         publish_success_body(),
-    )));
-    let (client, ptr) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
+    ));
+    let (client, mock) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     let out = client
         .poe()
         .publish(&PublishInput {
             record: vec![0xaa, 0xbb],
             quote_id: QUOTE_ID.to_string(),
-            signatures: None,
             idempotency_key: None,
         })
         .unwrap();
     assert!(!out.dedup_hit);
     let sent: serde_json::Value =
-        serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
+        serde_json::from_str(mock.first().body.as_json()).unwrap();
     assert_eq!(sent["record"], "aabb");
     assert_eq!(sent["quote_id"], QUOTE_ID);
 
     // 200 → dedup hit.
-    let transport = Box::new(MockTransport::single(StubResponse::json(
+    let transport = MockTransport::single(StubResponse::json(
         200,
         publish_success_body(),
-    )));
+    ));
     let (client, _) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     let out = client
         .poe()
         .publish(&PublishInput {
             record: vec![0xaa],
             quote_id: QUOTE_ID.to_string(),
-            signatures: None,
             idempotency_key: None,
         })
         .unwrap();
@@ -245,31 +293,28 @@ fn publish_hex_encodes_record_and_reports_dedup_hit_from_status() {
 }
 
 #[test]
-fn publish_threads_idempotency_key_and_signatures() {
-    let transport = Box::new(MockTransport::single(StubResponse::json(
+fn publish_sends_the_record_the_quote_and_the_callers_idempotency_key() {
+    let transport = MockTransport::single(StubResponse::json(
         202,
         publish_success_body(),
-    )));
-    let (client, ptr) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
+    ));
+    let (client, mock) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     client
         .poe()
         .publish(&PublishInput {
             record: vec![0xaa],
             quote_id: QUOTE_ID.to_string(),
-            signatures: Some(vec![RecordSignature {
-                cose_sign1: "beef".to_string(),
-                cose_key: Some("cafe".to_string()),
-            }]),
             idempotency_key: Some("idem-p-1".to_string()),
         })
         .unwrap();
-    let captured = mock(ptr).first();
+    let captured = mock.first();
     assert_eq!(header(&captured, "idempotency-key").as_deref(), Some("idem-p-1"));
+    // Signatures travel inside the record bytes; the request has no member
+    // for them.
     let sent: serde_json::Value = serde_json::from_str(captured.body.as_json()).unwrap();
-    assert_eq!(
-        sent["signatures"],
-        serde_json::json!([{ "cose_sign1": "beef", "cose_key": "cafe" }])
-    );
+    let mut members: Vec<&str> = sent.as_object().unwrap().keys().map(String::as_str).collect();
+    members.sort_unstable();
+    assert_eq!(members, ["quote_id", "record"]);
 }
 
 #[test]
@@ -277,8 +322,8 @@ fn uploads_builds_multipart_with_target_and_indexed_files() {
     let body = serde_json::json!({
         "uploads": [{ "idx": 0, "ok": true, "uri": format!("ar://{}", "A".repeat(43)), "sha256": "00".repeat(32), "bytes": 1 }],
     });
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, body)));
-    let (client, ptr) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, body));
+    let (client, mock) = client_with("http://test/api/v1",Some(&bearer_key()), transport);
     let out = client
         .poe()
         .uploads(&UploadsInput {
@@ -289,7 +334,7 @@ fn uploads_builds_multipart_with_target_and_indexed_files() {
         .unwrap();
     assert_eq!(out.uploads.len(), 1);
 
-    let captured = mock(ptr).first();
+    let captured = mock.first();
     assert_eq!(captured.url, "http://test/api/v1/poe/uploads");
     assert_eq!(header(&captured, "idempotency-key").as_deref(), Some("idem-u-1"));
     // Multipart never carries an explicit content-type header (the transport

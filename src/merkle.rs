@@ -29,7 +29,7 @@
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-use crate::cbor::{decode_canonical_cbor, encode_canonical_cbor, CborValue};
+use crate::cbor::{decode_canonical_cbor_within, encode_canonical_cbor, CborValue};
 use crate::hash::sha256;
 
 /// On-wire algorithm identifier for the RFC 9162 §2.1.1 SHA-256 Merkle tree.
@@ -441,8 +441,9 @@ pub fn encode_leaves_list(
 /// Decode and validate a canonical-CBOR leaves-list.
 ///
 /// The payload MUST be a CBOR map carrying a registered `format`, a string
-/// `tree_alg`, a 32-byte `root`, a non-empty array of 32-byte `leaves`, and a
-/// `leaf_count` equal to the number of leaves. As defence-in-depth the Merkle
+/// `tree_alg`, a 32-byte `root`, a non-empty array of 32-byte `leaves`, a
+/// `leaf_count` equal to the number of leaves, optionally a string `leaf_alg`, and
+/// no other key. As defence-in-depth the Merkle
 /// root is recomputed from the decoded leaves and compared (constant time)
 /// against the declared `root`.
 ///
@@ -457,7 +458,10 @@ pub fn encode_leaves_list(
 /// - [`RootMismatch`](MerkleLeavesListErrorCode::RootMismatch) — the recomputed
 ///   root does not match the declared `root`.
 pub fn decode_leaves_list(bytes: &[u8]) -> Result<DecodedLeavesList, MerkleLeavesListError> {
-    let decoded = decode_canonical_cbor(bytes).map_err(|e| {
+    // The document comes from a gateway, and one of nothing but one-byte items
+    // would take gigabytes once decoded.
+    let max_items = ITEMS_BESIDE_LEAVES + bytes.len() / ENCODED_LEAF_LENGTH;
+    let decoded = decode_canonical_cbor_within(bytes, max_items).map_err(|e| {
         MerkleLeavesListError::new(
             MerkleLeavesListErrorCode::Malformed,
             format!("CBOR decode failed: {e}"),
@@ -474,6 +478,8 @@ pub fn decode_leaves_list(bytes: &[u8]) -> Result<DecodedLeavesList, MerkleLeave
         }
     };
 
+    // The format comes first: under a format this reader does not implement, no
+    // other rule of this one applies.
     let format = match map_get(pairs, "format") {
         Some(CborValue::Text(s)) => s.clone(),
         _ => {
@@ -487,6 +493,15 @@ pub fn decode_leaves_list(bytes: &[u8]) -> Result<DecodedLeavesList, MerkleLeave
         return Err(MerkleLeavesListError::new(
             MerkleLeavesListErrorCode::FormatUnsupported,
             format!("unsupported leaves-list format: {format:?}"),
+        ));
+    }
+
+    // The document is a closed map: these keys and no others.
+    let known = |key: &CborValue| matches!(key, CborValue::Text(key) if LEAVES_LIST_KEYS.contains(&key.as_str()));
+    if let Some((key, _)) = pairs.iter().find(|(key, _)| !known(key)) {
+        return Err(MerkleLeavesListError::new(
+            MerkleLeavesListErrorCode::Malformed,
+            format!("unknown leaves-list key {key:?}"),
         ));
     }
 
@@ -547,11 +562,11 @@ pub fn decode_leaves_list(bytes: &[u8]) -> Result<DecodedLeavesList, MerkleLeave
     }
 
     let leaf_count = match map_get(pairs, "leaf_count") {
-        Some(CborValue::Unsigned(n)) => *n,
+        Some(CborValue::Unsigned(n @ 1..=MAX_LEAF_COUNT)) => *n,
         _ => {
             return Err(MerkleLeavesListError::new(
                 MerkleLeavesListErrorCode::Malformed,
-                "`leaf_count` must be a non-negative integer",
+                format!("`leaf_count` must be an integer in 1..={MAX_LEAF_COUNT}"),
             ));
         }
     };
@@ -595,6 +610,25 @@ pub fn decode_leaves_list(bytes: &[u8]) -> Result<DecodedLeavesList, MerkleLeave
         leaf_alg,
     })
 }
+
+/// The keys of a leaves-list document.
+const LEAVES_LIST_KEYS: [&str; 6] = [
+    "format",
+    "tree_alg",
+    "root",
+    "leaves",
+    "leaf_count",
+    "leaf_alg",
+];
+
+/// What one leaf takes in the document: a two-byte head and the digest.
+const ENCODED_LEAF_LENGTH: usize = 34;
+
+/// The items a document may hold beside its leaves; the keys and fields are 13.
+const ITEMS_BESIDE_LEAVES: usize = 65_536;
+
+/// The largest `leaf_count` the format can state.
+const MAX_LEAF_COUNT: u64 = u32::MAX as u64;
 
 /// Look up a text-keyed entry in a decoded CBOR map.
 fn map_get<'a>(pairs: &'a [(CborValue, CborValue)], key: &str) -> Option<&'a CborValue> {

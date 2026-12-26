@@ -20,8 +20,8 @@ use cardanowall::client::{
 };
 use cardanowall::cose::{build_label309_sig_structure, encode_cose_sign1, CoseHeader};
 use cardanowall::poe_standard::{
-    encode_record_body_for_signing, EncScheme1, EncryptionEnvelope, ItemEntry, MerkleCommit,
-    PoeRecord, Slot,
+    encode_record_body_for_signing, EncScheme1, EncodeRecordOptions, EncryptionEnvelope, ErrorCode,
+    ItemEntry, MerkleCommit, PoeRecord, Slot,
 };
 use cardanowall::verifier::{verify_record_signatures, CardanoNetwork};
 
@@ -212,7 +212,7 @@ fn record_from_vector(vector: &serde_json::Value) -> Option<PoeRecord> {
     // The reconstruction must be faithful: its signing body equals the fixture
     // body byte for byte.
     assert_eq!(
-        encode_record_body_for_signing(&record).unwrap(),
+        encode_record_body_for_signing(&record, &EncodeRecordOptions::default()).unwrap(),
         body,
         "reconstructed record re-encodes to the fixture body"
     );
@@ -264,7 +264,7 @@ fn cose_layer_replays_every_vector_from_raw_body_bytes() {
         let protected_bytes = protected.encode_protected().unwrap();
         assert_eq!(protected_bytes.len(), 38, "{name}: 38-byte path-1 header");
 
-        let sig_structure = build_label309_sig_structure(&protected_bytes, &body);
+        let sig_structure = build_label309_sig_structure(&protected_bytes, &body, false);
         assert_eq!(
             hex::encode(&sig_structure),
             vector["expected_sig_structure_hex"].as_str().unwrap(),
@@ -292,7 +292,7 @@ fn cose_layer_replays_every_vector_from_raw_body_bytes() {
 #[test]
 fn build_to_sign_emits_prefix_then_record_body() {
     for (vector, record) in representable_vectors() {
-        let to_sign = build_to_sign(&record).unwrap();
+        let to_sign = build_to_sign(&record, &EncodeRecordOptions::default()).unwrap();
         let expected = format!(
             "{DOMAIN_PREFIX_HEX}{}",
             vector["record_body_cbor_hex"].as_str().unwrap()
@@ -306,7 +306,7 @@ fn build_to_sign_emits_prefix_then_record_body() {
 fn prepare_sig_structure_is_byte_pinned() {
     for (vector, record) in representable_vectors() {
         let pubkey = hexs(&vector, "signer_public_key_hex");
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared = prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         assert_eq!(
             hex::encode(&prepared.sig_structure_bytes),
             vector["expected_sig_structure_hex"].as_str().unwrap()
@@ -331,10 +331,10 @@ fn assemble_cose_sign1_is_byte_pinned() {
     for (vector, record) in representable_vectors() {
         let pubkey = hexs(&vector, "signer_public_key_hex");
         let seed: [u8; 32] = hexs(&vector, "signer_secret_key_hex").try_into().unwrap();
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared = prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         let sig = signing.sign(&prepared.sig_structure_bytes).to_bytes();
-        let assembled = assemble_cose_sign1(&record, &pubkey, &sig).unwrap();
+        let assembled = assemble_cose_sign1(&record, &pubkey, &sig, &EncodeRecordOptions::default()).unwrap();
         assert_eq!(
             hex::encode(&assembled.cose_sign1_bytes),
             vector["expected_cose_sign1_hex"].as_str().unwrap()
@@ -350,10 +350,10 @@ fn assembled_signature_round_trips_through_the_verifier() {
     for (vector, record) in representable_vectors() {
         let pubkey = hexs(&vector, "signer_public_key_hex");
         let seed: [u8; 32] = hexs(&vector, "signer_secret_key_hex").try_into().unwrap();
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared = prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         let sig = signing.sign(&prepared.sig_structure_bytes).to_bytes();
-        let assembled = assemble_cose_sign1(&record, &pubkey, &sig).unwrap();
+        let assembled = assemble_cose_sign1(&record, &pubkey, &sig, &EncodeRecordOptions::default()).unwrap();
 
         let mut completed = record.clone();
         completed.sigs = Some(vec![assembled.sig_entry]);
@@ -382,14 +382,14 @@ fn hashed_mode_substitutes_blake2b224_and_round_trips() {
         let pubkey = hexs(&vector, "signer_public_key_hex");
         let seed: [u8; 32] = hexs(&vector, "signer_secret_key_hex").try_into().unwrap();
 
-        let to_sign = build_to_sign(&record).unwrap();
+        let to_sign = build_to_sign(&record, &EncodeRecordOptions::default()).unwrap();
         let expected_hash: [u8; 28] = Blake2b::<U28>::digest(&to_sign).into();
-        let prepared = prepare_sig_structure_hashed(&record, &pubkey).unwrap();
+        let prepared = prepare_sig_structure_hashed(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         assert_eq!(prepared.to_sign_hash_bytes, expected_hash.to_vec());
         assert_eq!(prepared.to_sign_hash_bytes.len(), 28);
 
         // The non-hashed and hashed protected headers are byte-identical.
-        let non_hashed = prepare_sig_structure(&record, &pubkey).unwrap();
+        let non_hashed = prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         assert_eq!(
             prepared.protected_header_bytes,
             non_hashed.protected_header_bytes
@@ -406,7 +406,7 @@ fn hashed_mode_substitutes_blake2b224_and_round_trips() {
             vector["expected_signature_hex"].as_str().unwrap()
         );
 
-        let assembled = assemble_cose_sign1_hashed(&record, &pubkey, &sig_hashed).unwrap();
+        let assembled = assemble_cose_sign1_hashed(&record, &pubkey, &sig_hashed, &EncodeRecordOptions::default()).unwrap();
         let mut completed = record.clone();
         completed.sigs = Some(vec![assembled.sig_entry]);
         let checks = verify_record_signatures(&completed, CardanoNetwork::Mainnet);
@@ -419,28 +419,63 @@ fn hashed_mode_substitutes_blake2b224_and_round_trips() {
 }
 
 #[test]
+fn a_signature_that_does_not_verify_is_refused_at_assembly() {
+    // A device that signs with another key, or signs other bytes, must not
+    // get its output into a record: once published, the record would be paid
+    // for and permanently report an invalid signature.
+    use ed25519_dalek::Signer as _;
+    let (vector, record) = representable_vectors().remove(0);
+    let pubkey = hexs(&vector, "signer_public_key_hex");
+    let seed: [u8; 32] = hexs(&vector, "signer_secret_key_hex").try_into().unwrap();
+    let right_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]);
+
+    let prepared = prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
+    let by_another_key = other_key.sign(&prepared.sig_structure_bytes).to_bytes();
+    let over_other_bytes = right_key.sign(b"not the signing bytes").to_bytes();
+    for wrong in [by_another_key, over_other_bytes] {
+        assert_eq!(
+            assemble_cose_sign1(&record, &pubkey, &wrong, &EncodeRecordOptions::default()).unwrap_err(),
+            OffHostSignError::SignatureInvalid
+        );
+    }
+
+    // The hashed mode signs other bytes than the plain mode, so a signature
+    // made for one does not pass for the other.
+    let hashed = prepare_sig_structure_hashed(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
+    let for_plain_mode = right_key.sign(&prepared.sig_structure_bytes).to_bytes();
+    assert_eq!(
+        assemble_cose_sign1_hashed(&record, &pubkey, &for_plain_mode, &EncodeRecordOptions::default()).unwrap_err(),
+        OffHostSignError::SignatureInvalid
+    );
+    let for_hashed_mode = right_key.sign(&hashed.sig_structure_bytes).to_bytes();
+    assert!(assemble_cose_sign1_hashed(&record, &pubkey, &for_hashed_mode, &EncodeRecordOptions::default()).is_ok());
+    assert_eq!(OffHostSignError::SignatureInvalid.code(), "SIGNATURE_INVALID");
+}
+
+#[test]
 fn invalid_pubkey_and_signature_lengths_are_rejected() {
     let (_, record) = representable_vectors().remove(0);
     let pubkey = vec![0x11u8; 32];
 
     assert_eq!(
-        prepare_sig_structure(&record, &[0u8; 31]).unwrap_err(),
+        prepare_sig_structure(&record, &[0u8; 31], &EncodeRecordOptions::default()).unwrap_err(),
         OffHostSignError::InvalidPubkeyLength
     );
     assert_eq!(
-        assemble_cose_sign1(&record, &[0u8; 31], &[0u8; 64]).unwrap_err(),
+        assemble_cose_sign1(&record, &[0u8; 31], &[0u8; 64], &EncodeRecordOptions::default()).unwrap_err(),
         OffHostSignError::InvalidPubkeyLength
     );
     assert_eq!(
-        assemble_cose_sign1(&record, &pubkey, &[0u8; 63]).unwrap_err(),
+        assemble_cose_sign1(&record, &pubkey, &[0u8; 63], &EncodeRecordOptions::default()).unwrap_err(),
         OffHostSignError::InvalidSignatureLength
     );
     assert_eq!(
-        prepare_sig_structure_hashed(&record, &[0u8; 31]).unwrap_err(),
+        prepare_sig_structure_hashed(&record, &[0u8; 31], &EncodeRecordOptions::default()).unwrap_err(),
         OffHostSignError::InvalidPubkeyLength
     );
     assert_eq!(
-        assemble_cose_sign1_hashed(&record, &pubkey, &[0u8; 63]).unwrap_err(),
+        assemble_cose_sign1_hashed(&record, &pubkey, &[0u8; 63], &EncodeRecordOptions::default()).unwrap_err(),
         OffHostSignError::InvalidSignatureLength
     );
     // The discriminator code surface.
@@ -452,4 +487,64 @@ fn invalid_pubkey_and_signature_lengths_are_rejected() {
         OffHostSignError::InvalidSignatureLength.code(),
         "INVALID_SIGNATURE_LENGTH"
     );
+}
+
+/// A record that names a critical extension is signed only by a signer that
+/// declares the extension: any other would produce a signature over a record
+/// its own verifier refuses.
+#[test]
+fn a_record_with_a_critical_extension_is_signed_only_by_a_signer_that_names_it() {
+    use ed25519_dalek::Signer as _;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
+    let pubkey = signing.verifying_key().to_bytes();
+    let record = PoeRecord {
+        v: 1,
+        items: Some(vec![ItemEntry {
+            hashes: vec![("sha2-256".to_string(), vec![0x11; 32])],
+            uris: None,
+            enc: None,
+        }]),
+        crit: Some(vec!["x-note".to_string()]),
+        extensions: vec![(
+            "x-note".to_string(),
+            CborValue::Text("read me first".to_string()),
+        )],
+        ..PoeRecord::default()
+    };
+    let naming = |name: &str| EncodeRecordOptions {
+        supported_critical_extensions: [name.to_string()].into(),
+    };
+
+    // Not signed by a signer that does not name the extension, in either mode.
+    let refused = |error: OffHostSignError| {
+        let OffHostSignError::InvalidRecord(invalid) = error else {
+            panic!("expected an invalid record, got {error:?}");
+        };
+        let codes: Vec<ErrorCode> = invalid.issues.iter().map(|issue| issue.code).collect();
+        assert_eq!(codes, [ErrorCode::ExtensionUnsupportedCritical]);
+    };
+    let signature = [0u8; 64];
+    for options in [EncodeRecordOptions::default(), naming("x-other")] {
+        refused(prepare_sig_structure(&record, &pubkey, &options).unwrap_err());
+        refused(prepare_sig_structure_hashed(&record, &pubkey, &options).unwrap_err());
+        refused(assemble_cose_sign1(&record, &pubkey, &signature, &options).unwrap_err());
+        refused(assemble_cose_sign1_hashed(&record, &pubkey, &signature, &options).unwrap_err());
+    }
+
+    // Signed by a signer that names it, and the signature verifies.
+    let options = naming("x-note");
+    let plain = prepare_sig_structure(&record, &pubkey, &options).unwrap();
+    let plain_signature = signing.sign(&plain.sig_structure_bytes).to_bytes();
+    let hashed = prepare_sig_structure_hashed(&record, &pubkey, &options).unwrap();
+    let hashed_signature = signing.sign(&hashed.sig_structure_bytes).to_bytes();
+    for assembled in [
+        assemble_cose_sign1(&record, &pubkey, &plain_signature, &options).unwrap(),
+        assemble_cose_sign1_hashed(&record, &pubkey, &hashed_signature, &options).unwrap(),
+    ] {
+        let mut signed = record.clone();
+        signed.sigs = Some(vec![assembled.sig_entry]);
+        let checks = verify_record_signatures(&signed, CardanoNetwork::Mainnet);
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].valid);
+    }
 }

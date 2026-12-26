@@ -8,18 +8,56 @@
 //! - `GET  /records/{tx_hash}` → [`get`](RecordsNamespace::get)
 //!
 //! Auth is optional — chain data is public. When an API key is configured it is
-//! forwarded as `Authorization: Bearer …` so owner-only fields (currently
-//! `account_id`) surface for the caller's own rows, and so the `sealed` list
-//! filter can resolve records addressed to the caller.
+//! forwarded as `Authorization: Bearer …` so the caller's own rows carry their
+//! owner-only fields (currently `account_id`) and include the records it has
+//! published that are not on chain yet.
+//!
+//! The feed is blind to recipients: the `sealed` filter selects sealed records
+//! as such, never "records addressed to the caller". A reader finds its own by
+//! trying to open each sealed record with its key.
 
-use crate::client::http::{decode, json_headers, send, ClientError, NamespaceConfig};
-use crate::client::transport::RequestBody;
+use crate::client::http::{encode_path_segment, ClientError, NamespaceConfig};
 use crate::client::types::{
     RecordResource, RecordsCountInput, RecordsCountResponse, RecordsListInput, RecordsListResponse,
 };
-use crate::verifier::fetch::HttpMethod;
+
+const RECORDS_ENDPOINT: &str = "/records";
+const RECORDS_COUNT_ENDPOINT: &str = "/records/count";
+
+/// The filters the list and the count share, borrowed from either input.
+struct RecordFilters<'a> {
+    signer: Option<&'a str>,
+    scheme: Option<u8>,
+    sealed: Option<bool>,
+    from_block: Option<u64>,
+    to_block: Option<u64>,
+    from_time: Option<&'a str>,
+    to_time: Option<&'a str>,
+}
+
+impl RecordFilters<'_> {
+    /// Append the set filters to a query, in one fixed order.
+    fn append_to(&self, query: &mut Vec<(String, String)>) {
+        let mut push = |name: &str, value: Option<String>| {
+            if let Some(value) = value {
+                query.push((name.to_string(), value));
+            }
+        };
+        push("signer", self.signer.map(str::to_string));
+        push("scheme", self.scheme.map(|scheme| scheme.to_string()));
+        push(
+            "sealed",
+            (self.sealed == Some(true)).then(|| "true".to_string()),
+        );
+        push("from_block", self.from_block.map(|block| block.to_string()));
+        push("to_block", self.to_block.map(|block| block.to_string()));
+        push("from_time", self.from_time.map(str::to_string));
+        push("to_time", self.to_time.map(str::to_string));
+    }
+}
 
 /// The `client.records.*` namespace.
+#[derive(Debug)]
 pub struct RecordsNamespace<'t> {
     config: NamespaceConfig<'t>,
 }
@@ -35,45 +73,43 @@ impl<'t> RecordsNamespace<'t> {
     /// entries are the same [`RecordResource`] projection [`get`](Self::get)
     /// returns.
     ///
-    /// Pass `RecordsListInput { sealed: Some(true), .. }` to restrict the page
-    /// to sealed records addressed to the authenticated caller (the gateway
-    /// resolves the recipient from the bearer identity); omit it to list every
-    /// record the caller may read. Page with `cursor = previous.next_cursor`
-    /// until `has_more` is `false`.
+    /// Every filter of [`RecordsListInput`] narrows the page; with none set the
+    /// page lists every record the caller may read. `sealed: Some(true)`
+    /// selects sealed records, whoever they are addressed to. Page with
+    /// `cursor = previous.next_cursor` until `has_more` is `false`.
+    ///
+    /// A row the caller published that has no transaction yet carries
+    /// `tx_hash: None` and its `id`.
     ///
     /// # Errors
     ///
-    /// Returns a typed [`ClientError`] on any non-2xx response.
+    /// Returns a typed [`ClientError`] on any non-2xx response, and
+    /// [`ClientError::Malformed`] on a 2xx without a usable page.
     pub fn list(
         &self,
         input: Option<&RecordsListInput>,
     ) -> Result<RecordsListResponse, ClientError> {
         let mut query: Vec<(String, String)> = Vec::new();
         if let Some(input) = input {
-            if input.sealed == Some(true) {
-                query.push(("sealed".to_string(), "true".to_string()));
-            }
             if let Some(limit) = input.limit {
                 query.push(("limit".to_string(), limit.to_string()));
             }
             if let Some(cursor) = &input.cursor {
                 query.push(("cursor".to_string(), cursor.clone()));
             }
+            RecordFilters {
+                signer: input.signer.as_deref(),
+                scheme: input.scheme,
+                sealed: input.sealed,
+                from_block: input.from_block,
+                to_block: input.to_block,
+                from_time: input.from_time.as_deref(),
+                to_time: input.to_time.as_deref(),
+            }
+            .append_to(&mut query);
         }
-        let url = if query.is_empty() {
-            format!("{}/records", self.config.base_url)
-        } else {
-            format!("{}/records?{}", self.config.base_url, encode_query(&query))
-        };
-        let headers = json_headers(self.config.api_key.as_deref(), None);
-        let response = send(
-            self.config.transport,
-            &url,
-            HttpMethod::Get,
-            &headers,
-            &RequestBody::None,
-        )?;
-        let mut page: RecordsListResponse = decode(&response.body)?;
+        let mut page: RecordsListResponse =
+            self.config.get(RECORDS_ENDPOINT, &encode_query(&query))?;
         if page.tip_block_height.is_none() {
             page.tip_block_height = derive_tip_block_height(&page.data);
         }
@@ -92,41 +128,21 @@ impl<'t> RecordsNamespace<'t> {
     ///
     /// Returns a typed [`ClientError`] on any non-2xx response — notably a 422
     /// `validation-failed` if `signer` is absent or not 64 lowercase-hex
-    /// characters.
+    /// characters — and [`ClientError::Malformed`] on a 2xx without a count.
     pub fn count(&self, input: &RecordsCountInput) -> Result<RecordsCountResponse, ClientError> {
-        let mut query: Vec<(String, String)> = vec![("signer".to_string(), input.signer.clone())];
-        if let Some(scheme) = input.scheme {
-            query.push(("scheme".to_string(), scheme.to_string()));
+        let mut query: Vec<(String, String)> = Vec::new();
+        RecordFilters {
+            signer: Some(&input.signer),
+            scheme: input.scheme,
+            sealed: input.sealed,
+            from_block: input.from_block,
+            to_block: input.to_block,
+            from_time: input.from_time.as_deref(),
+            to_time: input.to_time.as_deref(),
         }
-        if input.sealed == Some(true) {
-            query.push(("sealed".to_string(), "true".to_string()));
-        }
-        if let Some(from_block) = input.from_block {
-            query.push(("from_block".to_string(), from_block.to_string()));
-        }
-        if let Some(to_block) = input.to_block {
-            query.push(("to_block".to_string(), to_block.to_string()));
-        }
-        if let Some(from_time) = &input.from_time {
-            query.push(("from_time".to_string(), from_time.clone()));
-        }
-        if let Some(to_time) = &input.to_time {
-            query.push(("to_time".to_string(), to_time.clone()));
-        }
-        let url = format!(
-            "{}/records/count?{}",
-            self.config.base_url,
-            encode_query(&query)
-        );
-        let headers = json_headers(self.config.api_key.as_deref(), None);
-        let response = send(
-            self.config.transport,
-            &url,
-            HttpMethod::Get,
-            &headers,
-            &RequestBody::None,
-        )?;
-        decode(&response.body)
+        .append_to(&mut query);
+        self.config
+            .get(RECORDS_COUNT_ENDPOINT, &encode_query(&query))
     }
 
     /// Fetch a record by Cardano transaction hash.
@@ -137,23 +153,8 @@ impl<'t> RecordsNamespace<'t> {
     /// for tx hashes the indexer has not seen (or un-anchored rows the caller
     /// does not own), and other typed errors on any non-2xx response.
     pub fn get(&self, tx_hash: &str) -> Result<RecordResource, ClientError> {
-        let url = format!(
-            "{}/records/{}",
-            self.config.base_url,
-            encode_path_segment(tx_hash)
-        );
-        // The records namespace emits `content-type: application/json` on the GET
-        // (matching the reference), unlike the inbox namespace which sends only
-        // accept + bearer. `json_headers` produces content-type + accept + bearer.
-        let headers = json_headers(self.config.api_key.as_deref(), None);
-        let response = send(
-            self.config.transport,
-            &url,
-            HttpMethod::Get,
-            &headers,
-            &RequestBody::None,
-        )?;
-        decode(&response.body)
+        let endpoint = format!("{RECORDS_ENDPOINT}/{}", encode_path_segment(tx_hash));
+        self.config.get(&endpoint, "")
     }
 }
 
@@ -208,29 +209,6 @@ fn encode_query_component(value: &str) -> String {
                 out.push('%');
                 out.push_str(&format!("{b:02X}"));
             }
-        }
-    }
-    out
-}
-
-/// Percent-encode a path segment the way the reference's `encodeURIComponent`
-/// does for the characters that occur in a tx hash (hex). Hex digits never
-/// require escaping, but a defensive encoder keeps a non-hex caller safe.
-/// Shared with the PoE event stream, whose URL embeds a caller-supplied record
-/// id the same way.
-pub(crate) fn encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
         }
     }
     out

@@ -12,14 +12,20 @@
 //!
 //! Three caller forms, with exactly one selection:
 //!
-//! - **single-priv** ([`UnwrapKeys::Single`]) — the standalone-verifier path;
-//!   runs the trial-decrypt loop over the slots once.
-//! - **multi-priv** ([`UnwrapKeys::Multi`]) — a rotated identity holding
-//!   `[current, …archived]`. The outer loop iterates private keys (newest
-//!   first, the caller's ordering); the inner loop iterates slots.
-//! - **bundle** ([`UnwrapKeys::Bundle`]) — the whole identity key bundle
-//!   (both KEMs' secret lists). The dispatch selects the correct list from the
-//!   envelope's `kem`, then runs the identical multi-priv loop.
+//! - **single-priv** ([`RecipientSecretKeys::Single`]): the
+//!   standalone-verifier path; runs the trial-decrypt loop over the slots once.
+//! - **multi-priv** ([`RecipientSecretKeys::Multi`]): a rotated identity
+//!   holding `[current, …archived]`. The outer loop iterates private keys
+//!   (newest first, the caller's ordering); the inner loop iterates slots.
+//! - **bundle** ([`RecipientSecretKeys::Bundle`]): the whole identity key
+//!   bundle (both KEMs' secret lists). The dispatch selects the correct list
+//!   from the envelope's `kem`, then runs the identical multi-priv loop.
+//!
+//! Everything a caller can fix is refused before any key is touched, in one
+//! pinned order shared by the buffered unwrap, the trial-decrypt and the
+//! streaming unwrap: the shape of the call, the item's `hashes`, the envelope,
+//! then the secret keys. What depends on keys or content is a
+//! [`SealedOpenFailureReason`], never an error.
 //!
 //! Within one private key's pass the loop enters **every** slot regardless of
 //! where a match lands, and the accepted CEK is selected with constant-time
@@ -42,7 +48,9 @@ use zeroize::Zeroize;
 use crate::kdf::hkdf_sha256;
 
 use super::aead::chacha20_poly1305_decrypt;
-use super::errors::{EciesSealedPoeError, EciesSealedPoeErrorCode};
+use super::content_hashes::content_matches_hashes;
+use super::envelope_size::sealed_envelope_encoded_length;
+use super::errors::{EciesSealedPoeError, EciesSealedPoeErrorCode, SealedOpenFailureReason};
 use super::kem::{
     mlkem768x25519_decapsulate, mlkem768x25519_public_key_from_seed, x25519_ecdh_unvalidated,
     x25519_public_key, MLKEM768X25519_ENC_LENGTH,
@@ -63,40 +71,11 @@ use super::wrap::{
 
 const ZERO_NONCE_12: [u8; 12] = [0u8; 12];
 const X25519_SECRET_KEY_LENGTH: usize = 32;
+const X25519_PUBLIC_KEY_LENGTH: usize = 32;
 const NONCE_LENGTH: usize = 24;
 const WRAP_LENGTH: usize = 48;
 const SLOTS_MAC_LENGTH: usize = 32;
 const CEK_LENGTH: usize = 32;
-
-/// Why a sealed-PoE unwrap did not recover the plaintext.
-///
-/// Internal diagnostics for a trusted local caller. An untrusted caller MUST
-/// receive one generic failure shape that does not distinguish these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnwrapFailureReason {
-    /// No slot was accepted for any supplied private key and no slot even
-    /// wrap-opened — the recipient is not addressed by this envelope.
-    WrongRecipientKey,
-    /// A slot wrap-opened but no accepted candidate emerged (its CEK did not
-    /// reproduce `slots_mac`), or two accepted slots recovered different CEKs:
-    /// the authenticated envelope header fails its integrity check.
-    TamperedHeader,
-    /// A CEK was accepted, but the STREAM content open failed: the off-chain
-    /// ciphertext was tampered with.
-    TamperedCiphertext,
-}
-
-impl UnwrapFailureReason {
-    /// The stable wire string for this reason.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            UnwrapFailureReason::WrongRecipientKey => "WRONG_RECIPIENT_KEY",
-            UnwrapFailureReason::TamperedHeader => "TAMPERED_HEADER",
-            UnwrapFailureReason::TamperedCiphertext => "TAMPERED_CIPHERTEXT",
-        }
-    }
-}
 
 /// The outcome of [`ecies_sealed_poe_unwrap`].
 #[derive(Clone, PartialEq, Eq)]
@@ -109,7 +88,7 @@ pub enum UnwrapResult {
     /// No plaintext was recovered; `reason` says why.
     NotMatched {
         /// The failure reason.
-        reason: UnwrapFailureReason,
+        reason: SealedOpenFailureReason,
     },
 }
 
@@ -184,12 +163,16 @@ impl std::fmt::Debug for RecipientKeyBundle {
     }
 }
 
-/// The recipient-key selection for an unwrap.
+/// The recipient-key selection for an unwrap, a trial-decrypt or a streaming
+/// unwrap.
 ///
 /// Exactly one of the three forms is supplied. The bundle form resolves to a
 /// flat list by dispatching on the envelope's `kem`; from there the loop is
-/// identical to the multi-priv form.
-pub enum UnwrapKeys<'a> {
+/// identical to the multi-priv form. An empty flat list is a mistake of the
+/// caller (`INVALID_RECIPIENT_KEY`); an empty list inside a bundle is not: the
+/// holder simply has no key of that KEM, and the item does not open.
+#[derive(Clone, Copy)]
+pub enum RecipientSecretKeys<'a> {
     /// A single recipient secret key.
     Single(&'a [u8]),
     /// A flat, KEM-pre-selected list of secret keys (newest first).
@@ -200,11 +183,11 @@ pub enum UnwrapKeys<'a> {
 
 /// Test-only instrumentation for the constant-time-across-slots invariants.
 ///
-/// `inner.count` tracks the inner-loop iterations entered for the current
-/// private key; in the multi-priv path it is reset at the start of each outer
-/// iteration and, after that key's inner loop completes, appended to
-/// `inner.per_priv_counts`. `outer.count` is bumped to `k + 1` at the start of
-/// each outer iteration. Production callers never construct one.
+/// `inner.count` tracks the slots entered for the current secret key; it is
+/// reset when the scan moves to the next key and, after that key's slots are
+/// done, appended to `inner.per_priv_counts`. `outer.count` is bumped to
+/// `k + 1` when the scan starts on key `k`. Production callers never
+/// construct one.
 #[derive(Debug, Default, Clone)]
 pub struct UnwrapProbe {
     /// Per-private-key inner-loop accounting.
@@ -272,15 +255,13 @@ fn select_bundle_secrets<'a>(
     }
 }
 
-/// Validate every wire length BEFORE any KEM/AEAD primitive runs, so a
-/// malformed record cannot probe per-slot failure ordering (a partitioning
-/// oracle). Shared by the unwrap and trial-decrypt paths to guarantee
-/// byte-identical pre-trial behaviour.
-fn assert_envelope_structure(
-    envelope: &SealedEnvelope,
-    multi_priv_keys: Option<&[Vec<u8>]>,
-    single_priv_key: Option<&[u8]>,
-) -> Result<(), EciesSealedPoeError> {
+/// Validate every identifier and every wire length BEFORE any KEM/AEAD
+/// primitive runs, so a malformed record cannot probe per-slot failure
+/// ordering (a partitioning oracle). The order is pinned by the shared vectors
+/// (an envelope with two faults reports the earlier one, in every
+/// implementation): scheme, aead, kem, nonce, slots present, slot count, total
+/// size, per-slot lengths, duplicate KEM material, slots_mac.
+fn assert_envelope_structure(envelope: &SealedEnvelope) -> Result<(), EciesSealedPoeError> {
     if envelope.scheme != 1 {
         return Err(EciesSealedPoeError::new(
             EciesSealedPoeErrorCode::UnsupportedEnvelopeScheme,
@@ -299,30 +280,14 @@ fn assert_envelope_structure(
             ),
         ));
     }
-    if envelope.kem != KEM_X25519 && envelope.kem != KEM_MLKEM768X25519 {
+    let classical = envelope.kem == KEM_X25519;
+    if !classical && envelope.kem != KEM_MLKEM768X25519 {
         return Err(EciesSealedPoeError::new(
             EciesSealedPoeErrorCode::UnsupportedKemAlg,
             format!(
                 "envelope.kem={} unsupported (expected '{KEM_X25519}' or '{KEM_MLKEM768X25519}')",
                 envelope.kem
             ),
-        ));
-    }
-
-    let n = envelope.slots.len();
-    if n < 1 {
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::EncSlotsEmpty,
-            format!("envelope.slots.len()={n} must be >= 1"),
-        ));
-    }
-    // Resource bound: reject an envelope with more than MAX_SLOTS slots before any
-    // KEM/AEAD primitive runs, so a malformed record cannot drive unbounded
-    // per-slot work. Checked before the per-slot length loop below.
-    if n > MAX_SLOTS {
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::EncSlotsTooMany,
-            format!("envelope.slots.len()={n} exceeds MAX_SLOTS={MAX_SLOTS}"),
         ));
     }
     if envelope.nonce.len() != NONCE_LENGTH {
@@ -334,6 +299,77 @@ fn assert_envelope_structure(
             ),
         ));
     }
+    let n = envelope.slots.len();
+    if n < 1 {
+        return Err(EciesSealedPoeError::new(
+            EciesSealedPoeErrorCode::EncSlotsEmpty,
+            format!("envelope.slots.len()={n} must be >= 1"),
+        ));
+    }
+    // Resource bounds, checked before the per-slot loop below so a malformed
+    // record cannot drive unbounded per-slot work: first the slot count, then
+    // the size of the whole envelope as the record carries it.
+    if n > MAX_SLOTS {
+        return Err(EciesSealedPoeError::new(
+            EciesSealedPoeErrorCode::EncSlotsTooMany,
+            format!("envelope.slots.len()={n} exceeds MAX_SLOTS={MAX_SLOTS}"),
+        ));
+    }
+    let envelope_bytes = sealed_envelope_encoded_length(envelope);
+    if envelope_bytes > MAX_DECODED_ENVELOPE_BYTES {
+        return Err(EciesSealedPoeError::new(
+            EciesSealedPoeErrorCode::EncEnvelopeTooLarge,
+            format!(
+                "envelope is {envelope_bytes} bytes; the bound is MAX_DECODED_ENVELOPE_BYTES={MAX_DECODED_ENVELOPE_BYTES}"
+            ),
+        ));
+    }
+
+    // Per-slot lengths, KEM-driven. ALL slots are validated here, before any
+    // decapsulation, so the trial-decrypt loop never observes a malformed
+    // slot. A slot array built for the other KEM has no field of this one, so
+    // it fails here too and the scan below can trust the slot variant.
+    let (kem_field, kem_field_length, kem_field_code) = if classical {
+        (
+            "epk",
+            X25519_PUBLIC_KEY_LENGTH,
+            EciesSealedPoeErrorCode::KemEpkLengthMismatch,
+        )
+    } else {
+        (
+            "kem_ct",
+            MLKEM768X25519_ENC_LENGTH,
+            EciesSealedPoeErrorCode::KemCtLengthMismatch,
+        )
+    };
+    for (i, (material, wrap)) in envelope.slot_fields().enumerate() {
+        if material.len() != kem_field_length {
+            return Err(EciesSealedPoeError::new(
+                kem_field_code,
+                format!(
+                    "envelope.slots[{i}].{kem_field} MUST be exactly {kem_field_length} bytes, got {}",
+                    material.len()
+                ),
+            ));
+        }
+        if wrap.len() != WRAP_LENGTH {
+            return Err(wrap_length_error(i, wrap.len()));
+        }
+    }
+
+    // Per-slot KEK uniqueness. The zero-nonce per-slot wrap is safe only
+    // because each slot draws fresh KEM randomness, so its KEK is unique; two
+    // slots sharing the same KEM material derive the same KEK and repeat a
+    // (KEK, zero-nonce) pair. The material that fixes the KEK is the `epk`
+    // (x25519) or the `kem_ct` (hybrid), both bound into the KEK salt, so a
+    // repeat of either across slots is rejected outright.
+    let mut seen_kem_material: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    for (i, (material, _)) in envelope.slot_fields().enumerate() {
+        if !seen_kem_material.insert(material) {
+            return Err(duplicate_kem_material_error(i, kem_field));
+        }
+    }
+
     if envelope.slots_mac.len() != SLOTS_MAC_LENGTH {
         return Err(EciesSealedPoeError::new(
             EciesSealedPoeErrorCode::EncSlotsMacInvalidLength,
@@ -343,106 +379,36 @@ fn assert_envelope_structure(
             ),
         ));
     }
+    Ok(())
+}
 
-    // Per-slot length pre-checks — KEM-driven. ALL slots are validated here,
-    // before any decapsulation, so the trial-decrypt loop never observes a
-    // malformed slot (partitioning-oracle-safe ordering). The envelope's `kem`
-    // string is validated above; the slot variant always matches the chosen KEM
-    // because it can only be built that way (parsing routes on the same `kem`).
-    //
-    // Per-slot KEK uniqueness is also enforced here. The zero-nonce per-slot
-    // wrap is safe only because each slot draws fresh KEM randomness, so its KEK
-    // is unique; two slots sharing the same KEM material derive the same KEK and
-    // repeat a (KEK, zero-nonce) pair. The KEM material that fixes the KEK is the
-    // `epk` (x25519) or the `kem_ct` (hybrid) — both bound into the KEK salt —
-    // so a repeat of either across slots is rejected outright.
-    let mut seen_kem_material: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
-    match &envelope.slots {
-        SealedSlots::X25519(slots) => {
-            for (i, slot) in slots.iter().enumerate() {
-                if slot.epk.len() != X25519_SECRET_KEY_LENGTH {
-                    return Err(EciesSealedPoeError::new(
-                        EciesSealedPoeErrorCode::KemEpkLengthMismatch,
-                        format!(
-                            "envelope.slots[{i}].epk MUST be exactly {X25519_SECRET_KEY_LENGTH} bytes, got {}",
-                            slot.epk.len()
-                        ),
-                    ));
-                }
-                if slot.wrap.len() != WRAP_LENGTH {
-                    return Err(wrap_length_error(i, slot.wrap.len()));
-                }
-                if !seen_kem_material.insert(&slot.epk) {
-                    return Err(duplicate_kem_material_error(i, "epk"));
-                }
-            }
-        }
-        SealedSlots::Mlkem768X25519(slots) => {
-            for (i, slot) in slots.iter().enumerate() {
-                if slot.kem_ct.len() != MLKEM768X25519_ENC_LENGTH {
-                    return Err(EciesSealedPoeError::new(
-                        EciesSealedPoeErrorCode::KemCtLengthMismatch,
-                        format!(
-                            "envelope.slots[{i}].kem_ct MUST be exactly {MLKEM768X25519_ENC_LENGTH} bytes, got {}",
-                            slot.kem_ct.len()
-                        ),
-                    ));
-                }
-                if slot.wrap.len() != WRAP_LENGTH {
-                    return Err(wrap_length_error(i, slot.wrap.len()));
-                }
-                if !seen_kem_material.insert(&slot.kem_ct) {
-                    return Err(duplicate_kem_material_error(i, "kem_ct"));
-                }
-            }
-        }
-    }
-
-    // Decoded-envelope byte backstop. Every per-slot field above is validated to
-    // a fixed length, so the decoded envelope's aggregate size is determined here:
-    // nonce + slots_mac + per-slot (epk|kem_ct + wrap). Reject before any KEM/AEAD
-    // primitive when it exceeds the bound — a tighter resource cap than MAX_SLOTS
-    // for honest records, and the bound a parser that can see the decoded size
-    // enforces.
-    let per_slot_bytes = match &envelope.slots {
-        SealedSlots::X25519(_) => X25519_SECRET_KEY_LENGTH + WRAP_LENGTH,
-        SealedSlots::Mlkem768X25519(_) => MLKEM768X25519_ENC_LENGTH + WRAP_LENGTH,
+/// The secret keys to try against a structurally sound envelope, each checked
+/// for its length. Both KEMs take a 32-byte secret (an X25519 scalar, or the
+/// X-Wing seed).
+fn secret_keys_for<'a>(
+    envelope: &SealedEnvelope,
+    keys: RecipientSecretKeys<'a>,
+) -> Result<Vec<&'a [u8]>, EciesSealedPoeError> {
+    let secret_keys: Vec<&'a [u8]> = match keys {
+        RecipientSecretKeys::Single(key) => vec![key],
+        RecipientSecretKeys::Multi(list) => list.iter().map(Vec::as_slice).collect(),
+        RecipientSecretKeys::Bundle(bundle) => select_bundle_secrets(envelope, bundle)
+            .iter()
+            .map(Vec::as_slice)
+            .collect(),
     };
-    let decoded_envelope_bytes = NONCE_LENGTH + SLOTS_MAC_LENGTH + n * per_slot_bytes;
-    if decoded_envelope_bytes > MAX_DECODED_ENVELOPE_BYTES {
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::EncEnvelopeTooLarge,
-            format!(
-                "decoded envelope size {decoded_envelope_bytes} exceeds MAX_DECODED_ENVELOPE_BYTES={MAX_DECODED_ENVELOPE_BYTES}"
-            ),
-        ));
-    }
-
-    if let Some(keys) = multi_priv_keys {
-        for (i, key) in keys.iter().enumerate() {
-            if key.len() != X25519_SECRET_KEY_LENGTH {
-                return Err(EciesSealedPoeError::new(
-                    EciesSealedPoeErrorCode::InvalidRecipientKey,
-                    format!(
-                        "recipient_secret_keys[{i}] MUST be exactly {X25519_SECRET_KEY_LENGTH} bytes, got {}",
-                        key.len()
-                    ),
-                ));
-            }
-        }
-    } else if let Some(key) = single_priv_key {
+    for (i, key) in secret_keys.iter().enumerate() {
         if key.len() != X25519_SECRET_KEY_LENGTH {
-            return Err(EciesSealedPoeError::new(
-                EciesSealedPoeErrorCode::InvalidRecipientKey,
+            return Err(EciesSealedPoeError::invalid_recipient_key(
+                i,
                 format!(
-                    "recipient_secret_key MUST be exactly {X25519_SECRET_KEY_LENGTH} bytes, got {}",
+                    "recipient secret key {i} MUST be exactly {X25519_SECRET_KEY_LENGTH} bytes, got {}",
                     key.len()
                 ),
             ));
         }
     }
-
-    Ok(())
+    Ok(secret_keys)
 }
 
 fn wrap_length_error(slot_idx: usize, got: usize) -> EciesSealedPoeError {
@@ -679,123 +645,39 @@ fn slots_mac_bit(cek: &[u8], slots_hash: &[u8; 32], expected: &[u8]) -> Choice {
     mac.update(slots_hash);
     let calc = mac.finalize().into_bytes();
     hmac_key.zeroize();
-    calc.ct_eq(expected)
+    // Compare as byte slices explicitly. The MAC output is a fixed-size array
+    // type that gains its own `ConstantTimeEq` impl when another crate in the
+    // build enables it, and that impl does not take a slice.
+    calc.as_slice().ct_eq(expected)
 }
 
-/// The outcome of the shared key loop: an accepted CEK or a typed reason.
-enum KeyLoopOutcome {
-    Accepted { cek: [u8; CEK_LENGTH] },
-    NotMatched(UnwrapFailureReason),
+/// What an open needs once its inputs are accepted: the secret keys to try and
+/// the slots-transcript hash. Building it is where every typed rejection of an
+/// open fires, in the pinned order: the shape of the call, the item's hash
+/// claim, the envelope, then the secret keys.
+pub(crate) struct PreparedOpen<'a> {
+    secret_keys: Vec<&'a [u8]>,
+    /// The 32-byte slots-transcript hash. It depends only on the header, the
+    /// slots, and the item's hash claim, so it is constant across the whole
+    /// scan: computed ONCE, then the HMAC is re-keyed from each candidate CEK
+    /// over it.
+    slots_hash: [u8; 32],
 }
 
-/// Run the trial-decrypt over a list of private keys (the multi-priv outer
-/// loop; a single key is the one-element case). The loop short-circuits across
-/// keys on the first acceptance — the documented weak cross-key timing
-/// trade-off — but stays constant-time across the slots of any single key.
-///
-/// A per-key CEK conflict (two accepted slots recovering different CEKs) fails
-/// the record closed immediately: the slot set is anomalous regardless of
-/// which key observed it.
-fn scan_keys(
+pub(crate) fn prepare_open<'a>(
     envelope: &SealedEnvelope,
-    keys: &[Vec<u8>],
-    slots_hash: &[u8; 32],
-    mut probe: Option<&mut UnwrapProbe>,
-) -> KeyLoopOutcome {
-    let mut any_wrap_opened = false;
-    for (k, key) in keys.iter().enumerate() {
-        if let Some(p) = probe.as_deref_mut() {
-            p.outer.count = k + 1;
-        }
-        let mut slots_attempted = SlotsAttempted::default();
-        let scan = scan_slots_for_key(envelope, key, slots_hash, Some(&mut slots_attempted));
-        if let Some(p) = probe.as_deref_mut() {
-            p.inner.count = slots_attempted.count;
-            p.inner.per_priv_counts.push(slots_attempted.count);
-        }
-        if scan.cek_conflict {
-            return KeyLoopOutcome::NotMatched(UnwrapFailureReason::TamperedHeader);
-        }
-        if scan.found {
-            return KeyLoopOutcome::Accepted {
-                cek: scan.selected_cek,
-            };
-        }
-        any_wrap_opened = any_wrap_opened || scan.any_wrap_opened;
-    }
-    // No key accepted a slot. A slot that wrap-opened without reproducing
-    // `slots_mac` indicts the slot set; nothing opening at all means the key
-    // is simply not a recipient.
-    KeyLoopOutcome::NotMatched(if any_wrap_opened {
-        UnwrapFailureReason::TamperedHeader
-    } else {
-        UnwrapFailureReason::WrongRecipientKey
-    })
-}
-
-/// Recover the plaintext from a sealed envelope and its content ciphertext.
-///
-/// `hashes` is the item's content-hash map: its digest is bound into the slots
-/// transcript, so the on-chain `slots_mac` only verifies for the hash claim
-/// the envelope was sealed for — a spliced envelope fails here, before any
-/// content work. Trial-decrypts every slot under the supplied key(s) with the
-/// per-slot acceptance fold, then opens the segmented-STREAM content under a
-/// CEK-derived `payload_key`. Returns [`UnwrapResult::Matched`] with the
-/// plaintext, or [`UnwrapResult::NotMatched`] with the failure reason — a
-/// wrong recipient key, a tampered header, or a tampered ciphertext are all
-/// structured results, never errors.
-///
-/// # Errors
-///
-/// Returns an [`EciesSealedPoeError`] only for malformed input: an unsupported
-/// algorithm, a wrong-length wire field (partitioning-oracle pre-check), a
-/// wrong-length recipient key, or an empty flat multi-priv list.
-pub fn ecies_sealed_poe_unwrap(
-    envelope: &SealedEnvelope,
-    ciphertext: &[u8],
     hashes: &BTreeMap<String, Vec<u8>>,
-    keys: UnwrapKeys<'_>,
-    mut probe: Option<&mut UnwrapProbe>,
-) -> Result<UnwrapResult, EciesSealedPoeError> {
-    // Resolve the caller form to either a single key or a flat multi-priv list.
-    // `is_bundle` distinguishes an empty bundle (a clean non-match) from an
-    // empty flat list (a programmer error).
-    let mut single: Option<&[u8]> = None;
-    let mut multi: Option<&[Vec<u8>]> = None;
-    let mut is_bundle = false;
-    match keys {
-        UnwrapKeys::Single(k) => single = Some(k),
-        UnwrapKeys::Multi(list) => multi = Some(list),
-        UnwrapKeys::Bundle(bundle) => {
-            multi = Some(select_bundle_secrets(envelope, bundle));
-            is_bundle = true;
-        }
+    keys: RecipientSecretKeys<'a>,
+) -> Result<PreparedOpen<'a>, EciesSealedPoeError> {
+    if matches!(keys, RecipientSecretKeys::Multi(list) if list.is_empty()) {
+        return Err(EciesSealedPoeError::new(
+            EciesSealedPoeErrorCode::InvalidRecipientKey,
+            "recipient secret keys MUST be a non-empty list, got length 0",
+        ));
     }
-
-    // A bundle whose selected list is empty is a legitimate non-match (the
-    // recipient holds no key of the matching kind), not a malformed call. The
-    // flat multi-priv form keeps the "empty array is a programmer error"
-    // contract its low-level callers rely on.
-    if let Some(list) = multi {
-        if list.is_empty() {
-            if is_bundle {
-                return Ok(UnwrapResult::NotMatched {
-                    reason: UnwrapFailureReason::WrongRecipientKey,
-                });
-            }
-            return Err(EciesSealedPoeError::new(
-                EciesSealedPoeErrorCode::InvalidRecipientKey,
-                "recipient_secret_keys MUST be a non-empty list, got length 0",
-            ));
-        }
-    }
-
-    assert_envelope_structure(envelope, multi, single)?;
-
-    // The slots-transcript hash is constant across the whole trial-decrypt —
-    // compute it ONCE, then re-key the HMAC from each candidate CEK over this
-    // same 32-byte message.
     let hashes_hash = item_hashes_hash(hashes)?;
+    assert_envelope_structure(envelope)?;
+    let secret_keys = secret_keys_for(envelope, keys)?;
     let slots_hash = compute_slots_hash(
         &envelope.aead,
         &envelope.kem,
@@ -803,41 +685,109 @@ pub fn ecies_sealed_poe_unwrap(
         &envelope.slots,
         &hashes_hash,
     );
+    Ok(PreparedOpen {
+        secret_keys,
+        slots_hash,
+    })
+}
 
-    let outcome = match single {
-        Some(key) => {
-            // The single-priv form runs the same loop over one key but never
-            // touches the multi-priv outer counter.
-            let mut slots_attempted = SlotsAttempted::default();
-            let scan = scan_slots_for_key(envelope, key, &slots_hash, Some(&mut slots_attempted));
-            if let Some(p) = probe.as_deref_mut() {
-                p.inner.count = slots_attempted.count;
-            }
-            if scan.cek_conflict {
-                KeyLoopOutcome::NotMatched(UnwrapFailureReason::TamperedHeader)
-            } else if scan.found {
-                KeyLoopOutcome::Accepted {
-                    cek: scan.selected_cek,
-                }
-            } else {
-                KeyLoopOutcome::NotMatched(if scan.any_wrap_opened {
-                    UnwrapFailureReason::TamperedHeader
-                } else {
-                    UnwrapFailureReason::WrongRecipientKey
-                })
-            }
-        }
-        None => {
-            let keys = multi.expect("exactly one of single/multi is set");
-            scan_keys(envelope, keys, &slots_hash, probe)
-        }
-    };
+/// The outcome of the trial-decrypt scan: an accepted CEK, or why none was.
+pub(crate) enum ScanOutcome {
+    Found {
+        cek: [u8; CEK_LENGTH],
+        slot_idx: usize,
+    },
+    /// Only `WrongRecipientKey` or `TamperedHeader`: the scan reads no content.
+    NotFound(SealedOpenFailureReason),
+}
 
-    let mut cek = match outcome {
-        KeyLoopOutcome::NotMatched(reason) => {
-            return Ok(UnwrapResult::NotMatched { reason });
+/// The trial-decrypt scan: outer loop over the secret keys, inner loop over
+/// the slots. An empty key list (a bundle with no key of this KEM) is a plain
+/// non-match that touches no KEM primitive.
+///
+/// The outer loop short-circuits on the first key that accepts a slot (the
+/// documented weak cross-key timing trade-off) but stays constant-time across
+/// the slots of any single key. Two accepted slots recovering different CEKs
+/// is the commitment collision the construction fails closed on: an anomalous
+/// slot set, surfaced as the generic tampered-header diagnostic.
+pub(crate) fn scan_slots(
+    envelope: &SealedEnvelope,
+    prepared: &PreparedOpen<'_>,
+    mut probe: Option<&mut UnwrapProbe>,
+) -> ScanOutcome {
+    let mut any_wrap_opened = false;
+    for (k, key) in prepared.secret_keys.iter().enumerate() {
+        if let Some(p) = probe.as_deref_mut() {
+            p.outer.count = k + 1;
         }
-        KeyLoopOutcome::Accepted { cek } => cek,
+        let mut slots_attempted = SlotsAttempted::default();
+        let scan = scan_slots_for_key(
+            envelope,
+            key,
+            &prepared.slots_hash,
+            Some(&mut slots_attempted),
+        );
+        if let Some(p) = probe.as_deref_mut() {
+            p.inner.count = slots_attempted.count;
+            p.inner.per_priv_counts.push(slots_attempted.count);
+        }
+        any_wrap_opened = any_wrap_opened || scan.any_wrap_opened;
+        if !scan.found {
+            continue;
+        }
+        if scan.cek_conflict {
+            return ScanOutcome::NotFound(SealedOpenFailureReason::TamperedHeader);
+        }
+        return ScanOutcome::Found {
+            cek: scan.selected_cek,
+            slot_idx: scan.selected_idx,
+        };
+    }
+    // No key accepted a slot. A slot that wrap-opened without reproducing
+    // `slots_mac` indicts the slot set; nothing opening at all means the key
+    // is simply not a recipient.
+    ScanOutcome::NotFound(if any_wrap_opened {
+        SealedOpenFailureReason::TamperedHeader
+    } else {
+        SealedOpenFailureReason::WrongRecipientKey
+    })
+}
+
+/// Recover the plaintext from a sealed envelope and its content ciphertext.
+///
+/// `hashes` is the item's content-hash map: its digest is bound into the slots
+/// transcript, so the on-chain `slots_mac` only verifies for the hash claim
+/// the envelope was sealed for, and the opened plaintext is compared with
+/// every digest it carries. Trial-decrypts every slot under the supplied
+/// key(s) with the per-slot acceptance fold, then opens the segmented-STREAM
+/// content under a CEK-derived `payload_key`.
+///
+/// Returns [`UnwrapResult::Matched`] only for a plaintext that authenticated
+/// AND is the content `hashes` names. Otherwise
+/// [`UnwrapResult::NotMatched`] carries the reason: a wrong recipient key, a
+/// tampered header, a tampered ciphertext, or authenticated content that is
+/// not the content the record claims.
+///
+/// # Errors
+///
+/// Returns an [`EciesSealedPoeError`] only for input the caller can fix, all
+/// of it before any key work and in this order: an empty flat key list; a
+/// `hashes` map naming an unregistered algorithm, carrying a digest of the
+/// wrong length, or empty; an unsupported scheme, aead or kem; a wrong-length
+/// nonce; no slots, too many slots, an envelope that is too large; a
+/// wrong-length slot field; duplicate KEM material; a wrong-length
+/// `slots_mac`; a secret key of the wrong length (with its `index`).
+pub fn ecies_sealed_poe_unwrap(
+    envelope: &SealedEnvelope,
+    ciphertext: &[u8],
+    hashes: &BTreeMap<String, Vec<u8>>,
+    keys: RecipientSecretKeys<'_>,
+    probe: Option<&mut UnwrapProbe>,
+) -> Result<UnwrapResult, EciesSealedPoeError> {
+    let prepared = prepare_open(envelope, hashes, keys)?;
+    let mut cek = match scan_slots(envelope, &prepared, probe) {
+        ScanOutcome::NotFound(reason) => return Ok(UnwrapResult::NotMatched { reason }),
+        ScanOutcome::Found { cek, .. } => cek,
     };
 
     // Content is opened under the derived `payload_key` in the segmented
@@ -845,26 +795,24 @@ pub fn ecies_sealed_poe_unwrap(
     // CEK commitment the accepted slot already verified.
     let mut payload_key = slots_payload_key(&cek, &envelope.nonce);
     cek.zeroize();
-    let result = match stream_open(&payload_key, ciphertext) {
-        Ok(plaintext) => UnwrapResult::Matched { plaintext },
-        Err(_) => UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::TamperedCiphertext,
-        },
-    };
+    let opened = stream_open(&payload_key, ciphertext);
     payload_key.zeroize();
-    Ok(result)
-}
-
-/// The recipient-key selection for a trial-decrypt.
-///
-/// Exactly one form. The bundle form dispatches on the envelope's `kem`; an
-/// empty selected bundle list is a clean [`TrialDecryptResult::NoMatch`],
-/// while an empty flat list stays a programmer error.
-pub enum TrialDecryptKeys<'a> {
-    /// A flat, KEM-pre-selected list of secret keys (newest first).
-    Multi(&'a [Vec<u8>]),
-    /// A whole key bundle; the KEM list is dispatched from the envelope.
-    Bundle(&'a RecipientKeyBundle),
+    let Ok(mut plaintext) = opened else {
+        return Ok(UnwrapResult::NotMatched {
+            reason: SealedOpenFailureReason::TamperedCiphertext,
+        });
+    };
+    // The record claims that this ciphertext holds the content `hashes` names.
+    // An authenticated plaintext that is some other content was sealed by a
+    // sender whose claim is false; it is not handed out as if it were
+    // confirmed.
+    if !content_matches_hashes(hashes, &plaintext)? {
+        plaintext.zeroize();
+        return Ok(UnwrapResult::NotMatched {
+            reason: SealedOpenFailureReason::ContentHashMismatch,
+        });
+    }
+    Ok(UnwrapResult::Matched { plaintext })
 }
 
 /// The trial-decrypt half of the unwrap: recover the CEK and slot index without
@@ -873,72 +821,33 @@ pub enum TrialDecryptKeys<'a> {
 /// Used by an inbox-scan agent that has the on-chain envelope but fetches the
 /// off-chain ciphertext only when the user invokes decrypt. `hashes` is the
 /// item's content-hash map, bound into the slots transcript exactly as in
-/// [`ecies_sealed_poe_unwrap`]: same partitioning-oracle pre-checks, same
-/// per-slot acceptance fold, same constant-time-across-slots invariant, same
-/// documented cross-key short-circuit. It differs only in the return shape: a
-/// key whose pass observes a CEK conflict contributes no match (the slot set
-/// is not trustworthy), and every non-acceptance reduces to
-/// [`TrialDecryptResult::NoMatch`].
+/// [`ecies_sealed_poe_unwrap`]: the same pre-checks in the same order, the same
+/// per-slot acceptance fold, the same constant-time-across-slots invariant,
+/// the same documented cross-key short-circuit. It differs only in the return
+/// shape: every non-acceptance, a CEK conflict included, reduces to
+/// [`TrialDecryptResult::NoMatch`]. No content is read, so nothing is compared
+/// with `hashes` here.
 ///
 /// # Errors
 ///
-/// Returns an [`EciesSealedPoeError`] for malformed input (unsupported
-/// algorithm, wrong-length wire field, wrong-length recipient key, or an empty
-/// flat list).
+/// The same [`EciesSealedPoeError`] cases, in the same order, as
+/// [`ecies_sealed_poe_unwrap`].
 pub fn ecies_sealed_poe_trial_decrypt(
     envelope: &SealedEnvelope,
     hashes: &BTreeMap<String, Vec<u8>>,
-    keys: TrialDecryptKeys<'_>,
-    mut probe: Option<&mut UnwrapProbe>,
+    keys: RecipientSecretKeys<'_>,
+    probe: Option<&mut UnwrapProbe>,
 ) -> Result<TrialDecryptResult, EciesSealedPoeError> {
-    let (recipient_secret_keys, is_bundle): (&[Vec<u8>], bool) = match keys {
-        TrialDecryptKeys::Multi(list) => (list, false),
-        TrialDecryptKeys::Bundle(bundle) => (select_bundle_secrets(envelope, bundle), true),
-    };
-
-    if recipient_secret_keys.is_empty() {
-        if is_bundle {
-            return Ok(TrialDecryptResult::NoMatch);
+    let prepared = prepare_open(envelope, hashes, keys)?;
+    Ok(match scan_slots(envelope, &prepared, probe) {
+        ScanOutcome::Found { mut cek, slot_idx } => {
+            let result = TrialDecryptResult::Match {
+                slot_idx,
+                cek: cek.to_vec(),
+            };
+            cek.zeroize();
+            result
         }
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::InvalidRecipientKey,
-            "recipient_secret_keys MUST be a non-empty list, got length 0",
-        ));
-    }
-
-    assert_envelope_structure(envelope, Some(recipient_secret_keys), None)?;
-
-    let hashes_hash = item_hashes_hash(hashes)?;
-    let slots_hash = compute_slots_hash(
-        &envelope.aead,
-        &envelope.kem,
-        &envelope.nonce,
-        &envelope.slots,
-        &hashes_hash,
-    );
-
-    for (k, key) in recipient_secret_keys.iter().enumerate() {
-        if let Some(p) = probe.as_deref_mut() {
-            p.outer.count = k + 1;
-        }
-        let mut slots_attempted = SlotsAttempted::default();
-        let scan = scan_slots_for_key(envelope, key, &slots_hash, Some(&mut slots_attempted));
-        if let Some(p) = probe.as_deref_mut() {
-            p.inner.count = slots_attempted.count;
-            p.inner.per_priv_counts.push(slots_attempted.count);
-        }
-        // A CEK conflict makes the slot set untrustworthy for this key: never
-        // a match, regardless of which slot was accepted first.
-        if scan.cek_conflict {
-            continue;
-        }
-        if scan.found {
-            return Ok(TrialDecryptResult::Match {
-                slot_idx: scan.selected_idx,
-                cek: scan.selected_cek.to_vec(),
-            });
-        }
-    }
-
-    Ok(TrialDecryptResult::NoMatch)
+        ScanOutcome::NotFound(_) => TrialDecryptResult::NoMatch,
+    })
 }

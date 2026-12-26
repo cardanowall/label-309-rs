@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use crate::cbor::{encode_canonical_cbor, CborValue};
 use crate::kdf::hkdf_sha256;
 
-use super::errors::{EciesSealedPoeError, EciesSealedPoeErrorCode};
+use super::content_hashes::assert_item_hashes;
+use super::errors::EciesSealedPoeError;
 use super::slots::SealedSlots;
 
 /// SHA-256 prefix for the slots-transcript hash `slots_hash`. 31 bytes.
@@ -74,8 +75,9 @@ const _: () = {
 /// ceiling that bounds honest records, so a conformant record never trips it.
 pub const MAX_SLOTS: usize = 1024;
 
-/// Backstop on the decoded envelope's aggregate byte size (nonce + slots_mac +
-/// per-slot wire fields) a verifier enforces before any KEM/AEAD primitive.
+/// Backstop on the size of a slots-path envelope, enforced on both sides before
+/// any KEM/AEAD primitive: the length of the canonical CBOR encoding of the
+/// whole `enc` map, the same bytes the structural validator measures.
 ///
 /// A deployment-pinned reference resource bound, tighter than [`MAX_SLOTS`] for
 /// honest records.
@@ -101,19 +103,16 @@ fn labelled_sha256(prefix: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 ///
 /// # Errors
 ///
-/// An `enc`-bearing item MUST declare at least one content hash — the
-/// ciphertext is bound to the plaintext only through that digest — so an empty
-/// map is rejected with `ENC_REQUIRES_CONTENT_HASH`, on both the producer and
-/// the verifier side.
+/// The ciphertext is bound to the plaintext only through this map, so a map a
+/// sealed item cannot stand on is refused, on both the producer and the
+/// verifier side, in a fixed order: a name outside the content-hash registry
+/// (`UNSUPPORTED_HASH_ALG`), then a digest of the wrong length
+/// (`HASH_DIGEST_LENGTH_MISMATCH`), then the empty map
+/// (`ENC_REQUIRES_CONTENT_HASH`).
 pub fn item_hashes_hash(
     hashes: &BTreeMap<String, Vec<u8>>,
 ) -> Result<[u8; 32], EciesSealedPoeError> {
-    if hashes.is_empty() {
-        return Err(EciesSealedPoeError::new(
-            EciesSealedPoeErrorCode::EncRequiresContentHash,
-            "hashes MUST carry at least one content-hash entry",
-        ));
-    }
+    assert_item_hashes(hashes)?;
     let map = CborValue::Map(
         hashes
             .iter()
@@ -126,7 +125,7 @@ pub fn item_hashes_hash(
             .collect(),
     );
     let encoded = encode_canonical_cbor(&map)
-        .expect("a BTreeMap cannot carry duplicate text keys, so encoding cannot fail");
+        .expect("a map of distinct registered names to byte strings always encodes");
     Ok(labelled_sha256(
         CARDANO_POE_HASH_PREFIX_ITEM_HASHES,
         &[&encoded],
@@ -173,6 +172,11 @@ fn slots_cbor(slots: &SealedSlots) -> CborValue {
 /// The map keys are a SET — their wire order is fixed by the canonical-encode
 /// sort (RFC 8949 §4.2.1), never hand-arranged. `aead` carries the envelope's
 /// content-format identifier exactly as on the wire.
+///
+/// # Panics
+///
+/// If `aead` or `kem` starts with a byte-order mark, which no registered
+/// identifier does.
 #[must_use]
 pub fn slots_transcript_bytes(
     aead: &str,
@@ -194,7 +198,7 @@ pub fn slots_transcript_bytes(
         ),
     ]);
     encode_canonical_cbor(&transcript)
-        .expect("the transcript map has distinct text keys, so encoding cannot fail")
+        .expect("the transcript has distinct keys and registered identifiers")
 }
 
 /// `slots_hash = SHA-256("cardano-poe-slots-transcript-v1" || canonicalEncode(SLOTS_TRANSCRIPT))`.
@@ -230,6 +234,11 @@ pub fn compute_slots_hash(
 ///
 /// The `normalization` value is the scheme-fixed profile constant — pinned into
 /// the transcript, never serialised on the wire.
+///
+/// # Panics
+///
+/// If `aead` or `alg` starts with a byte-order mark, which no registered
+/// identifier does.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn passphrase_transcript_bytes(
@@ -270,7 +279,7 @@ pub fn passphrase_transcript_bytes(
         (CborValue::text("passphrase"), passphrase),
     ]);
     encode_canonical_cbor(&transcript)
-        .expect("the transcript map has distinct text keys, so encoding cannot fail")
+        .expect("the transcript has distinct keys and registered identifiers")
 }
 
 /// `pw_hash = SHA-256("cardano-poe-passphrase-transcript-v1" || canonicalEncode(PASSPHRASE_TRANSCRIPT))`.

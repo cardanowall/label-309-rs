@@ -73,6 +73,36 @@ impl SealedSlots {
     }
 }
 
+impl SealedEnvelope {
+    /// Each slot as the envelope's `kem` reads it: the KEM field that `kem`
+    /// defines (`epk` or `kem_ct`) and the wrapped CEK, in slot order. A slot
+    /// array built for the other KEM carries no such field, so its KEM field
+    /// reads as empty and fails the length check like any other wrong length.
+    pub(crate) fn slot_fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
+        const ABSENT: &[u8] = &[];
+        let classical = self.kem == KEM_X25519;
+        let fields: Box<dyn Iterator<Item = (&[u8], &[u8])> + '_> = match &self.slots {
+            SealedSlots::X25519(slots) => Box::new(slots.iter().map(move |slot| {
+                let material = if classical {
+                    slot.epk.as_slice()
+                } else {
+                    ABSENT
+                };
+                (material, slot.wrap.as_slice())
+            })),
+            SealedSlots::Mlkem768X25519(slots) => Box::new(slots.iter().map(move |slot| {
+                let material = if classical {
+                    ABSENT
+                } else {
+                    slot.kem_ct.as_slice()
+                };
+                (material, slot.wrap.as_slice())
+            })),
+        };
+        fields
+    }
+}
+
 /// An in-memory sealed envelope.
 ///
 /// The field names mirror the on-wire `enc` map exactly: `scheme`, `aead`,

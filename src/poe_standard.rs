@@ -7,12 +7,18 @@
 //! canonical-CBOR bytes and their exact validation verdicts against the same
 //! shared cross-implementation conformance vectors.
 //!
-//! The two public encoders both emit RFC 8949 §4.2.1 canonical CBOR (the
-//! [`crate::cbor`] layer does the deterministic ordering and shortest-form work):
+//! The encoders emit RFC 8949 §4.2.1 canonical CBOR (the [`crate::cbor`] layer
+//! does the deterministic ordering and shortest-form work):
 //!
-//! - [`encode_poe_record`] — the full record map, for chain submission.
-//! - [`encode_record_body_for_signing`] — the same map with the `sigs` key
-//!   dropped. These bytes are what record-level COSE_Sign1 signatures cover.
+//! - [`encode_poe_record`]: the full record map, for chain submission.
+//! - [`encode_record_body_for_signing`]: the same map without the `sigs` key,
+//!   which is what a producer is about to sign.
+//! - [`encode_signed_record_body`]: the same bytes for a verifier, which has
+//!   already validated the record.
+//!
+//! The two encoders that produce bytes for publication check what they wrote:
+//! the result is read back by the structural validator, and a record it would
+//! reject never leaves as bytes ([`InvalidRecordError`]).
 //!
 //! Every logical byte string in the record body is a SINGLE CBOR byte string
 //! and every URI is a SINGLE text string: `kem_ct` is one 1120-byte string,
@@ -31,12 +37,22 @@
 use std::collections::BTreeSet;
 
 use crate::cbor::{decode_canonical_cbor, encode_canonical_cbor, CborValue};
+use crate::cose::decode_cose_sign1;
 // The verifier resource bounds the sealed-PoE unwrap layer enforces. Importing
 // the same constants here, rather than re-declaring them, makes the structural
 // validator and the unwrap layer default to identical thresholds. Both are
 // deployment-pinned reference values, not wire fields — `ValidatorOptions`
 // overrides them per deployment.
-use crate::sealed_poe::{MAX_DECODED_ENVELOPE_BYTES, MAX_SLOTS};
+use crate::sealed_poe::{
+    PassphraseKdf, PassphraseParams, PassphraseSealedEnvelope, MAX_DECODED_ENVELOPE_BYTES,
+    MAX_SLOTS, PASSPHRASE_ARGON2_CEILING,
+};
+
+mod cid;
+mod quote;
+
+pub use cid::{parse_cid, validate_cid_profile, ParsedCid};
+pub use quote::quote_for_message;
 
 // ===========================================================================
 // Error-code catalogue
@@ -698,6 +714,39 @@ pub struct EncScheme1 {
     pub passphrase: Option<PassphraseBlock>,
 }
 
+impl EncScheme1 {
+    /// The passphrase-path envelope this block describes, in the form the
+    /// crypto layer opens. `None` when the block has no `passphrase` map, when
+    /// that map lacks one of the Argon2id parameters `m`, `t`, `p`, or when
+    /// `scheme` is beyond the signed range; a block that passed the structural
+    /// validator on the passphrase path always gives an envelope.
+    #[must_use]
+    pub fn passphrase_envelope(&self) -> Option<PassphraseSealedEnvelope> {
+        let block = self.passphrase.as_ref()?;
+        let param = |name: &str| {
+            block
+                .params
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| *value)
+        };
+        Some(PassphraseSealedEnvelope {
+            scheme: i64::try_from(self.scheme).ok()?,
+            aead: self.aead.clone(),
+            nonce: self.nonce.clone(),
+            passphrase: PassphraseKdf {
+                alg: block.alg.clone(),
+                salt: block.salt.clone(),
+                params: PassphraseParams {
+                    m: param("m")?,
+                    t: param("t")?,
+                    p: param("p")?,
+                },
+            },
+        })
+    }
+}
+
 /// A recipient slot (`enc.slots[j]`).
 ///
 /// The slot carries exactly one ciphertext-bearing field for its KEM (`epk` for
@@ -738,34 +787,148 @@ pub struct SigEntry {
 // Encoder
 // ===========================================================================
 
+/// Options of the encoders that check their output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodeRecordOptions {
+    /// Names of the critical extensions the publisher implements. A record
+    /// whose `crit` lists any other name is refused, as every verifier would
+    /// refuse it that does not know the extension. Default: none.
+    pub supported_critical_extensions: BTreeSet<String>,
+}
+
+/// A record that the structural validator rejects; `issues` is its full list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidRecordError {
+    /// Every issue the validator collected, of every severity, sorted.
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl std::fmt::Display for InvalidRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 5;
+        let errors: Vec<&ValidationIssue> = self
+            .issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .collect();
+        f.write_str("not a valid Label 309 record: ")?;
+        for (i, issue) in errors.iter().take(SHOWN).enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{} at ", issue.code.code())?;
+            if issue.path.is_empty() {
+                f.write_str("the record")?;
+            }
+            for (j, segment) in issue.path.iter().enumerate() {
+                if j > 0 {
+                    f.write_str(".")?;
+                }
+                write!(f, "{segment}")?;
+            }
+        }
+        if errors.len() > SHOWN {
+            write!(f, ", and {} more", errors.len() - SHOWN)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InvalidRecordError {}
+
+/// Encode a record map and read the bytes back as a public verifier with the
+/// reference resource bounds would.
+fn encode_checked(
+    record: &CborValue,
+    options: &EncodeRecordOptions,
+) -> Result<Vec<u8>, InvalidRecordError> {
+    // A typed record can name one key twice (an extension next to itself or to
+    // a base field). Such a map has no canonical encoding, and a reader would
+    // refuse its bytes as malformed CBOR: it is refused the same way here.
+    let bytes = encode_canonical_cbor(record).map_err(|cause| InvalidRecordError {
+        issues: vec![issue(
+            ErrorCode::MalformedCbor,
+            Vec::new(),
+            format!("the record has no canonical CBOR encoding: {cause}"),
+        )],
+    })?;
+    let validator_options = ValidatorOptions {
+        supported_critical_extensions: options.supported_critical_extensions.clone(),
+        ..ValidatorOptions::default()
+    };
+    match validate_poe_record(&bytes, &validator_options) {
+        ValidateResult::Ok { .. } => Ok(bytes),
+        ValidateResult::Fail { issues } => Err(InvalidRecordError { issues }),
+    }
+}
+
 /// Encode a record to canonical CBOR for chain submission.
 ///
 /// The full record map, including `sigs` when present, plus every extension key.
 /// Absent optional fields are omitted. The result reproduces the TypeScript
 /// `encodePoeRecord` / Python `encode_poe_record` bytes exactly.
 ///
+/// The bytes are validated as a public verifier with the reference resource
+/// bounds would validate them, so that nothing a verifier rejects is
+/// published. To encode anything else (a record with a placeholder in it, to
+/// learn its size), give [`PoeRecord::to_cbor`] to the canonical CBOR encoder.
+///
 /// # Errors
 ///
-/// Returns the canonical-encoder error only in the impossible case that two
-/// extension keys carry byte-identical canonical encodings (a duplicate key).
-pub fn encode_poe_record(record: &PoeRecord) -> Result<Vec<u8>, crate::cbor::CanonicalCborError> {
-    encode_canonical_cbor(&record_to_cbor(record, true))
+/// [`InvalidRecordError`], carrying the validator's issues, for a record that
+/// does not pass.
+pub fn encode_poe_record(
+    record: &PoeRecord,
+    options: &EncodeRecordOptions,
+) -> Result<Vec<u8>, InvalidRecordError> {
+    encode_checked(&record_to_cbor(record, true), options)
 }
 
-/// Encode the record body that record-level signatures cover.
+/// Encode the record body that record-level signatures cover, for a producer
+/// about to sign it.
 ///
 /// Identical to [`encode_poe_record`] except the `sigs` key is excluded; `crit`,
 /// `supersedes`, and every extension key are preserved. Reproduces the
 /// TypeScript `encodeRecordBodyForSigning` / Python
 /// `encode_record_body_for_signing` bytes exactly.
 ///
+/// Checked like [`encode_poe_record`], so that an invalid body is never handed
+/// out to sign. Signatures already on the record are not judged, since they
+/// are not part of the body.
+///
 /// # Errors
 ///
 /// Same as [`encode_poe_record`].
 pub fn encode_record_body_for_signing(
     record: &PoeRecord,
+    options: &EncodeRecordOptions,
+) -> Result<Vec<u8>, InvalidRecordError> {
+    encode_checked(&record_to_cbor(record, false), options)
+}
+
+/// The same bytes as [`encode_record_body_for_signing`], without the check:
+/// the body that the signatures of a record cover, for a verifier. A verifier
+/// has already validated the record under its own options, and a second
+/// judgement here could only disagree with the first.
+///
+/// # Errors
+///
+/// Returns the canonical-encoder error when the record names one key twice,
+/// which a record read from validated bytes never does.
+pub fn encode_signed_record_body(
+    record: &PoeRecord,
 ) -> Result<Vec<u8>, crate::cbor::CanonicalCborError> {
     encode_canonical_cbor(&record_to_cbor(record, false))
+}
+
+impl PoeRecord {
+    /// The record as the CBOR map it is on the wire: every present field under
+    /// its key, extension keys included. Nothing is judged. The canonical CBOR
+    /// encoder turns it into bytes.
+    #[must_use]
+    pub fn to_cbor(&self) -> CborValue {
+        record_to_cbor(self, true)
+    }
 }
 
 /// Build the canonical-CBOR map value for a record.
@@ -970,28 +1133,6 @@ pub enum ValidatorRole {
     RecipientOrStrict,
 }
 
-/// An upper policy ceiling on Argon2id work factors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Argon2ParamsCeiling {
-    /// Memory cost ceiling (KiB).
-    pub m: u64,
-    /// Iteration-count ceiling.
-    pub t: u64,
-    /// Parallelism ceiling.
-    pub p: u64,
-}
-
-/// The reference deployment ceiling on Argon2id work factors — a verifier-side
-/// denial-of-service backstop (a 64 GiB `m` must not be able to stall a
-/// decrypt-on-paste consumer), enforced by default and distinct from the
-/// normative floors. Ceilings are deployment policy, not a wire rule: override
-/// per deployment, or set `passphrase_params_ceiling: None` to disable.
-pub const DEFAULT_PASSPHRASE_PARAMS_CEILING: Argon2ParamsCeiling = Argon2ParamsCeiling {
-    m: 2_097_152, // KiB = 2 GiB
-    t: 16,
-    p: 8,
-};
-
 /// Options for [`validate_poe_record`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatorOptions {
@@ -1007,9 +1148,11 @@ pub struct ValidatorOptions {
     /// re-encoding the decoded `enc` subtree canonically.
     pub max_enc_envelope_bytes: usize,
     /// Upper policy ceiling on Argon2id parameters
-    /// (`ENC_PASSPHRASE_PARAMS_EXCEED_POLICY`). Defaults to
-    /// [`DEFAULT_PASSPHRASE_PARAMS_CEILING`]; `None` disables the ceiling.
-    pub passphrase_params_ceiling: Option<Argon2ParamsCeiling>,
+    /// (`ENC_PASSPHRASE_PARAMS_EXCEED_POLICY`): a guard against a record that
+    /// asks a reader for gigabytes of memory, distinct from the normative
+    /// floors. Defaults to the reference ceiling that sealing and opening
+    /// enforce, [`PASSPHRASE_ARGON2_CEILING`]; `None` disables it.
+    pub passphrase_params_ceiling: Option<PassphraseParams>,
 }
 
 impl Default for ValidatorOptions {
@@ -1019,7 +1162,7 @@ impl Default for ValidatorOptions {
             role: ValidatorRole::Public,
             max_slots: MAX_SLOTS,
             max_enc_envelope_bytes: MAX_DECODED_ENVELOPE_BYTES,
-            passphrase_params_ceiling: Some(DEFAULT_PASSPHRASE_PARAMS_CEILING),
+            passphrase_params_ceiling: Some(PASSPHRASE_ARGON2_CEILING),
         }
     }
 }
@@ -1290,16 +1433,14 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// 1. **Canonical CBOR decode** — every decode failure (malformed bytes,
 ///    indefinite-length, unsorted/duplicate map keys, non-minimal integers,
 ///    invalid UTF-8) surfaces as the single `MALFORMED_CBOR` code.
-/// 2. **Non-text-key pre-guard** — a map carrying a non-text key at a typed
-///    grammar position is `SCHEMA_TYPE_MISMATCH` at the containing map,
-///    foreclosing the parse of that subtree.
-/// 3. **Schema parse** — closed shapes and per-field CBOR types; a failed
-///    parse forecloses the domain pass.
-/// 4. **Domain checks** — cross-field rules, registry membership, URI shape,
+/// 2. **Schema parse** — closed shapes and per-field CBOR types. An entry of
+///    `items`, `merkle` or `sigs`, or an envelope, that fails is reported for its
+///    shape alone; everything else in the record is still checked.
+/// 3. **Domain checks** — cross-field rules, registry membership, URI shape,
 ///    the encryption-envelope union (typed scheme-1 vs the degrade-to-opaque
 ///    reading), `sigs[i]` COSE structural decode, `crit[]` shape, exact-integer
 ///    ranges.
-/// 5. **Result emission** — issues sorted path segment-wise (integer segments
+/// 4. **Result emission** — issues sorted path segment-wise (integer segments
 ///    before text, text by UTF-8 bytes, prefix first, same-path tie-break by
 ///    registry order); valid iff no error-severity issue.
 ///
@@ -1320,40 +1461,26 @@ pub fn validate_poe_record(bytes: &[u8], options: &ValidatorOptions) -> Validate
         }
     };
 
-    // Step 2 pre-guard — non-text map keys at the typed grammar positions.
-    let pre_guard = collect_non_text_key_map_issues(&decoded);
-    if !pre_guard.is_empty() {
-        return ValidateResult::Fail {
-            issues: sort_issues(pre_guard),
-        };
-    }
-
-    // Step 2 — schema parse. A failed parse forecloses the domain pass (there
-    // is no well-shaped record to walk); its issues are emitted sorted.
-    let record_map = match &decoded {
-        CborValue::Map(pairs) => pairs,
-        _ => {
-            return ValidateResult::Fail {
-                issues: vec![issue(
-                    ErrorCode::SchemaTypeMismatch,
-                    Vec::new(),
-                    "top-level value must be a CBOR map".to_string(),
-                )],
-            };
-        }
+    // Step 2 — schema parse. An entry or an envelope of the wrong shape is
+    // reported for its shape alone; everything else is still checked.
+    let mut issues: Vec<ValidationIssue> = Vec::new();
+    let Some(record_map) = text_keyed_map(
+        &decoded,
+        &[],
+        ErrorCode::SchemaTypeMismatch,
+        "top-level value must be a CBOR map",
+        &mut issues,
+    ) else {
+        return ValidateResult::Fail { issues };
     };
-    let schema = schema_issues(record_map);
-    if !schema.is_empty() {
-        return ValidateResult::Fail {
-            issues: sort_issues(schema),
-        };
-    }
+    schema_issues(record_map, &mut issues);
+    let items = well_shaped_entries(record_map, "items", &issues);
+    let merkle = well_shaped_entries(record_map, "merkle", &issues);
+    let sigs = well_shaped_entries(record_map, "sigs", &issues);
 
     // Step 3 — domain checks. Issues of every severity are collected together;
     // no error-severity issue stops the walk.
-    let mut issues: Vec<ValidationIssue> = Vec::new();
-
-    check_content_commitment_presence(record_map, &mut issues);
+    check_cardinality(record_map, &mut issues);
     check_crit(record_map, options, &mut issues);
 
     // Unknown top-level fields: keys outside the base set that match neither
@@ -1365,33 +1492,18 @@ pub fn validate_poe_record(bytes: &[u8], options: &ValidatorOptions) -> Validate
         issues.push(issue(
             ErrorCode::SchemaUnknownField,
             vec![PathSegment::key(key)],
-            format!("unknown top-level field: {key}"),
+            format!("unknown top-level field: {}", quote_for_message(key)),
         ));
     }
 
-    if let Some(CborValue::Array(items)) = map_get(record_map, "items") {
-        for (i, item) in items.iter().enumerate() {
-            check_item(item, i, options, &mut issues);
-        }
+    for (i, item) in items {
+        check_item(item, i, options, &mut issues);
     }
-
-    if let Some(CborValue::Array(merkle)) = map_get(record_map, "merkle") {
-        for (i, commit) in merkle.iter().enumerate() {
-            check_merkle_commit(commit, i, &mut issues);
-        }
+    for (i, commit) in merkle {
+        check_merkle_commit(commit, i, &mut issues);
     }
-
-    if let Some(CborValue::Array(sigs)) = map_get(record_map, "sigs") {
-        if sigs.is_empty() {
-            issues.push(issue(
-                ErrorCode::SchemaTypeMismatch,
-                vec![PathSegment::key("sigs")],
-                "sigs[] must be non-empty when present".to_string(),
-            ));
-        }
-        for (i, entry) in sigs.iter().enumerate() {
-            check_sig_entry(entry, i, &mut issues);
-        }
+    for (i, entry) in sigs {
+        check_sig_entry(entry, i, &mut issues);
     }
 
     // Step 4 — result emission.
@@ -1481,75 +1593,53 @@ fn text_keys(pairs: &[(CborValue, CborValue)]) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether a decoded value is a CBOR map carrying at least one non-text key.
-///
-/// Every map at a typed grammar position is text-keyed, so such a map is the
-/// non-text-key violation the pre-guard reports at the containing map.
-fn is_non_text_key_map(value: &CborValue) -> bool {
-    matches!(value, CborValue::Map(pairs)
-        if pairs.iter().any(|(k, _)| !matches!(k, CborValue::Text(_))))
-}
-
-// ===========================================================================
-// Step 2 pre-guard — non-text-key maps
-// ===========================================================================
-
-// Non-text-key detection over the typed grammar positions reachable from the
-// record root: the root map, each `items[i]` / `merkle[i]` / `sigs[i]` entry,
-// and the `hashes` / `enc` maps inside an item. Positions inside extension
-// values are deliberately NOT walked — extension values admit any CBOR value
-// the canonical profile allows, integer-keyed maps included. The interior of a
-// supported `enc` envelope is scanned by the envelope dispatch itself (the
-// opaque reading likewise admits arbitrary values).
-fn collect_non_text_key_map_issues(decoded: &CborValue) -> Vec<ValidationIssue> {
-    let mut issues = Vec::new();
-    let flag = |issues: &mut Vec<ValidationIssue>, path: Vec<PathSegment>| {
+/// The map at a typed grammar position, or `None` after reporting why it is not
+/// one. A map with any non-text key has no readable fields, so it is one issue at
+/// its own position. Extension values and opaque envelopes admit any CBOR value
+/// and never come through here.
+fn text_keyed_map<'a>(
+    value: &'a CborValue,
+    path: &[PathSegment],
+    code: ErrorCode,
+    message: &str,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<&'a [(CborValue, CborValue)]> {
+    let Some(pairs) = as_map(value) else {
+        issues.push(issue(code, path.to_vec(), message.to_string()));
+        return None;
+    };
+    if pairs.iter().any(|(k, _)| !matches!(k, CborValue::Text(_))) {
         issues.push(issue(
             ErrorCode::SchemaTypeMismatch,
-            path,
+            path.to_vec(),
             "CBOR map carries a non-text key where a text-keyed map is required".to_string(),
         ));
-    };
-    if is_non_text_key_map(decoded) {
-        flag(&mut issues, Vec::new());
-        return issues;
+        return None;
     }
-    let Some(record_map) = as_map(decoded) else {
-        return issues;
+    Some(pairs)
+}
+
+/// The entries of an array field in which the schema parse found nothing.
+fn well_shaped_entries<'a>(
+    record_map: &'a [(CborValue, CborValue)],
+    field: &str,
+    schema_issues: &[ValidationIssue],
+) -> Vec<(usize, &'a CborValue)> {
+    let Some(CborValue::Array(entries)) = map_get(record_map, field) else {
+        return Vec::new();
     };
-    for field in ["items", "merkle", "sigs"] {
-        let Some(CborValue::Array(entries)) = map_get(record_map, field) else {
-            continue;
-        };
-        for (i, entry) in entries.iter().enumerate() {
-            if is_non_text_key_map(entry) {
-                flag(
-                    &mut issues,
-                    vec![PathSegment::key(field), PathSegment::Index(i)],
-                );
-                continue;
-            }
-            if field != "items" {
-                continue;
-            }
-            let Some(item_map) = as_map(entry) else {
-                continue;
-            };
-            for sub in ["hashes", "enc"] {
-                if map_get(item_map, sub).is_some_and(is_non_text_key_map) {
-                    flag(
-                        &mut issues,
-                        vec![
-                            PathSegment::key(field),
-                            PathSegment::Index(i),
-                            PathSegment::key(sub),
-                        ],
-                    );
-                }
-            }
-        }
-    }
-    issues
+    let misshapen: BTreeSet<usize> = schema_issues
+        .iter()
+        .filter_map(|issue| match issue.path.as_slice() {
+            [PathSegment::Key(key), PathSegment::Index(i), ..] if key == field => Some(*i),
+            _ => None,
+        })
+        .collect();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !misshapen.contains(i))
+        .collect()
 }
 
 // ===========================================================================
@@ -1560,13 +1650,10 @@ fn collect_non_text_key_map_issues(decoded: &CborValue) -> Vec<ValidationIssue> 
 // schema layer exactly: per-field CBOR types, the fixed byte lengths a field
 // can assert in isolation (32-byte `supersedes`), the `v == 1` literal, and
 // closed-map strictness for `items[i]` / `merkle[i]` / `sigs[i]`. Every issue
-// is collected (the walk never stops at the first), and ANY issue forecloses
-// the domain pass. Cross-field rules, registry membership, URI shape,
-// non-empty-array rules, and integer ranges are domain checks so each emits
-// its precise canonical code.
-fn schema_issues(record_map: &[(CborValue, CborValue)]) -> Vec<ValidationIssue> {
-    let mut out: Vec<ValidationIssue> = Vec::new();
-
+// is collected (the walk never stops at the first). Cross-field rules, registry
+// membership, URI shape, non-empty-array rules, and integer ranges are domain
+// checks so each emits its precise canonical code.
+fn schema_issues(record_map: &[(CborValue, CborValue)], out: &mut Vec<ValidationIssue>) {
     // `v == 1` literal.
     match map_get(record_map, "v") {
         None => out.push(issue(
@@ -1586,7 +1673,7 @@ fn schema_issues(record_map: &[(CborValue, CborValue)]) -> Vec<ValidationIssue> 
         match items_raw {
             CborValue::Array(items) => {
                 for (i, entry) in items.iter().enumerate() {
-                    schema_item_issues(entry, i, &mut out);
+                    schema_item_issues(entry, i, out);
                 }
             }
             _ => out.push(issue(
@@ -1601,7 +1688,7 @@ fn schema_issues(record_map: &[(CborValue, CborValue)]) -> Vec<ValidationIssue> 
         match merkle_raw {
             CborValue::Array(commits) => {
                 for (i, entry) in commits.iter().enumerate() {
-                    schema_merkle_issues(entry, i, &mut out);
+                    schema_merkle_issues(entry, i, out);
                 }
             }
             _ => out.push(issue(
@@ -1632,7 +1719,7 @@ fn schema_issues(record_map: &[(CborValue, CborValue)]) -> Vec<ValidationIssue> 
         match sigs_raw {
             CborValue::Array(entries) => {
                 for (i, entry) in entries.iter().enumerate() {
-                    schema_sig_issues(entry, i, &mut out);
+                    schema_sig_issues(entry, i, out);
                 }
             }
             _ => out.push(issue(
@@ -1663,22 +1750,19 @@ fn schema_issues(record_map: &[(CborValue, CborValue)]) -> Vec<ValidationIssue> 
             )),
         }
     }
-
-    out
 }
 
 const ITEM_KEYS: &[&str] = &["hashes", "uris", "enc"];
 
 fn schema_item_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIssue>) {
     let base = vec![PathSegment::key("items"), PathSegment::Index(i)];
-    // Non-text-key maps were foreclosed by the pre-guard, so a Map here is
-    // text-keyed.
-    let Some(item_map) = as_map(entry) else {
-        out.push(issue(
-            ErrorCode::SchemaTypeMismatch,
-            base,
-            "items[] entry must be a CBOR map".to_string(),
-        ));
+    let Some(item_map) = text_keyed_map(
+        entry,
+        &base,
+        ErrorCode::SchemaTypeMismatch,
+        "items[] entry must be a CBOR map",
+        out,
+    ) else {
         return;
     };
 
@@ -1688,28 +1772,29 @@ fn schema_item_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIssue
             with(&base, PathSegment::key("hashes")),
             "item is missing required 'hashes'".to_string(),
         )),
-        Some(CborValue::Map(pairs)) => {
-            for (alg, digest) in pairs {
-                let CborValue::Text(alg) = alg else {
-                    continue; // unreachable: hashes maps are text-keyed past the pre-guard
-                };
-                if !matches!(digest, CborValue::Bytes(_)) {
+        Some(hashes) => {
+            let hashes_path = with(&base, PathSegment::key("hashes"));
+            let pairs = text_keyed_map(
+                hashes,
+                &hashes_path,
+                ErrorCode::SchemaTypeMismatch,
+                "hashes must be a CBOR map",
+                out,
+            );
+            for (alg, digest) in pairs.unwrap_or_default() {
+                if let (CborValue::Text(alg), false) = (alg, matches!(digest, CborValue::Bytes(_)))
+                {
                     out.push(issue(
                         ErrorCode::SchemaTypeMismatch,
-                        with(
-                            &with(&base, PathSegment::key("hashes")),
-                            PathSegment::key(alg.clone()),
+                        with(&hashes_path, PathSegment::key(alg.clone())),
+                        format!(
+                            "the digest under hashes key {} must be a CBOR byte string",
+                            quote_for_message(alg)
                         ),
-                        format!("hashes['{alg}'] digest must be a CBOR byte string"),
                     ));
                 }
             }
         }
-        Some(_) => out.push(issue(
-            ErrorCode::SchemaTypeMismatch,
-            with(&base, PathSegment::key("hashes")),
-            "hashes must be a CBOR map".to_string(),
-        )),
     }
 
     if let Some(uris_raw) = map_get(item_map, "uris") {
@@ -1724,7 +1809,10 @@ fn schema_item_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIssue
             out.push(issue(
                 ErrorCode::SchemaUnknownField,
                 with(&base, PathSegment::key(key)),
-                format!("unrecognized key '{key}' in items[] entry"),
+                format!(
+                    "unrecognized key {} in items[] entry",
+                    quote_for_message(key)
+                ),
             ));
         }
     }
@@ -1755,12 +1843,13 @@ const MERKLE_KEYS: &[&str] = &["alg", "root", "leaf_count", "uris"];
 
 fn schema_merkle_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIssue>) {
     let base = vec![PathSegment::key("merkle"), PathSegment::Index(i)];
-    let Some(commit_map) = as_map(entry) else {
-        out.push(issue(
-            ErrorCode::SchemaTypeMismatch,
-            base,
-            "merkle[] entry must be a CBOR map".to_string(),
-        ));
+    let Some(commit_map) = text_keyed_map(
+        entry,
+        &base,
+        ErrorCode::SchemaTypeMismatch,
+        "merkle[] entry must be a CBOR map",
+        out,
+    ) else {
         return;
     };
 
@@ -1794,11 +1883,15 @@ fn schema_merkle_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIss
 
     // `leaf_count` admits any CBOR integer at the schema layer; the domain pass
     // enforces the unsigned type and the `1 .. 2^32 - 1` range with their
-    // precise codes. A missing or non-integer value is the schema-layer type
-    // violation.
+    // precise codes.
     match map_get(commit_map, "leaf_count") {
         Some(CborValue::Unsigned(_) | CborValue::Negative(_)) => {}
-        _ => out.push(issue(
+        None => out.push(issue(
+            ErrorCode::SchemaMissingRequired,
+            with(&base, PathSegment::key("leaf_count")),
+            "merkle entry is missing required 'leaf_count'".to_string(),
+        )),
+        Some(_) => out.push(issue(
             ErrorCode::SchemaTypeMismatch,
             with(&base, PathSegment::key("leaf_count")),
             "merkle entry 'leaf_count' must be a CBOR integer".to_string(),
@@ -1814,7 +1907,10 @@ fn schema_merkle_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIss
             out.push(issue(
                 ErrorCode::SchemaUnknownField,
                 with(&base, PathSegment::key(key)),
-                format!("unrecognized key '{key}' in merkle[] entry"),
+                format!(
+                    "unrecognized key {} in merkle[] entry",
+                    quote_for_message(key)
+                ),
             ));
         }
     }
@@ -1824,12 +1920,13 @@ const SIG_ENTRY_KEYS: &[&str] = &["cose_sign1", "cose_key"];
 
 fn schema_sig_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIssue>) {
     let base = vec![PathSegment::key("sigs"), PathSegment::Index(i)];
-    let Some(entry_map) = as_map(entry) else {
-        out.push(issue(
-            ErrorCode::SigEntryInvalidShape,
-            base,
-            "sigs[] entry must be the closed map {cose_sign1, ? cose_key}".to_string(),
-        ));
+    let Some(entry_map) = text_keyed_map(
+        entry,
+        &base,
+        ErrorCode::SigEntryInvalidShape,
+        "sigs[] entry must be the closed map {cose_sign1, ? cose_key}",
+        out,
+    ) else {
         return;
     };
 
@@ -1862,7 +1959,10 @@ fn schema_sig_issues(entry: &CborValue, i: usize, out: &mut Vec<ValidationIssue>
             out.push(issue(
                 ErrorCode::SigEntryInvalidShape,
                 with(&base, PathSegment::key(key)),
-                format!("sigs[] entry carries unrecognized key '{key}'"),
+                format!(
+                    "sigs[] entry carries unrecognized key {}",
+                    quote_for_message(key)
+                ),
             ));
         }
     }
@@ -1878,42 +1978,32 @@ fn with(base: &[PathSegment], seg: PathSegment) -> Vec<PathSegment> {
 // Step 3 — domain checks
 // ===========================================================================
 
-// Content-commitment rule: a record MUST carry at least one of `items[]` or
-// `merkle[]` non-empty (SCHEMA_EMPTY_RECORD when both are empty or absent).
-// When exactly one of them is present-but-empty beside a non-empty sibling,
-// the empty array itself violates its `1*` cardinality.
-fn check_content_commitment_presence(
-    record_map: &[(CborValue, CborValue)],
-    issues: &mut Vec<ValidationIssue>,
-) {
-    let arr_len = |key: &str| -> Option<usize> {
-        match map_get(record_map, key) {
-            Some(CborValue::Array(a)) => Some(a.len()),
-            _ => None,
-        }
-    };
-    let items_len = arr_len("items");
-    let merkle_len = arr_len("merkle");
-    if items_len.unwrap_or(0) == 0 && merkle_len.unwrap_or(0) == 0 {
+// Cardinality: a record commits to at least one item or Merkle root
+// (SCHEMA_EMPTY_RECORD at the root otherwise), and an array that is present is
+// not empty. A record that commits to nothing is reported once, not again at its
+// empty arrays. A field that is no array has no count to check.
+fn check_cardinality(record_map: &[(CborValue, CborValue)], issues: &mut Vec<ValidationIssue>) {
+    let is_empty = |field: &str| matches!(map_get(record_map, field), Some(CborValue::Array(a)) if a.is_empty());
+    let commits_to_nothing = ["items", "merkle"]
+        .iter()
+        .all(|field| !map_has(record_map, field) || is_empty(field));
+    if commits_to_nothing {
         issues.push(issue(
             ErrorCode::SchemaEmptyRecord,
             Vec::new(),
             "record must carry at least one of items[] or merkle[] non-empty".to_string(),
         ));
-        return;
     }
-    if items_len == Some(0) {
+    let fields: &[&str] = if commits_to_nothing {
+        &["sigs"]
+    } else {
+        &["items", "merkle", "sigs"]
+    };
+    for field in fields.iter().filter(|field| is_empty(field)) {
         issues.push(issue(
             ErrorCode::SchemaTypeMismatch,
-            vec![PathSegment::key("items")],
-            "items[] must be non-empty when present".to_string(),
-        ));
-    }
-    if merkle_len == Some(0) {
-        issues.push(issue(
-            ErrorCode::SchemaTypeMismatch,
-            vec![PathSegment::key("merkle")],
-            "merkle[] must be non-empty when present".to_string(),
+            vec![PathSegment::key(*field)],
+            format!("{field}[] must be non-empty when present"),
         ));
     }
 }
@@ -1939,7 +2029,7 @@ fn check_crit(
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for (i, entry) in crit.iter().enumerate() {
         let Some(name) = as_text(entry) else {
-            continue; // unreachable: the schema pass pinned crit entries to text
+            continue; // already reported by the schema pass
         };
         let path = vec![PathSegment::key("crit"), PathSegment::Index(i)];
         let reason = if TOP_LEVEL_BASE_KEYS.contains(&name) {
@@ -1948,14 +2038,19 @@ fn check_crit(
             ))
         } else if !is_extension_key(name) {
             Some(format!(
-                "'{name}' does not match the extension-key form (^x-… or ^[a-z]+-…, no control characters)"
+                "{} does not match the extension-key form (^x-… or ^[a-z]+-…, no control characters)",
+                quote_for_message(name)
             ))
         } else if !map_has(record_map, name) {
             Some(format!(
-                "'{name}' is named in crit but absent from the record map"
+                "{} is named in crit but absent from the record map",
+                quote_for_message(name)
             ))
         } else if seen.contains(name) {
-            Some(format!("'{name}' appears more than once in crit[]"))
+            Some(format!(
+                "{} appears more than once in crit[]",
+                quote_for_message(name)
+            ))
         } else {
             None
         };
@@ -1971,7 +2066,10 @@ fn check_crit(
             issues.push(issue(
                 ErrorCode::ExtensionUnsupportedCritical,
                 path,
-                format!("crit lists extension '{name}' that this validator does not implement"),
+                format!(
+                    "crit lists extension {} that this validator does not implement",
+                    quote_for_message(name)
+                ),
             ));
         }
     }
@@ -2034,7 +2132,7 @@ fn check_item_hashes(
             None => issues.push(issue(
                 ErrorCode::UnsupportedHashAlg,
                 path,
-                format!("unknown hash alg: {alg}"),
+                format!("unknown hash alg: {}", quote_for_message(alg)),
             )),
             Some(expected) => {
                 if digest.len() != expected {
@@ -2113,12 +2211,16 @@ fn fetch_set_uri_rejection(uri: &str) -> Option<&'static str> {
             }
         }
         "ipfs" => {
-            // Full offline CID parse (not a prefix heuristic).
-            let cid = rest.split('/').next().unwrap_or("");
-            if validate_cid_profile(cid) {
-                None
-            } else {
-                Some("ipfs:// URI is not a valid CID under the Label 309 profile")
+            let (authority, has_path) = match rest.split_once('/') {
+                Some((authority, _)) => (authority, true),
+                None => (rest, false),
+            };
+            match parse_cid(authority) {
+                None => Some("ipfs:// URI is not a valid CID under the Label 309 profile"),
+                Some(ParsedCid { version: 0, .. }) if has_path => Some(
+                    "a CIDv0 takes no path under the Label 309 profile; write the CID as CIDv1",
+                ),
+                Some(_) => None,
             }
         }
         _ => Some("unsupported URI scheme; v1 PoE URI set is {ar://, ipfs://}"),
@@ -2135,10 +2237,10 @@ fn is_arweave_txid(body: &str) -> bool {
 }
 
 /// Whether `uri` is a well-formed member of a record's fetch set under the
-/// strict Label 309 grammar (see [`fetch_set_uri_rejection`]). Producer helpers
-/// call this to reject a malformed content or mirror URI early, using the exact
-/// grammar the canonical record validator enforces — the early check and the
-/// canonical check can never diverge because they are the same function.
+/// strict Label 309 grammar. Producer helpers call this to reject a malformed
+/// content or mirror URI early, using the exact grammar the canonical record
+/// validator enforces — the early check and the canonical check can never
+/// diverge because they are the same function.
 #[must_use]
 pub fn is_fetch_set_uri(uri: &str) -> bool {
     fetch_set_uri_rejection(uri).is_none()
@@ -2227,14 +2329,13 @@ fn check_item_enc(
         ));
     }
 
-    // The pre-guard has already rejected an `enc` map carrying non-text keys,
-    // so a well-typed envelope arrives here as a text-keyed map.
-    let Some(enc_map) = as_map(raw_enc) else {
-        issues.push(issue(
-            ErrorCode::SchemaTypeMismatch,
-            enc_path,
-            "enc must be a CBOR map".to_string(),
-        ));
+    let Some(enc_map) = text_keyed_map(
+        raw_enc,
+        &enc_path,
+        ErrorCode::SchemaTypeMismatch,
+        "enc must be a CBOR map",
+        issues,
+    ) else {
         return;
     };
 
@@ -2286,8 +2387,9 @@ fn check_item_enc(
                 ErrorCode::UnauthenticatedCipherForbidden,
                 with(&enc_path, PathSegment::key("aead")),
                 format!(
-                    "'{aead}' is an unauthenticated cipher; \
-                     Label 309 mandates an authenticated (AEAD) cipher"
+                    "{} is an unauthenticated cipher; \
+                     Label 309 mandates an authenticated (AEAD) cipher",
+                    quote_for_message(aead)
                 ),
             ));
             return;
@@ -2322,7 +2424,7 @@ fn check_item_enc(
         // unknown identifier.
         let named = unsupported
             .iter()
-            .map(|(field, _, id)| format!("{field}={id}"))
+            .map(|(field, _, id)| format!("{field}={}", quote_for_message(id)))
             .collect::<Vec<_>>()
             .join(", ");
         let message = format!(
@@ -2341,7 +2443,7 @@ fn check_item_enc(
                     issues.push(issue(
                         code,
                         with(&enc_path, PathSegment::key(field)),
-                        format!("enc.{field} '{id}' is not supported"),
+                        format!("enc.{field} {} is not supported", quote_for_message(&id)),
                     ));
                 }
             }
@@ -2355,67 +2457,14 @@ fn check_item_enc(
         return;
     }
 
-    // Fully supported identifiers → the typed scheme-1 pass is mandatory.
-    // Non-text-key maps inside the typed envelope (a slot, the passphrase
-    // block, its params) are rejected first, at the containing map — the same
-    // pre-guard rule the record level applies, scoped here because only the
-    // typed reading constrains the envelope interior.
-    let internal = enc_internal_non_text_key_issues(enc_map, &enc_path);
-    if !internal.is_empty() {
-        issues.extend(internal);
-        return;
-    }
+    // Fully supported identifiers → the typed scheme-1 pass is mandatory. An
+    // envelope that fails its shape is not judged further.
     let parse = enc_scheme1_schema_issues(enc_map, &enc_path);
     if !parse.is_empty() {
         issues.extend(parse);
         return;
     }
     check_scheme1_envelope(enc_map, &enc_path, options, issues);
-}
-
-// Non-text-key maps at the typed envelope's interior positions: each slot, the
-// passphrase block, and its `params` map.
-fn enc_internal_non_text_key_issues(
-    enc_map: &[(CborValue, CborValue)],
-    enc_path: &[PathSegment],
-) -> Vec<ValidationIssue> {
-    let mut issues = Vec::new();
-    let flag = |issues: &mut Vec<ValidationIssue>, path: Vec<PathSegment>| {
-        issues.push(issue(
-            ErrorCode::SchemaTypeMismatch,
-            path,
-            "CBOR map carries a non-text key where a text-keyed map is required".to_string(),
-        ));
-    };
-    if let Some(CborValue::Array(slots)) = map_get(enc_map, "slots") {
-        for (j, slot) in slots.iter().enumerate() {
-            if is_non_text_key_map(slot) {
-                flag(
-                    &mut issues,
-                    with(
-                        &with(enc_path, PathSegment::key("slots")),
-                        PathSegment::Index(j),
-                    ),
-                );
-            }
-        }
-    }
-    if let Some(passphrase) = map_get(enc_map, "passphrase") {
-        if is_non_text_key_map(passphrase) {
-            flag(&mut issues, with(enc_path, PathSegment::key("passphrase")));
-        } else if let Some(pp_map) = as_map(passphrase) {
-            if map_get(pp_map, "params").is_some_and(is_non_text_key_map) {
-                flag(
-                    &mut issues,
-                    with(
-                        &with(enc_path, PathSegment::key("passphrase")),
-                        PathSegment::key("params"),
-                    ),
-                );
-            }
-        }
-    }
-    issues
 }
 
 const ENC_KEYS: &[&str] = &[
@@ -2484,12 +2533,13 @@ fn enc_scheme1_schema_issues(
                 let slots_base = with(enc_path, PathSegment::key("slots"));
                 for (j, slot) in slots.iter().enumerate() {
                     let slot_path = with(&slots_base, PathSegment::Index(j));
-                    let Some(slot_map) = as_map(slot) else {
-                        out.push(issue(
-                            ErrorCode::EncSlotInvalidShape,
-                            slot_path,
-                            "recipient slot must be a CBOR map".to_string(),
-                        ));
+                    let Some(slot_map) = text_keyed_map(
+                        slot,
+                        &slot_path,
+                        ErrorCode::EncSlotInvalidShape,
+                        "recipient slot must be a CBOR map",
+                        &mut out,
+                    ) else {
                         continue;
                     };
                     // The slot shape here is deliberately PERMISSIVE: which
@@ -2538,78 +2588,84 @@ fn enc_scheme1_schema_issues(
 
     if let Some(passphrase) = map_get(enc_map, "passphrase") {
         let pp_path = with(enc_path, PathSegment::key("passphrase"));
-        match as_map(passphrase) {
-            None => out.push(issue(
-                ErrorCode::SchemaTypeMismatch,
-                pp_path,
-                "enc.passphrase must be a CBOR map".to_string(),
-            )),
-            Some(pp_map) => {
-                match map_get(pp_map, "alg") {
-                    None => out.push(issue(
-                        ErrorCode::SchemaMissingRequired,
-                        with(&pp_path, PathSegment::key("alg")),
-                        "passphrase.alg is required".to_string(),
-                    )),
-                    Some(CborValue::Text(_)) => {}
-                    Some(_) => out.push(issue(
-                        ErrorCode::SchemaTypeMismatch,
-                        with(&pp_path, PathSegment::key("alg")),
-                        "passphrase.alg must be a text string".to_string(),
-                    )),
-                }
-                match map_get(pp_map, "salt") {
-                    // An absent salt maps to the same code as a wrong-typed
-                    // one — the reference schema layer expresses the salt as a
-                    // byte string carrying its own length refinements, so its
-                    // absence surfaces as the type violation of that shape.
-                    None => out.push(issue(
-                        ErrorCode::SchemaTypeMismatch,
-                        with(&pp_path, PathSegment::key("salt")),
-                        "passphrase.salt must be a CBOR byte string of 16..64 bytes".to_string(),
-                    )),
-                    Some(CborValue::Bytes(salt)) => {
-                        if salt.len() < 16 {
-                            out.push(issue(
-                                ErrorCode::EncPassphraseSaltTooShort,
-                                with(&pp_path, PathSegment::key("salt")),
-                                format!("passphrase.salt length {} < 16", salt.len()),
-                            ));
-                        } else if salt.len() > 64 {
-                            out.push(issue(
-                                ErrorCode::EncPassphraseSaltTooLong,
-                                with(&pp_path, PathSegment::key("salt")),
-                                format!("passphrase.salt length {} > 64", salt.len()),
-                            ));
-                        }
-                    }
-                    Some(_) => out.push(issue(
-                        ErrorCode::SchemaTypeMismatch,
-                        with(&pp_path, PathSegment::key("salt")),
-                        "passphrase.salt must be a CBOR byte string".to_string(),
-                    )),
-                }
-                match map_get(pp_map, "params") {
-                    None => out.push(issue(
-                        ErrorCode::SchemaMissingRequired,
-                        with(&pp_path, PathSegment::key("params")),
-                        "passphrase.params is required".to_string(),
-                    )),
-                    Some(CborValue::Map(_)) => {}
-                    Some(_) => out.push(issue(
-                        ErrorCode::SchemaTypeMismatch,
-                        with(&pp_path, PathSegment::key("params")),
-                        "passphrase.params must be a CBOR map".to_string(),
-                    )),
-                }
-                for key in text_keys(pp_map) {
-                    if !PASSPHRASE_KEYS.contains(&key) {
+        let block = text_keyed_map(
+            passphrase,
+            &pp_path,
+            ErrorCode::SchemaTypeMismatch,
+            "enc.passphrase must be a CBOR map",
+            &mut out,
+        );
+        if let Some(pp_map) = block {
+            match map_get(pp_map, "alg") {
+                None => out.push(issue(
+                    ErrorCode::SchemaMissingRequired,
+                    with(&pp_path, PathSegment::key("alg")),
+                    "passphrase.alg is required".to_string(),
+                )),
+                Some(CborValue::Text(_)) => {}
+                Some(_) => out.push(issue(
+                    ErrorCode::SchemaTypeMismatch,
+                    with(&pp_path, PathSegment::key("alg")),
+                    "passphrase.alg must be a text string".to_string(),
+                )),
+            }
+            match map_get(pp_map, "salt") {
+                // An absent salt maps to the same code as a wrong-typed
+                // one — the reference schema layer expresses the salt as a
+                // byte string carrying its own length refinements, so its
+                // absence surfaces as the type violation of that shape.
+                None => out.push(issue(
+                    ErrorCode::SchemaTypeMismatch,
+                    with(&pp_path, PathSegment::key("salt")),
+                    "passphrase.salt must be a CBOR byte string of 16..64 bytes".to_string(),
+                )),
+                Some(CborValue::Bytes(salt)) => {
+                    if salt.len() < 16 {
                         out.push(issue(
-                            ErrorCode::SchemaUnknownField,
-                            with(&pp_path, PathSegment::key(key)),
-                            format!("unrecognized key '{key}' in passphrase block"),
+                            ErrorCode::EncPassphraseSaltTooShort,
+                            with(&pp_path, PathSegment::key("salt")),
+                            format!("passphrase.salt length {} < 16", salt.len()),
+                        ));
+                    } else if salt.len() > 64 {
+                        out.push(issue(
+                            ErrorCode::EncPassphraseSaltTooLong,
+                            with(&pp_path, PathSegment::key("salt")),
+                            format!("passphrase.salt length {} > 64", salt.len()),
                         ));
                     }
+                }
+                Some(_) => out.push(issue(
+                    ErrorCode::SchemaTypeMismatch,
+                    with(&pp_path, PathSegment::key("salt")),
+                    "passphrase.salt must be a CBOR byte string".to_string(),
+                )),
+            }
+            match map_get(pp_map, "params") {
+                None => out.push(issue(
+                    ErrorCode::SchemaMissingRequired,
+                    with(&pp_path, PathSegment::key("params")),
+                    "passphrase.params is required".to_string(),
+                )),
+                Some(params) => {
+                    text_keyed_map(
+                        params,
+                        &with(&pp_path, PathSegment::key("params")),
+                        ErrorCode::SchemaTypeMismatch,
+                        "passphrase.params must be a CBOR map",
+                        &mut out,
+                    );
+                }
+            }
+            for key in text_keys(pp_map) {
+                if !PASSPHRASE_KEYS.contains(&key) {
+                    out.push(issue(
+                        ErrorCode::SchemaUnknownField,
+                        with(&pp_path, PathSegment::key(key)),
+                        format!(
+                            "unrecognized key {} in passphrase block",
+                            quote_for_message(key)
+                        ),
+                    ));
                 }
             }
         }
@@ -2620,7 +2676,10 @@ fn enc_scheme1_schema_issues(
             out.push(issue(
                 ErrorCode::SchemaUnknownField,
                 with(enc_path, PathSegment::key(key)),
-                format!("unrecognized key '{key}' in a supported enc envelope"),
+                format!(
+                    "unrecognized key {} in a supported enc envelope",
+                    quote_for_message(key)
+                ),
             ));
         }
     }
@@ -2797,7 +2856,8 @@ fn check_slot_shape(
                 ErrorCode::EncSlotInvalidShape,
                 with(slot_path, PathSegment::key(key)),
                 format!(
-                    "slot carries unexpected key '{key}'; a slot is a 2-key map {{{}, wrap}}",
+                    "slot carries unexpected key {}; a slot is a 2-key map {{{}, wrap}}",
+                    quote_for_message(key),
                     descriptor.field
                 ),
             ));
@@ -2865,7 +2925,7 @@ fn check_passphrase_block(
         issues.push(issue(
             ErrorCode::EncPassphraseAlgUnsupported,
             with(pp_path, PathSegment::key("alg")),
-            format!("unknown passphrase kdf alg: {alg}"),
+            format!("unknown passphrase kdf alg: {}", quote_for_message(alg)),
         ));
         return; // no algorithm-specific params rule can apply
     }
@@ -2880,7 +2940,7 @@ fn check_passphrase_block(
             issues.push(issue(
                 ErrorCode::SchemaUnknownField,
                 with(&params_path, PathSegment::key(key)),
-                format!("unknown argon2id params field: {key}"),
+                format!("unknown argon2id params field: {}", quote_for_message(key)),
             ));
         }
     }
@@ -2959,7 +3019,7 @@ fn check_merkle_commit(commit: &CborValue, idx: usize, issues: &mut Vec<Validati
         None => issues.push(issue(
             ErrorCode::UnsupportedMerkleCommitAlg,
             with(&base, PathSegment::key("alg")),
-            format!("unknown merkle commitment alg: {alg}"),
+            format!("unknown merkle commitment alg: {}", quote_for_message(alg)),
         )),
         Some(expected) => {
             if let Some(root) = map_get(commit_map, "root").and_then(as_bytes) {
@@ -3015,25 +3075,27 @@ fn check_sig_entry(entry: &CborValue, idx: usize, issues: &mut Vec<ValidationIss
         return; // unreachable: the schema pass rejected non-map entries
     };
 
-    // Path-2 `cose_key` private-material guard runs FIRST: a leaked private
-    // scalar must be named even when the COSE_Sign1 is also malformed.
-    let cose_key = map_get(entry_map, "cose_key").and_then(as_bytes);
-    if let Some(key_bytes) = cose_key {
-        if let Some(key_issue) =
-            inspect_cose_key(key_bytes, idx, with(&base, PathSegment::key("cose_key")))
-        {
-            issues.push(key_issue);
-            return;
-        }
-    }
+    // The `cose_key` checks that hold under any algorithm run FIRST: a leaked
+    // private scalar must be named even when the COSE_Sign1 is also malformed.
+    let key_path = || with(&base, PathSegment::key("cose_key"));
+    let cose_key = match map_get(entry_map, "cose_key").and_then(as_bytes) {
+        Some(key_bytes) => match inspect_cose_key(key_bytes, idx, key_path()) {
+            Ok(key) => Some(key),
+            Err(key_issue) => {
+                issues.push(key_issue);
+                return;
+            }
+        },
+        None => None,
+    };
 
     let Some(cose_bytes) = map_get(entry_map, "cose_sign1").and_then(as_bytes) else {
         return; // unreachable: the schema pass requires a byte-string cose_sign1
     };
-    let cose = match decode_cose_sign1_structural(cose_bytes) {
+    let cose = match decode_cose_sign1(cose_bytes) {
         Ok(c) => c,
-        Err(message) => {
-            issues.push(issue(ErrorCode::MalformedSigCoseSign1, base, message));
+        Err(cause) => {
+            issues.push(issue(ErrorCode::MalformedSigCoseSign1, base, cause.detail));
             return;
         }
     };
@@ -3041,7 +3103,7 @@ fn check_sig_entry(entry: &CborValue, idx: usize, issues: &mut Vec<ValidationIss
     // Detached-only: the COSE_Sign1 payload MUST be CBOR null. An attached
     // payload — even zero-length — is rejected; a producer chaining a CIP-30
     // signData result must null the payload before embedding.
-    if cose.payload_present {
+    if cose.payload.is_some() {
         issues.push(issue(
             ErrorCode::MalformedSigCoseSign1,
             base,
@@ -3050,29 +3112,32 @@ fn check_sig_entry(entry: &CborValue, idx: usize, issues: &mut Vec<ValidationIss
         return;
     }
 
-    // Signature-algorithm registry check (info severity — signatures are
-    // optional, so an unrecognised algorithm never fails the record alone).
-    let alg = cose
+    // Signature-algorithm registry check (info severity: signatures are
+    // optional, so an unrecognised algorithm never fails the record alone). An
+    // absent `alg`, or one that is no integer, names no registered algorithm
+    // either.
+    let names_registered_alg = cose
         .protected_header
-        .as_ref()
-        .and_then(|h| int_keyed_get(h, 1))
-        .and_then(int_value);
-    if !alg.is_some_and(|a| KNOWN_SIG_ALG_IDS.contains(&a)) {
+        .alg()
+        .is_some_and(|a| KNOWN_SIG_ALG_IDS.contains(&a));
+    if !names_registered_alg {
         issues.push(issue(
             ErrorCode::SignatureUnsupported,
             base.clone(),
             "COSE_Sign1 protected alg not in {-8, -19}".to_string(),
         ));
+    } else if let Some(key) = &cose_key {
+        // What an inline key must look like is the algorithm's business: the
+        // Ed25519 shape is asked only of a signature that names Ed25519.
+        if let Some(key_issue) = inspect_ed25519_cose_key(key, idx, key_path()) {
+            issues.push(key_issue);
+            return;
+        }
     }
 
     // Path-1 (32-byte protected-header `kid`) and path-2 (`cose_key` sidecar)
     // are mutually exclusive.
-    let kid = cose
-        .protected_header
-        .as_ref()
-        .and_then(|h| int_keyed_get(h, 4));
-    let kid_32 = matches!(kid, Some(CborValue::Bytes(b)) if b.len() == 32);
-    if kid_32 && cose_key.is_some() {
+    if cose.protected_header.kid().is_some() && cose_key.is_some() {
         issues.push(issue(
             ErrorCode::SigEntryKidCoseKeyConflict,
             base,
@@ -3083,55 +3148,135 @@ fn check_sig_entry(entry: &CborValue, idx: usize, issues: &mut Vec<ValidationIss
     }
 }
 
-// COSE_Key inspector (path-2 `sigs[i].cose_key` blob). Two structural checks:
-//   1. Private-material guard (FIRST). COSE_Key label `-4` (the private scalar
-//      `d` for OKP / EC2 per RFC 9052 §7.1) → SIG_PRIVATE_KEY_LEAKED.
-//      Publishing a private key on the permanent ledger is catastrophic and
-//      irreversible, so this is a load-bearing producer-side preflight.
-//   2. Positive-shape guard: `kty = 1` (OKP), `crv = 6` (Ed25519), and a
-//      32-byte `-2` (x). Any failure → MALFORMED_SIG_COSE_SIGN1.
-fn inspect_cose_key(key_bytes: &[u8], i: usize, path: Vec<PathSegment>) -> Option<ValidationIssue> {
+/// A CBOR value that can be a COSE label or a COSE key type: an integer or a
+/// text string.
+fn is_cose_label(value: &CborValue) -> bool {
+    matches!(
+        value,
+        CborValue::Unsigned(_) | CborValue::Negative(_) | CborValue::Text(_)
+    )
+}
+
+/// The label under which a COSE_Key carries private key material, if it does.
+///
+/// The labels are those of the IANA COSE Key Type Parameters registry, by key
+/// type (label 1): RSA (3) carries the private exponent, the primes and the
+/// CRT values under -3 to -12, a symmetric key (4) is its own secret under -1,
+/// and an algorithm key pair (7) carries `priv` under -2. OKP (1) and EC2 (2)
+/// carry the private scalar `d` under -4.
+///
+/// Label -4 counts as private under every key type, also one that is absent,
+/// unregistered or misshapen: a key that cannot be classified must not slip a
+/// private scalar past the guard.
+fn private_key_label(key: &[(CborValue, CborValue)]) -> Option<i64> {
+    if int_keyed_get(key, -4).is_some() {
+        return Some(-4);
+    }
+    let by_key_type: &[i64] = match int_keyed_get(key, 1).and_then(int_value) {
+        Some(3) => &[-3, -5, -6, -7, -8, -9, -10, -11, -12],
+        Some(4) => &[-1],
+        Some(7) => &[-2],
+        _ => &[],
+    };
+    by_key_type
+        .iter()
+        .copied()
+        .find(|label| int_keyed_get(key, *label).is_some())
+}
+
+/// Whether an encoded COSE_Key carries private key material. Bytes that are
+/// not a canonical CBOR map carry none that could be read.
+pub(crate) fn cose_key_holds_private_material(key_bytes: &[u8]) -> bool {
+    match decode_canonical_cbor(key_bytes) {
+        Ok(CborValue::Map(key)) => private_key_label(&key).is_some(),
+        _ => false,
+    }
+}
+
+// COSE_Key inspector (path-2 `sigs[i].cose_key` blob): the checks that hold
+// whatever algorithm the signature names. Returns the decoded map.
+//   1. Private-material guard (FIRST) → SIG_PRIVATE_KEY_LEAKED. Publishing a
+//      private key on the permanent ledger is catastrophic and irreversible,
+//      so this is a load-bearing producer-side preflight.
+//   2. Well-formedness (RFC 9052 section 7): a map whose labels are integers
+//      or text strings and that names its key type under label 1. Any failure
+//      → MALFORMED_SIG_COSE_SIGN1.
+fn inspect_cose_key(
+    key_bytes: &[u8],
+    i: usize,
+    path: Vec<PathSegment>,
+) -> Result<Vec<(CborValue, CborValue)>, ValidationIssue> {
     let decoded = match decode_canonical_cbor(key_bytes) {
         Ok(v) => v,
         Err(cause) => {
-            return Some(issue(
+            return Err(issue(
                 ErrorCode::MalformedSigCoseSign1,
                 path,
                 format!("sigs[{i}].cose_key failed to decode as cbor<COSE_Key>: {cause}"),
             ));
         }
     };
-    // A COSE_Key map is int-keyed; the label lookups below simply miss on any
-    // other decoded shape, failing the positive kty check.
-    let get_label = |label: i64| -> Option<&CborValue> {
-        as_map(&decoded).and_then(|pairs| int_keyed_get(pairs, label))
+    let CborValue::Map(key) = decoded else {
+        return Err(issue(
+            ErrorCode::MalformedSigCoseSign1,
+            path,
+            format!("sigs[{i}].cose_key must be a COSE_Key map with a kty (label 1)"),
+        ));
     };
 
-    if get_label(-4).is_some() {
-        return Some(issue(
+    if let Some(label) = private_key_label(&key) {
+        return Err(issue(
             ErrorCode::SigPrivateKeyLeaked,
             path,
-            "cose_key carries COSE_Key private-key material (label -4, the OKP/EC2 private \
-             scalar d); publishing a private key on the permanent ledger is forbidden"
-                .to_string(),
+            format!(
+                "cose_key carries private key material (COSE_Key label {label}); publishing a \
+                 private key on the permanent ledger is forbidden"
+            ),
         ));
     }
 
-    if get_label(1) != Some(&CborValue::Unsigned(1)) {
+    if !key.iter().all(|(label, _)| is_cose_label(label)) {
+        return Err(issue(
+            ErrorCode::MalformedSigCoseSign1,
+            path,
+            format!("sigs[{i}].cose_key COSE_Key labels must be integers or text strings"),
+        ));
+    }
+    if !int_keyed_get(&key, 1).is_some_and(is_cose_label) {
+        return Err(issue(
+            ErrorCode::MalformedSigCoseSign1,
+            path,
+            format!(
+                "sigs[{i}].cose_key COSE_Key kty (label 1) must be an integer or a text string"
+            ),
+        ));
+    }
+    Ok(key)
+}
+
+// The shape an Ed25519 signature needs from its inline key: `kty = 1` (OKP),
+// `crv = 6` (Ed25519), and a 32-byte `-2` (x). Asked only when the signature
+// names an Ed25519 algorithm. Any failure → MALFORMED_SIG_COSE_SIGN1.
+fn inspect_ed25519_cose_key(
+    key: &[(CborValue, CborValue)],
+    i: usize,
+    path: Vec<PathSegment>,
+) -> Option<ValidationIssue> {
+    if int_keyed_get(key, 1) != Some(&CborValue::Unsigned(1)) {
         return Some(issue(
             ErrorCode::MalformedSigCoseSign1,
             path,
             format!("sigs[{i}].cose_key COSE_Key kty (label 1) must be 1 (OKP)"),
         ));
     }
-    if get_label(-1) != Some(&CborValue::Unsigned(6)) {
+    if int_keyed_get(key, -1) != Some(&CborValue::Unsigned(6)) {
         return Some(issue(
             ErrorCode::MalformedSigCoseSign1,
             path,
             format!("sigs[{i}].cose_key COSE_Key crv (label -1) must be 6 (Ed25519)"),
         ));
     }
-    match get_label(-2) {
+    match int_keyed_get(key, -2) {
         Some(CborValue::Bytes(x)) if x.len() == 32 => None,
         _ => Some(issue(
             ErrorCode::MalformedSigCoseSign1,
@@ -3144,71 +3289,7 @@ fn inspect_cose_key(key_bytes: &[u8], i: usize, path: Vec<PathSegment>) -> Optio
     }
 }
 
-/// A minimally decoded COSE_Sign1 structure.
-///
-/// The structural validator needs only the protected header map (to read `alg`
-/// and `kid`) and whether the payload is present (detached form requires null).
-struct CoseSign1Structural {
-    protected_header: Option<Vec<(CborValue, CborValue)>>,
-    payload_present: bool,
-}
-
-/// Structurally decode a COSE_Sign1 blob, reproducing the cross-SDK
-/// accept/reject rules: a 4-element array, a byte-string protected header
-/// (zero-length `0x40` for an empty header — the wrapped-empty-map form is
-/// rejected), a map unprotected header, a `bstr / null` payload, and a 64-byte
-/// signature.
-///
-/// Returns the error message on rejection; the caller surfaces it as
-/// [`ErrorCode::MalformedSigCoseSign1`].
-fn decode_cose_sign1_structural(data: &[u8]) -> Result<CoseSign1Structural, String> {
-    let arr = decode_canonical_cbor(data).map_err(|_| "cose decode failed".to_string())?;
-    let elems = match arr {
-        CborValue::Array(a) if a.len() == 4 => a,
-        _ => return Err("expected 4-element array".to_string()),
-    };
-    let CborValue::Bytes(protected_bytes) = &elems[0] else {
-        return Err("protected_bytes must be bytes".to_string());
-    };
-    if !matches!(&elems[1], CborValue::Map(_)) {
-        return Err("unprotected header must be map".to_string());
-    }
-    let payload_present = match &elems[2] {
-        CborValue::Null => false,
-        CborValue::Bytes(_) => true,
-        _ => return Err("payload must be bytes or null".to_string()),
-    };
-    match &elems[3] {
-        CborValue::Bytes(sig) if sig.len() == 64 => {}
-        _ => return Err("signature must be 64 bytes".to_string()),
-    }
-
-    let protected_header = if protected_bytes.is_empty() {
-        None
-    } else {
-        let decoded = decode_canonical_cbor(protected_bytes)
-            .map_err(|_| "protected header decode failed".to_string())?;
-        let map = match decoded {
-            CborValue::Map(m) => m,
-            _ => return Err("protected header must decode to map".to_string()),
-        };
-        // An empty protected header MUST encode as the zero-length bstr 0x40,
-        // not as a 1-byte bstr wrapping an empty map.
-        if map.is_empty() {
-            return Err(
-                "empty protected header must encode as 0x40 (zero-length bstr)".to_string(),
-            );
-        }
-        Some(map)
-    };
-
-    Ok(CoseSign1Structural {
-        protected_header,
-        payload_present,
-    })
-}
-
-// --- int-keyed map helpers (COSE_Key / COSE protected header) ---
+// --- int-keyed map helpers (COSE_Key) ---
 
 /// Interpret a CBOR integer value as `i64` (uint or nint within range).
 fn int_value(value: &CborValue) -> Option<i64> {
@@ -3453,199 +3534,6 @@ fn sig_from_cbor(value: &CborValue) -> Option<SigEntry> {
     })
 }
 
-// ===========================================================================
-// Label 309 CID profile
-// ===========================================================================
-
-/// Whether a CID conforms to the Label 309 profile for `ipfs://` URIs.
-///
-/// Accepts CIDv0 (`Qm` prefix, base58btc, sha2-256 multihash) and CIDv1
-/// (multibase prefix + version 0x01 + codec + multihash) per the closed
-/// profile:
-///
-/// - Multibase: `b`, `B`, `f`, `F`, `z`
-/// - Multicodec: `0x55` (raw), `0x70` (dag-pb), `0x71` (dag-cbor)
-/// - Multihash: `0x12` (sha2-256, 32 B), `0xb220` (blake2b-256, 32 B)
-#[must_use]
-pub fn validate_cid_profile(cid: &str) -> bool {
-    if cid.is_empty() {
-        return false;
-    }
-    // CIDv0: a base58btc-encoded sha2-256 multihash. Decode the WHOLE string
-    // and verify the multihash prefix (0x12 = sha2-256, 0x20 = 32-byte digest)
-    // and total length (34 bytes); a `Qm` prefix alone is not sufficient.
-    if cid.starts_with("Qm") {
-        return match decode_base58btc(cid) {
-            Some(decoded) => decoded.len() == 34 && decoded[0] == 0x12 && decoded[1] == 0x20,
-            None => false,
-        };
-    }
-    // CIDv1: multibase + binary CID body.
-    let mb_prefix = cid.as_bytes()[0] as char;
-    if !matches!(mb_prefix, 'b' | 'B' | 'f' | 'F' | 'z') {
-        return false;
-    }
-    let bytes = match decode_multibase(mb_prefix, &cid[1..]) {
-        Some(b) => b,
-        None => return false,
-    };
-    if bytes.len() < 4 {
-        return false;
-    }
-    // CIDv1 layout: <version varint> <multicodec varint> <multihash>
-    let (version, pos) = match read_varint(&bytes, 0) {
-        Some(v) => v,
-        None => return false,
-    };
-    if version != 1 {
-        return false;
-    }
-    let (codec, pos) = match read_varint(&bytes, pos) {
-        Some(v) => v,
-        None => return false,
-    };
-    if !matches!(codec, 0x55 | 0x70 | 0x71) {
-        return false;
-    }
-    let (mh_code, pos) = match read_varint(&bytes, pos) {
-        Some(v) => v,
-        None => return false,
-    };
-    let (digest_len, pos) = match read_varint(&bytes, pos) {
-        Some(v) => v,
-        None => return false,
-    };
-    let expected = match mh_code {
-        0x12 | 0xb220 => 32u64,
-        _ => return false,
-    };
-    if digest_len != expected {
-        return false;
-    }
-    pos + digest_len as usize == bytes.len()
-}
-
-fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
-    let mut value: u64 = 0;
-    let mut shift = 0u32;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        value |= u64::from(b & 0x7f) << shift;
-        i += 1;
-        if b & 0x80 == 0 {
-            return Some((value, i));
-        }
-        shift += 7;
-        if shift > 28 {
-            return None; // overflow guard; the profile uses ≤ 16-bit codes
-        }
-    }
-    None
-}
-
-// Multibase decoders for the closed set the CID profile admits.
-//
-// The body is decoded VERBATIM against the case the prefix advertises — never
-// case-folded. RFC 4648 base32/base16 each have a distinct lower- and
-// upper-case multibase prefix (`b`/`B`, `f`/`F`); a body whose case disagrees
-// with its prefix is not a canonical CID and is rejected (the mismatched
-// character is absent from the advertised alphabet), not silently folded into
-// the advertised case.
-fn decode_multibase(prefix: char, body: &str) -> Option<Vec<u8>> {
-    match prefix {
-        'b' => decode_base32(body, false),
-        'B' => decode_base32(body, true),
-        'f' => decode_base16(body, false),
-        'F' => decode_base16(body, true),
-        'z' => decode_base58btc(body),
-        _ => None,
-    }
-}
-
-fn decode_base16(s: &str, upper: bool) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_digit(bytes[i], upper)?;
-        let lo = hex_digit(bytes[i + 1], upper)?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
-fn hex_digit(b: u8, upper: bool) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' if !upper => Some(b - b'a' + 10),
-        b'A'..=b'F' if upper => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_base32(s: &str, upper: bool) -> Option<Vec<u8>> {
-    let alphabet: &[u8] = if upper {
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-    } else {
-        b"abcdefghijklmnopqrstuvwxyz234567"
-    };
-    // Multibase strips padding per spec; accept either form for robustness.
-    let trimmed = s.trim_end_matches('=');
-    let mut out: Vec<u8> = Vec::new();
-    let mut buf: u32 = 0;
-    let mut bits = 0u32;
-    for ch in trimmed.bytes() {
-        let idx = alphabet.iter().position(|&a| a == ch)? as u32;
-        buf = (buf << 5) | idx;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn decode_base58btc(s: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    if s.is_empty() {
-        return Some(Vec::new());
-    }
-    let chars = s.as_bytes();
-    let mut zeros = 0;
-    while zeros < chars.len() && chars[zeros] == b'1' {
-        zeros += 1;
-    }
-    let size = (chars.len() - zeros) * 733 / 1000 + 1;
-    let mut b256 = vec![0u8; size];
-    let mut length = 0;
-    for &ch in &chars[zeros..] {
-        let mut carry = ALPHABET.iter().position(|&a| a == ch)? as u32;
-        let mut k = 0;
-        let mut j = size;
-        while j > 0 && (carry != 0 || k < length) {
-            j -= 1;
-            carry += 58 * u32::from(b256[j]);
-            b256[j] = (carry % 256) as u8;
-            carry /= 256;
-            k += 1;
-        }
-        length = k;
-    }
-    let mut it = size - length;
-    while it < size && b256[it] == 0 {
-        it += 1;
-    }
-    let mut out = vec![0u8; zeros];
-    out.extend_from_slice(&b256[it..]);
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3667,22 +3555,17 @@ mod tests {
     }
 
     #[test]
-    fn encode_minimal_round_trips_through_validator() {
-        let bytes = encode_poe_record(&minimal_record()).unwrap();
-        let result = validate_poe_record(&bytes, &ValidatorOptions::default());
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn body_encoding_strips_sigs_only() {
         let mut with_sigs = minimal_record();
         with_sigs.sigs = Some(vec![SigEntry {
             cose_sign1: vec![0x99u8; 64],
             cose_key: None,
         }]);
-        let body = encode_record_body_for_signing(&with_sigs).unwrap();
-        let without = encode_poe_record(&minimal_record()).unwrap();
+        let options = EncodeRecordOptions::default();
+        let body = encode_record_body_for_signing(&with_sigs, &options).unwrap();
+        let without = encode_poe_record(&minimal_record(), &options).unwrap();
         assert_eq!(body, without);
+        assert_eq!(encode_signed_record_body(&with_sigs).unwrap(), without);
     }
 
     #[test]

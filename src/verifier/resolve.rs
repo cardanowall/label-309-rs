@@ -1,524 +1,766 @@
-//! Cardano explorer resolution with the transaction-reference integrity
-//! binding.
+//! Resolving a transaction: an ordered chain of explorers (Koios-compatible
+//! endpoints, then Blockfrost when a project id is given), with the bytes of
+//! every answer bound to the requested hash before anything is read out of
+//! them.
 //!
-//! The resolver fetches the producer's RAW on-chain transaction CBOR (never an
-//! explorer's lossy JSON metadata projection — re-encoding from JSON cannot
-//! reproduce the byte-exact signing input) plus the explorer-asserted chain
-//! facts (confirmation depth, block time, block slot). **Before anything is
-//! read out of a fetched response**, the response is hash-bound to the
-//! requested transaction reference: `blake2b-256` over the fetched body bytes
-//! must equal the requested transaction hash, and `blake2b-256` over the
-//! fetched auxiliary-data bytes must equal the verified body's
-//! `auxiliary_data_hash`. A response failing either binding carries provably
-//! wrong bytes and is discarded; the next provider in the chain is tried.
+//! The raw transaction is fetched, never an explorer's JSON rendering of its
+//! metadata: a rendering loses the exact bytes a signature was made over.
 //!
-//! Three negative outcomes are distinguished across the provider chain:
+//! What the binding establishes is certain: these bytes are the transaction.
+//! What it cannot establish is stated by the explorer: that the transaction
+//! is in a block, at which height, slot and time. Those chain facts are
+//! checked for shape and against the transaction itself, and `min_explorers`
+//! lets a caller require that several explorers agree on them.
 //!
-//! - `TX_NOT_FOUND` — a provider definitively answered that it knows no
-//!   transaction under the requested hash, and no other provider yielded one.
-//!   A single provider's negative answer is not chain-authoritative, so every
-//!   remaining provider is consulted first.
-//! - `TX_INTEGRITY_MISMATCH` — at least one provider actively served bytes
-//!   that fail the binding, and no provider's response survived it. Provable
-//!   against the providers, never the record.
-//! - `PROVIDER_UNAVAILABLE` — every provider was unreachable or returned no
-//!   usable response.
+//! When nobody serves, the outcome follows the strongest evidence seen:
 //!
-//! Every outbound call routes through the verifier's single egress point and
-//! lands on the report's audit trail.
+//! - `TX_INTEGRITY_MISMATCH`: an explorer served bytes of another
+//!   transaction;
+//! - `TX_NOT_FOUND`: an explorer answered that it knows no such transaction;
+//! - `PROVIDER_UNAVAILABLE`: no explorer gave a usable answer.
+//!
+//! One explorer's "not found" is not the chain's, so the others are still
+//! asked.
 
 use serde_json::Value;
 
-use crate::poe_standard::ErrorCode;
-use crate::verifier::cbor_walker::{bind_transaction, slice_tx, TxSlices};
-use crate::verifier::egress::GatewayFetcher;
-use crate::verifier::fetch::{FetchOutboundOptions, HttpMethod, HttpPurpose, OutboundError};
+use crate::poe_standard::{quote_for_message, ErrorCode};
+use crate::verifier::cbor_walker::{bind_transaction_bytes, BoundTransaction, TxSlices};
+use crate::verifier::fetch::{
+    collect_body, default_transport, denied_host_of, wrap_fetch_outbound, Egress, EgressOptions,
+    EgressRequest, FetchTransport, HttpCallRecord, HttpMethod, HttpPurpose, OutboundError,
+    VerifyLimits, EXPLORER_ANSWER_MAX_BYTES,
+};
+use crate::verifier::input::{
+    check_explorers, check_limits, check_tx_hash, Explorer, ExplorerSettings, MAX_BLOCK_TIME,
+    MAX_SAFE_INTEGER,
+};
+use crate::verifier::tx_body::{
+    is_on_network, network_of_tx_body, other_network_message, slot_is_within_validity_interval,
+};
+use crate::verifier::types::{CardanoNetwork, ChainFactSource, ExplorerProvider, VerifyRunError};
 
-/// The default Koios mainnet explorer base URL.
-pub const KOIOS_MAINNET_URL: &str = "https://api.koios.rest/api/v1";
-
-/// The Blockfrost mainnet host (used only when a project id is supplied).
-pub const BLOCKFROST_MAINNET_HOST: &str = "https://cardano-mainnet.blockfrost.io/api/v0";
-
-/// A resolved, integrity-bound transaction plus its explorer-asserted facts.
-#[derive(Debug, Clone)]
-pub struct ResolvedTx {
-    /// The raw on-chain transaction CBOR, exactly as fetched.
-    pub tx_cbor: Vec<u8>,
-    /// The byte-faithful body / witness-set / auxiliary-data slices, already
-    /// bound to the requested transaction hash.
-    pub slices: TxSlices,
-    /// Explorer-asserted confirmation depth in blocks (tip block = 1).
-    pub confirmation_depth: u32,
-    /// Explorer-asserted block time (integer POSIX seconds UTC).
-    pub block_time: u64,
-    /// Explorer-asserted block slot.
-    pub block_slot: u64,
+/// What [`resolve_cardano_tx`] takes.
+pub struct ResolveCardanoTxInput<'a> {
+    /// 64 hexadecimal characters, in either case.
+    pub tx_hash: String,
+    /// The network the transaction is looked for on.
+    pub cardano_network: CardanoNetwork,
+    /// Koios-compatible base addresses, asked in order. Absent means the
+    /// public Koios endpoint of the network.
+    pub cardano_gateway_chain: Option<Vec<String>>,
+    /// Adds the Blockfrost endpoint of the network after the Koios chain.
+    pub blockfrost_project_id: Option<String>,
+    /// How many explorers must serve the transaction and agree on its block
+    /// time and slot. They are asked in order until that many agree.
+    /// Defaults to 1.
+    pub min_explorers: Option<u32>,
+    /// How long the resolution waits (see [`VerifyLimits`]).
+    pub limits: VerifyLimits,
+    /// Hosts that are never contacted.
+    pub deny_hosts: Option<Vec<String>>,
+    /// Asked whether the caller gave the resolution up.
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+    /// The transport every request goes through. Absent means the production
+    /// transport (with the `client` feature).
+    pub fetch_outbound: Option<&'a dyn FetchTransport>,
 }
 
-/// The terminal outcome of an exhausted resolve.
-#[derive(Debug, Clone, thiserror::Error)]
+impl ResolveCardanoTxInput<'_> {
+    /// A transaction hash, looked for on mainnet at the default explorer.
+    #[must_use]
+    pub fn new(tx_hash: impl Into<String>) -> Self {
+        Self {
+            tx_hash: tx_hash.into(),
+            cardano_network: CardanoNetwork::Mainnet,
+            cardano_gateway_chain: None,
+            blockfrost_project_id: None,
+            min_explorers: None,
+            limits: VerifyLimits::default(),
+            deny_hosts: None,
+            cancel: None,
+            fetch_outbound: None,
+        }
+    }
+}
+
+/// A transaction that is bound to its hash, with the chain facts the
+/// explorers stated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTx {
+    /// Lower case.
+    pub tx_hash: String,
+    /// The network the run asked about. A transaction whose own body names
+    /// another one is not resolved; a body that names none does not confirm
+    /// it.
+    pub network: CardanoNetwork,
+    /// The raw transaction, bound to `tx_hash`.
+    pub tx_cbor: Vec<u8>,
+    /// Its body, witness set and auxiliary data, byte for byte.
+    pub slices: TxSlices,
+    /// Depth in blocks, the smallest that the explorers which agree state:
+    /// depth 1 is the tip block.
+    pub confirmation_depth: u64,
+    /// POSIX seconds UTC.
+    pub block_time: u64,
+    /// The slot of the including block.
+    pub block_slot: u64,
+    /// Every explorer that served the chain facts, in the order asked. One
+    /// whose block differs from `block_time` and `block_slot` was outvoted.
+    pub sources: Vec<ChainFactSource>,
+}
+
+/// Why no transaction was resolved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}: {message}", code.code())]
 pub struct ResolveFailure {
     /// `TX_NOT_FOUND`, `PROVIDER_UNAVAILABLE`, `TX_INTEGRITY_MISMATCH`, or
-    /// `SERVICE_INDEPENDENCE_VIOLATION`.
+    /// `SERVICE_INDEPENDENCE_VIOLATION` when an explorer of the run is on
+    /// the deny list.
     pub code: ErrorCode,
-    /// A human-readable description of the terminal failure.
+    /// What happened, for a person.
     pub message: String,
 }
 
-/// One provider's non-success outcome, aggregated across the chain.
-enum ProviderFailure {
-    /// The provider definitively answered "no such transaction".
-    NotFound(String),
-    /// The provider was unreachable or returned no usable response.
-    Unavailable(String),
-    /// The provider served bytes that failed the integrity binding.
-    IntegrityMismatch(String),
-    /// The call targeted a deny-listed host: a hard stop for the whole run.
-    Deny(String),
+/// What a resolution came to, with one row per request it made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveOutcome {
+    /// The transaction, or why there is none.
+    pub result: Result<ResolvedTx, ResolveFailure>,
+    /// Every request, in the order they were made, whatever its outcome.
+    pub audit_trail: Vec<HttpCallRecord>,
 }
 
-/// Resolve a transaction through the configured explorer chain.
-///
-/// Iterates the Koios-compatible explorers in order, then the Blockfrost
-/// fallback when a project id is configured. Each provider's response is
-/// integrity-bound before acceptance; a provider whose bytes fail the binding
-/// is discarded and the next is tried. A deny-host violation aborts the whole
-/// chain immediately (rotating providers must not mask a service-independence
-/// violation).
+/// Fetch a transaction from the configured explorers, bind its bytes to the
+/// hash, and read its chain facts.
 ///
 /// # Errors
 ///
-/// Returns [`ResolveFailure`] when no provider yields a bound transaction,
-/// with the code aggregated across the chain: a deny-host hit dominates, then
-/// `TX_INTEGRITY_MISMATCH` (a provider actively served wrong bytes), then
-/// `TX_NOT_FOUND` (a definitive negative answer), then `PROVIDER_UNAVAILABLE`.
+/// [`VerifyRunError::Input`] for an argument that cannot be worked with, and
+/// [`VerifyRunError::Cancelled`] when the caller gave the resolution up.
+/// Every other outcome is returned.
 pub fn resolve_cardano_tx(
-    tx_hash: &str,
-    cardano_gateway_chain: Option<&[String]>,
-    blockfrost_project_id: Option<&str>,
-    fetcher: &mut GatewayFetcher<'_>,
-) -> Result<ResolvedTx, ResolveFailure> {
-    // The requested reference must be a 32-byte hash for any binding to be
-    // possible; a malformed reference can match no transaction on any chain.
-    let Ok(requested_hash) = crate::hex::decode(tx_hash) else {
-        return Err(ResolveFailure {
-            code: ErrorCode::TxNotFound,
-            message: format!("transaction hash {tx_hash:?} is not hex"),
-        });
-    };
-    if requested_hash.len() != 32 {
-        return Err(ResolveFailure {
-            code: ErrorCode::TxNotFound,
-            message: format!(
-                "transaction hash must be 32 bytes (64 hex chars); got {} bytes",
-                requested_hash.len()
-            ),
-        });
-    }
+    input: &ResolveCardanoTxInput<'_>,
+) -> Result<ResolveOutcome, VerifyRunError> {
+    let tx_hash = check_tx_hash(&input.tx_hash)?;
+    let settings = check_explorers(
+        input.cardano_network,
+        input.cardano_gateway_chain.as_deref(),
+        input.blockfrost_project_id.as_deref(),
+        input.min_explorers,
+    )?;
+    check_limits(&input.limits)?;
 
-    // `None` selects the default single-Koios chain; an explicit empty slice
-    // means "no Koios explorers" (the caller routes straight to Blockfrost) —
-    // the empty case must NOT fall back to the default, or a Blockfrost-only
-    // verify would issue a doomed Koios call first.
-    let default_chain = [KOIOS_MAINNET_URL.to_string()];
-    let chain: &[String] = match cardano_gateway_chain {
-        Some(c) => c,
-        None => &default_chain,
-    };
-
-    let mut not_found: Option<String> = None;
-    let mut integrity_mismatch: Option<String> = None;
-    let mut unavailable: Option<String> = None;
-
-    let mut absorb = |failure: ProviderFailure| -> Option<ResolveFailure> {
-        match failure {
-            ProviderFailure::Deny(message) => Some(ResolveFailure {
-                code: ErrorCode::ServiceIndependenceViolation,
-                message,
-            }),
-            ProviderFailure::NotFound(m) => {
-                not_found.get_or_insert(m);
-                None
-            }
-            ProviderFailure::IntegrityMismatch(m) => {
-                integrity_mismatch.get_or_insert(m);
-                None
-            }
-            ProviderFailure::Unavailable(m) => {
-                unavailable.get_or_insert(m);
-                None
-            }
+    let default;
+    let transport: &dyn FetchTransport = match input.fetch_outbound {
+        Some(transport) => transport,
+        None => {
+            default = default_transport();
+            &default
         }
     };
-
-    for koios_url in chain {
-        match resolve_via_koios(tx_hash, &requested_hash, koios_url, fetcher) {
-            Ok(resolved) => return Ok(resolved),
-            Err(failure) => {
-                if let Some(terminal) = absorb(failure) {
-                    return Err(terminal);
-                }
-            }
-        }
+    let egress = wrap_fetch_outbound(
+        transport,
+        EgressOptions {
+            deny_hosts: input.deny_hosts.as_deref().unwrap_or_default(),
+            limits: input.limits,
+            cancel: input.cancel,
+        },
+    );
+    let result = resolve_through_egress(&tx_hash, &settings, &egress)?;
+    // A resolution that was given up has no outcome, whatever it had come to.
+    if egress.is_cancelled() {
+        return Err(VerifyRunError::Cancelled);
     }
-
-    if let Some(project_id) = blockfrost_project_id {
-        match resolve_via_blockfrost(tx_hash, &requested_hash, project_id, fetcher) {
-            Ok(resolved) => return Ok(resolved),
-            Err(failure) => {
-                if let Some(terminal) = absorb(failure) {
-                    return Err(terminal);
-                }
-            }
-        }
-    }
-
-    if let Some(message) = integrity_mismatch {
-        return Err(ResolveFailure {
-            code: ErrorCode::TxIntegrityMismatch,
-            message,
-        });
-    }
-    if let Some(message) = not_found {
-        return Err(ResolveFailure {
-            code: ErrorCode::TxNotFound,
-            message,
-        });
-    }
-    Err(ResolveFailure {
-        code: ErrorCode::ProviderUnavailable,
-        message: unavailable.unwrap_or_else(|| "no provider was configured".to_string()),
+    Ok(ResolveOutcome {
+        result,
+        audit_trail: egress.into_audit_trail(),
     })
 }
 
-/// Slice and bind one provider's fetched transaction CBOR.
-fn bind_fetched_tx(
-    requested_hash: &[u8],
+/// What one explorer came to.
+enum Attempt {
+    Served(Box<Served>),
+    NotFound(String),
+    IntegrityMismatch(String),
+    Unusable(String),
+}
+
+struct Served {
     tx_cbor: Vec<u8>,
-    provider: &str,
-) -> Result<(Vec<u8>, TxSlices), ProviderFailure> {
-    // A response that does not even walk as a transaction is unusable — the
-    // binding cannot be evaluated, so this is unavailability, not provable
-    // provider misbehaviour.
-    let slices = slice_tx(&tx_cbor).map_err(|e| {
-        ProviderFailure::Unavailable(format!("{provider}: fetched tx CBOR is unreadable: {e}"))
-    })?;
-    bind_transaction(requested_hash, &slices.tx_body, slices.aux_data.as_deref())
-        .map_err(|e| ProviderFailure::IntegrityMismatch(format!("{provider}: {}", e.message)))?;
-    Ok((tx_cbor, slices))
+    slices: TxSlices,
+    url: String,
+    provider: ExplorerProvider,
+    confirmation_depth: u64,
+    block_time: u64,
+    block_slot: u64,
 }
 
-/// Classify an outbound error: a deny-host violation is a hard stop; every
-/// other transport error is this provider's unavailability.
-fn classify_outbound(e: &OutboundError) -> ProviderFailure {
-    match e {
-        OutboundError::DenyHost { .. } => ProviderFailure::Deny(e.to_string()),
-        _ => ProviderFailure::Unavailable(e.to_string()),
+impl Served {
+    fn names_the_block_of(&self, other: &Served) -> bool {
+        self.block_time == other.block_time && self.block_slot == other.block_slot
     }
-}
 
-fn json_post_options(body: String) -> FetchOutboundOptions {
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Post, HttpPurpose::Cardano);
-    opts.headers = vec![
-        ("content-type".to_string(), "application/json".to_string()),
-        ("accept".to_string(), "application/json".to_string()),
-    ];
-    opts.body = Some(body);
-    opts
-}
-
-fn resolve_via_koios(
-    tx_hash: &str,
-    requested_hash: &[u8],
-    koios_url: &str,
-    fetcher: &mut GatewayFetcher<'_>,
-) -> Result<ResolvedTx, ProviderFailure> {
-    let body = format!("{{\"_tx_hashes\":[\"{tx_hash}\"]}}");
-
-    let cbor_res = fetcher
-        .fetch(
-            &format!("{koios_url}/tx_cbor"),
-            &json_post_options(body.clone()),
-        )
-        .map_err(|e| classify_outbound(&e))?;
-    if cbor_res.status != 200 {
-        return Err(ProviderFailure::Unavailable(format!(
-            "koios_tx_cbor_{}",
-            cbor_res.status
-        )));
-    }
-    let cbor_json = parse_json(&cbor_res.bytes)?;
-    let arr = cbor_json
-        .as_array()
-        .ok_or_else(|| ProviderFailure::Unavailable("koios_tx_cbor_not_an_array".to_string()))?;
-    // An empty result set is Koios's definitive "I know no such transaction".
-    if arr.is_empty() {
-        return Err(ProviderFailure::NotFound(format!(
-            "koios at {koios_url} knows no transaction {tx_hash}"
-        )));
-    }
-    let cbor_entry = arr[0]
-        .as_object()
-        .ok_or_else(|| ProviderFailure::Unavailable("koios_tx_cbor_malformed_entry".to_string()))?;
-    let cbor_field = cbor_entry
-        .get("cbor")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ProviderFailure::Unavailable("koios_tx_cbor_missing_cbor_field".to_string())
-        })?;
-    let tx_cbor = hex_to_bytes(cbor_field)?;
-
-    // Bind BEFORE reading chain facts: nothing is consumed from an unbound
-    // response. (An entry-level tx_hash echo needs no separate check — the
-    // body-hash recomputation subsumes it.)
-    let (tx_cbor, slices) = bind_fetched_tx(requested_hash, tx_cbor, koios_url)?;
-
-    let info_res = fetcher
-        .fetch(&format!("{koios_url}/tx_info"), &json_post_options(body))
-        .map_err(|e| classify_outbound(&e))?;
-    if info_res.status != 200 {
-        return Err(ProviderFailure::Unavailable(format!(
-            "koios_tx_info_{}",
-            info_res.status
-        )));
-    }
-    let info_json = parse_json(&info_res.bytes)?;
-    let info_arr = info_json
-        .as_array()
-        .ok_or_else(|| ProviderFailure::Unavailable("koios_tx_info_not_an_array".to_string()))?;
-    if info_arr.is_empty() {
-        return Err(ProviderFailure::NotFound(format!(
-            "koios at {koios_url} knows no transaction {tx_hash}"
-        )));
-    }
-    let info_entry = info_arr[0]
-        .as_object()
-        .ok_or_else(|| ProviderFailure::Unavailable("koios_tx_info_malformed_entry".to_string()))?;
-
-    // Confirmation depth is counted in BLOCKS: tip height − including-block
-    // height + 1 (tip block = depth 1). A provider-supplied
-    // `num_confirmations` field is the same explorer-asserted quantity and is
-    // accepted when present; otherwise the tip height is fetched and the
-    // formula applied. Slots are never used for depth (the active-slot
-    // coefficient would inflate a slot-difference count ~20x).
-    let confirmation_depth = match info_entry.get("num_confirmations") {
-        Some(v) if !v.is_null() => served_depth(
-            require_non_negative_int(Some(v), "num_confirmations")?,
-            koios_url,
-            "num_confirmations",
-        )?,
-        _ => {
-            let tx_block_height =
-                require_non_negative_int(info_entry.get("block_height"), "block_height")?;
-            let tip_height = fetch_koios_tip_height(koios_url, fetcher)?;
-            depth_from_heights(tip_height, tx_block_height, koios_url)?
+    fn source(&self) -> ChainFactSource {
+        ChainFactSource::Explorer {
+            provider: self.provider,
+            url: self.url.clone(),
+            confirmation_depth: self.confirmation_depth,
+            block_time: self.block_time,
+            block_slot: self.block_slot,
         }
-    };
-
-    Ok(ResolvedTx {
-        tx_cbor,
-        slices,
-        confirmation_depth,
-        block_time: u64::from(require_non_negative_int(
-            info_entry.get("tx_timestamp"),
-            "tx_timestamp",
-        )?),
-        block_slot: u64::from(require_non_negative_int(
-            info_entry.get("absolute_slot"),
-            "absolute_slot",
-        )?),
-    })
-}
-
-/// Fetch the current tip's block height from Koios `/tip`.
-fn fetch_koios_tip_height(
-    koios_url: &str,
-    fetcher: &mut GatewayFetcher<'_>,
-) -> Result<u32, ProviderFailure> {
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Cardano);
-    opts.headers = vec![("accept".to_string(), "application/json".to_string())];
-    let tip_res = fetcher
-        .fetch(&format!("{koios_url}/tip"), &opts)
-        .map_err(|e| classify_outbound(&e))?;
-    if tip_res.status != 200 {
-        return Err(ProviderFailure::Unavailable(format!(
-            "koios_tip_{}",
-            tip_res.status
-        )));
     }
-    let tip_json = parse_json(&tip_res.bytes)?;
-    let tip_entry = tip_json
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_object)
-        .ok_or_else(|| ProviderFailure::Unavailable("koios_tip_empty".to_string()))?;
-    require_non_negative_int(tip_entry.get("block_height"), "tip.block_height")
 }
 
-fn resolve_via_blockfrost(
+/// Why an explorer is passed over.
+enum Passed {
+    /// An answer that is not complete and consistent.
+    Unusable(String),
+    /// The request itself failed.
+    Outbound(OutboundError),
+}
+
+impl From<OutboundError> for Passed {
+    fn from(error: OutboundError) -> Self {
+        Passed::Outbound(error)
+    }
+}
+
+fn unusable<T>(message: impl Into<String>) -> Result<T, Passed> {
+    Err(Passed::Unusable(message.into()))
+}
+
+fn failure(code: ErrorCode, message: String) -> Result<ResolvedTx, ResolveFailure> {
+    Err(ResolveFailure { code, message })
+}
+
+/// The resolver on an egress the caller already holds, so that one run has
+/// one clock and one audit trail.
+///
+/// # Errors
+///
+/// [`VerifyRunError::Cancelled`] when the caller gave the run up: that is
+/// not an answer of any kind.
+pub fn resolve_through_egress(
     tx_hash: &str,
-    requested_hash: &[u8],
-    project_id: &str,
-    fetcher: &mut GatewayFetcher<'_>,
-) -> Result<ResolvedTx, ProviderFailure> {
-    let base = BLOCKFROST_MAINNET_HOST;
-    let header_opts = || {
-        let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Cardano);
-        opts.headers = vec![
-            ("project_id".to_string(), project_id.to_string()),
-            ("accept".to_string(), "application/json".to_string()),
-        ];
-        opts
-    };
+    settings: &ExplorerSettings,
+    egress: &Egress<'_>,
+) -> Result<Result<ResolvedTx, ResolveFailure>, VerifyRunError> {
+    let ExplorerSettings {
+        cardano_network,
+        explorers,
+        min_explorers,
+    } = settings;
 
-    let cbor_res = fetcher
-        .fetch(&format!("{base}/txs/{tx_hash}/cbor"), &header_opts())
-        .map_err(|e| classify_outbound(&e))?;
-    // Blockfrost's 404 is its definitive "no such transaction".
-    if cbor_res.status == 404 {
-        return Err(ProviderFailure::NotFound(format!(
-            "blockfrost knows no transaction {tx_hash}"
-        )));
-    }
-    if cbor_res.status != 200 {
-        return Err(ProviderFailure::Unavailable(format!(
-            "blockfrost_tx_cbor_{}",
-            cbor_res.status
-        )));
-    }
-    let cbor_json = parse_json(&cbor_res.bytes)?;
-    let cbor_field = cbor_json
-        .get("cbor")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ProviderFailure::Unavailable("blockfrost_tx_cbor_missing_cbor_field".to_string())
-        })?;
-    let tx_cbor = hex_to_bytes(cbor_field)?;
-
-    let (tx_cbor, slices) = bind_fetched_tx(requested_hash, tx_cbor, "blockfrost")?;
-
-    let tx_res = fetcher
-        .fetch(&format!("{base}/txs/{tx_hash}"), &header_opts())
-        .map_err(|e| classify_outbound(&e))?;
-    if tx_res.status == 404 {
-        return Err(ProviderFailure::NotFound(format!(
-            "blockfrost knows no transaction {tx_hash}"
-        )));
-    }
-    if tx_res.status != 200 {
-        return Err(ProviderFailure::Unavailable(format!(
-            "blockfrost_tx_{}",
-            tx_res.status
-        )));
-    }
-    let tx_json = parse_json(&tx_res.bytes)?;
-    let block_time = u64::from(require_non_negative_int(
-        tx_json.get("block_time"),
-        "block_time",
-    )?);
-    let tx_slot = require_non_negative_int(tx_json.get("slot"), "slot")?;
-
-    // Depth in blocks (see the Koios path). Blockfrost surfaces a native
-    // `confirmations` field on some deployments; otherwise tip height − block
-    // height + 1 from `/blocks/latest`.
-    let confirmation_depth = match tx_json.get("confirmations") {
-        Some(v) if !v.is_null() => served_depth(
-            require_non_negative_int(Some(v), "confirmations")?,
-            base,
-            "confirmations",
-        )?,
-        _ => {
-            let tx_block_height =
-                require_non_negative_int(tx_json.get("block_height"), "block_height")?;
-            let tip_res = fetcher
-                .fetch(&format!("{base}/blocks/latest"), &header_opts())
-                .map_err(|e| classify_outbound(&e))?;
-            if tip_res.status != 200 {
-                return Err(ProviderFailure::Unavailable(format!(
-                    "blockfrost_blocks_latest_{}",
-                    tip_res.status
-                )));
+    // A denied explorer ends the run wherever it stands in the chain: without
+    // this pass it would do so only when no earlier explorer served. The call
+    // is made so that the egress refuses and records it.
+    let mut refusal: Option<String> = None;
+    for explorer in explorers {
+        if denied_host_of(&explorer.url, egress.deny_hosts()).is_none() {
+            continue;
+        }
+        match first_request(explorer, tx_hash, egress) {
+            Err(error @ OutboundError::DenyHost { .. }) => {
+                refusal.get_or_insert_with(|| error.message());
             }
-            let tip_json = parse_json(&tip_res.bytes)?;
-            let tip_height = require_non_negative_int(tip_json.get("height"), "tip_height")?;
-            depth_from_heights(tip_height, tx_block_height, "blockfrost")?
+            Err(OutboundError::Cancelled) => return Err(VerifyRunError::Cancelled),
+            // The egress holds the same list, so it refuses what this pass
+            // picked.
+            Err(_) | Ok(_) => {}
         }
-    };
+    }
+    if let Some(message) = refusal {
+        return Ok(failure(ErrorCode::ServiceIndependenceViolation, message));
+    }
 
-    Ok(ResolvedTx {
-        tx_cbor,
-        slices,
+    let mut served: Vec<Served> = Vec::new();
+    // How many name the same block as the one that answered last.
+    let mut agreeing = 0usize;
+    let mut integrity_mismatch: Option<String> = None;
+    let mut not_found: Option<String> = None;
+    let mut passed_over: Vec<String> = Vec::new();
+    for explorer in explorers {
+        let attempt = match ask_explorer(explorer, tx_hash, *cardano_network, egress) {
+            Ok(attempt) => attempt,
+            Err(passed) => {
+                // The caller gave up, which its own transport may be the
+                // first to notice: that is not an answer of any kind.
+                if egress.is_cancelled()
+                    || matches!(passed, Passed::Outbound(OutboundError::Cancelled))
+                {
+                    return Err(VerifyRunError::Cancelled);
+                }
+                let why = match passed {
+                    Passed::Unusable(message) => message,
+                    // The time of the run is up: no later explorer can
+                    // answer either.
+                    Passed::Outbound(limit @ OutboundError::RunLimit { .. }) => {
+                        return Ok(failure(ErrorCode::ProviderUnavailable, limit.message()));
+                    }
+                    Passed::Outbound(
+                        error @ (OutboundError::Timeout { .. }
+                        | OutboundError::Idle { .. }
+                        | OutboundError::BodyTooLarge { .. }),
+                    ) => error.message(),
+                    // What a transport of the caller reports is text this
+                    // verifier did not write.
+                    Passed::Outbound(error) => format!(
+                        "the request failed: {}",
+                        quote_for_message(&error.message())
+                    ),
+                };
+                Attempt::Unusable(format!("{}: {why}", explorer.url))
+            }
+        };
+        match attempt {
+            Attempt::Served(answer) => {
+                agreeing = 1 + served
+                    .iter()
+                    .filter(|other| other.names_the_block_of(&answer))
+                    .count();
+                served.push(*answer);
+            }
+            Attempt::IntegrityMismatch(detail) => {
+                integrity_mismatch.get_or_insert(detail);
+            }
+            Attempt::NotFound(detail) => {
+                not_found.get_or_insert(detail);
+            }
+            Attempt::Unusable(detail) => passed_over.push(detail),
+        }
+        if agreeing == *min_explorers {
+            break;
+        }
+    }
+
+    let stated = served
+        .iter()
+        .map(|answer| {
+            format!(
+                "{} (time {}, slot {})",
+                answer.url, answer.block_time, answer.block_slot
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Some(last) = served.last() else {
+        if let Some(detail) = integrity_mismatch {
+            return Ok(failure(
+                ErrorCode::TxIntegrityMismatch,
+                format!("no explorer served bytes that are transaction {tx_hash}: {detail}"),
+            ));
+        }
+        if let Some(detail) = not_found {
+            return Ok(failure(
+                ErrorCode::TxNotFound,
+                format!("no explorer knows transaction {tx_hash}: {detail}"),
+            ));
+        }
+        return Ok(failure(
+            ErrorCode::ProviderUnavailable,
+            passed_over.join("; "),
+        ));
+    };
+    if served.len() < *min_explorers {
+        let silent: Vec<String> = integrity_mismatch
+            .into_iter()
+            .chain(not_found)
+            .chain(passed_over)
+            .collect();
+        return Ok(failure(
+            ErrorCode::ProviderUnavailable,
+            format!(
+                "{min_explorers} explorers must serve the transaction, {} did: {stated}; the \
+                 others: {}",
+                served.len(),
+                silent.join("; ")
+            ),
+        ));
+    }
+    if agreeing < *min_explorers {
+        return Ok(failure(
+            ErrorCode::ProviderUnavailable,
+            format!("the explorers disagree on the block of the transaction: {stated}"),
+        ));
+    }
+
+    // Those that agree name the block of the one that answered last; the
+    // bytes are those of the first of them.
+    let confirmation_depth = served
+        .iter()
+        .filter(|answer| answer.names_the_block_of(last))
+        .map(|answer| answer.confirmation_depth)
+        .min()
+        .unwrap_or(last.confirmation_depth);
+    let (block_time, block_slot) = (last.block_time, last.block_slot);
+    let sources: Vec<ChainFactSource> = served.iter().map(Served::source).collect();
+    let first = served
+        .into_iter()
+        .find(|answer| answer.block_time == block_time && answer.block_slot == block_slot);
+    let Some(first) = first else {
+        // The last one names its own block, so there is always one.
+        return Ok(failure(
+            ErrorCode::ProviderUnavailable,
+            "no explorer served the transaction".to_string(),
+        ));
+    };
+    Ok(Ok(ResolvedTx {
+        tx_hash: tx_hash.to_string(),
+        network: *cardano_network,
+        tx_cbor: first.tx_cbor,
+        slices: first.slices,
         confirmation_depth,
         block_time,
-        block_slot: u64::from(tx_slot),
+        block_slot,
+        sources,
+    }))
+}
+
+/// One answer of an explorer, in memory.
+struct ExplorerAnswer {
+    status: u16,
+    bytes: Vec<u8>,
+}
+
+/// One request to an explorer. The size of the answer is bounded before
+/// anything is parsed, and only an answer of 200 has a body this resolver
+/// reads.
+fn ask(
+    egress: &Egress<'_>,
+    url: &str,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<ExplorerAnswer, OutboundError> {
+    let mut request = EgressRequest::new(method, HttpPurpose::Cardano);
+    request.headers = headers;
+    request.body = body;
+    request.max_bytes = Some(EXPLORER_ANSWER_MAX_BYTES);
+    egress.ask(url, &request, |answer| {
+        Ok(ExplorerAnswer {
+            status: answer.status,
+            bytes: if answer.status == 200 {
+                collect_body(&mut answer.body)?
+            } else {
+                Vec::new()
+            },
+        })
     })
 }
 
-/// Confirmation depth from a provider's own tip/height snapshot: tip height −
-/// including-block height + 1, counted in blocks, the tip block having depth
-/// exactly 1.
-///
-/// A snapshot whose tip is behind the block the provider itself reported for
-/// the transaction is internally inconsistent: no depth can honestly be
-/// computed from it, so the provider's chain facts are discarded as that
-/// provider's failure and resolution continues down the chain. Inventing a
-/// depth from impossible facts would present a possibly-deep reorg or a
-/// confused provider as a freshly confirmed transaction.
-fn depth_from_heights(
-    tip_height: u32,
-    tx_block_height: u32,
-    provider: &str,
-) -> Result<u32, ProviderFailure> {
-    if tip_height < tx_block_height {
-        return Err(ProviderFailure::Unavailable(format!(
-            "{provider}: inconsistent chain snapshot: tip height {tip_height} is behind the \
-             transaction's block height {tx_block_height}"
-        )));
+fn header(name: &str, value: &str) -> (String, String) {
+    (name.to_string(), value.to_string())
+}
+
+fn json_headers() -> [(String, String); 2] {
+    [
+        header("content-type", "application/json"),
+        header("accept", "application/json"),
+    ]
+}
+
+fn blockfrost_headers(explorer: &Explorer) -> [(String, String); 2] {
+    [
+        header(
+            "project_id",
+            explorer.project_id.as_deref().unwrap_or_default(),
+        ),
+        header("accept", "application/json"),
+    ]
+}
+
+/// The body of a Koios request about one transaction. The hash is 64
+/// hexadecimal characters, so it stands in JSON text as it is.
+fn koios_body(tx_hash: &str) -> String {
+    format!("{{\"_tx_hashes\":[\"{tx_hash}\"]}}")
+}
+
+fn first_request(
+    explorer: &Explorer,
+    tx_hash: &str,
+    egress: &Egress<'_>,
+) -> Result<ExplorerAnswer, OutboundError> {
+    match explorer.provider {
+        ExplorerProvider::Koios => ask(
+            egress,
+            &format!("{}/tx_cbor", explorer.url),
+            HttpMethod::Post,
+            &json_headers(),
+            Some(&koios_body(tx_hash)),
+        ),
+        ExplorerProvider::Blockfrost => ask(
+            egress,
+            &format!("{}/txs/{tx_hash}/cbor", explorer.url),
+            HttpMethod::Get,
+            &blockfrost_headers(explorer),
+            None,
+        ),
     }
-    Ok((tip_height - tx_block_height).saturating_add(1))
 }
 
-// A provider-served confirmation count below 1 for a transaction the same
-// response places in a block is the same self-contradiction as a tip behind
-// the transaction's block: the snapshot is unusable, never depth evidence
-// (a transaction in a block has depth >= 1 by definition).
-fn served_depth(depth: u32, provider: &str, field: &str) -> Result<u32, ProviderFailure> {
-    if depth < 1 {
-        return Err(ProviderFailure::Unavailable(format!(
-            "{provider}: inconsistent chain snapshot: served {field} {depth} for a transaction \
-             the same response reports as on-chain"
-        )));
+/// What an explorer said about the block of the transaction, as it said it.
+struct StatedFacts {
+    block_time: Option<Value>,
+    block_slot: Option<Value>,
+    block_height: Option<Value>,
+    tip_height: Option<Value>,
+}
+
+fn ask_explorer(
+    explorer: &Explorer,
+    tx_hash: &str,
+    cardano_network: CardanoNetwork,
+    egress: &Egress<'_>,
+) -> Result<Attempt, Passed> {
+    let at = |detail: &str| format!("{}: {detail}", explorer.url);
+
+    // 1. The bytes.
+    let cbor_answer = first_request(explorer, tx_hash, egress)?;
+    let cbor_hex = match explorer.provider {
+        ExplorerProvider::Koios => {
+            let Value::Array(mut rows) = json_of(&cbor_answer, "tx_cbor")? else {
+                return unusable("tx_cbor did not answer with a list");
+            };
+            if rows.is_empty() {
+                return Ok(Attempt::NotFound(at("knows no such transaction")));
+            }
+            object_of(rows.swap_remove(0), "tx_cbor")?.remove("cbor")
+        }
+        ExplorerProvider::Blockfrost => {
+            if cbor_answer.status == 404 {
+                return Ok(Attempt::NotFound(at("knows no such transaction")));
+            }
+            object_of(
+                json_of(&cbor_answer, "the transaction bytes")?,
+                "the transaction bytes",
+            )?
+            .remove("cbor")
+        }
+    };
+    let tx_cbor = bytes_of_hex(cbor_hex.as_ref())?;
+
+    // 2. They are bound to the hash before anything else is asked or read.
+    let slices = match bind_transaction_bytes(tx_hash, &tx_cbor) {
+        BoundTransaction::Bound(slices) => slices,
+        BoundTransaction::Unreadable(message) => return unusable(message),
+        BoundTransaction::Mismatch(message) => {
+            return Ok(Attempt::IntegrityMismatch(at(&message)));
+        }
+    };
+
+    // 3. A transaction of another network is not the one this run looks for.
+    if let Some(body_network) = network_of_tx_body(&slices.tx_body) {
+        if !is_on_network(Some(body_network), cardano_network) {
+            return Ok(Attempt::NotFound(at(&other_network_message(
+                body_network,
+                cardano_network,
+            ))));
+        }
     }
-    Ok(depth)
+
+    // 4. The chain facts. Every request is made before a value is judged. Depth
+    // is counted from the two heights: a number of confirmations that an
+    // explorer states itself is not read, because explorers do not count it
+    // alike.
+    let stated = match explorer.provider {
+        ExplorerProvider::Koios => koios_facts(explorer, tx_hash, egress)?,
+        ExplorerProvider::Blockfrost => blockfrost_facts(explorer, tx_hash, egress)?,
+    };
+
+    let tip = natural_number(stated.tip_height.as_ref(), "the tip height")?;
+    let block = natural_number(stated.block_height.as_ref(), "the block height")?;
+    // Both are at most 2^53 - 1, so the sum cannot overflow.
+    let Some(confirmation_depth) = tip
+        .checked_sub(block)
+        .and_then(|above| above.checked_add(1))
+    else {
+        return unusable("the tip is reported below the block of the transaction");
+    };
+    let block_time = natural_number(stated.block_time.as_ref(), "the block time")?;
+    if block_time > MAX_BLOCK_TIME {
+        return unusable("the block time is past the year 9999");
+    }
+    let block_slot = natural_number(stated.block_slot.as_ref(), "the block slot")?;
+    if !slot_is_within_validity_interval(&slices.tx_body, block_slot) {
+        return unusable(format!(
+            "slot {block_slot} is outside the validity interval of the transaction itself"
+        ));
+    }
+
+    Ok(Attempt::Served(Box::new(Served {
+        tx_cbor,
+        slices,
+        url: explorer.url.clone(),
+        provider: explorer.provider,
+        confirmation_depth,
+        block_time,
+        block_slot,
+    })))
 }
 
-fn parse_json(bytes: &[u8]) -> Result<Value, ProviderFailure> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| ProviderFailure::Unavailable(format!("gateway_json_invalid: {e}")))
+/// Whether an entry that names its transaction as `stated` is about another
+/// one than `tx_hash`. An entry that names none is taken as the answer to
+/// the question.
+fn is_about_another(stated: Option<&Value>, tx_hash: &str) -> bool {
+    match stated {
+        None | Some(Value::Null) => false,
+        Some(Value::String(named)) => named != tx_hash,
+        Some(_) => true,
+    }
 }
 
-/// Validate a JSON number is a non-negative integer that fits in `u32`.
-///
-/// Explorer block fields are well within the `u32` range; an absent,
-/// non-integer, negative, or oversized value is a malformed explorer response.
-fn require_non_negative_int(value: Option<&Value>, field: &str) -> Result<u32, ProviderFailure> {
-    let n = value.and_then(Value::as_u64).ok_or_else(|| {
-        ProviderFailure::Unavailable(format!(
-            "gateway_field_invalid: {field} (got {})",
-            value.map_or("absent".to_string(), std::string::ToString::to_string)
-        ))
-    })?;
-    u32::try_from(n).map_err(|_| {
-        ProviderFailure::Unavailable(format!("gateway_field_invalid: {field} (out of range)"))
+fn koios_facts(
+    explorer: &Explorer,
+    tx_hash: &str,
+    egress: &Egress<'_>,
+) -> Result<StatedFacts, Passed> {
+    let info_answer = ask(
+        egress,
+        &format!("{}/tx_info", explorer.url),
+        HttpMethod::Post,
+        &json_headers(),
+        Some(&koios_body(tx_hash)),
+    )?;
+    let Value::Array(rows) = json_of(&info_answer, "tx_info")? else {
+        return unusable("tx_info did not answer with a list");
+    };
+    // The bytes are bound to the hash and these facts are not, so an entry
+    // that names another transaction is not one of them. Every entry has to
+    // be an object, the ones behind the answer included.
+    let mut info = None;
+    for row in rows {
+        let row = object_of(row, "tx_info")?;
+        if info.is_none() && !is_about_another(row.get("tx_hash"), tx_hash) {
+            info = Some(row);
+        }
+    }
+    let Some(mut info) = info else {
+        return unusable("tx_info has no entry for a transaction whose bytes were served");
+    };
+    let tip_answer = ask(
+        egress,
+        &format!("{}/tip", explorer.url),
+        HttpMethod::Get,
+        &[header("accept", "application/json")],
+        None,
+    )?;
+    let first_tip = match json_of(&tip_answer, "tip")? {
+        Value::Array(mut tip_rows) if !tip_rows.is_empty() => tip_rows.swap_remove(0),
+        _ => return unusable("tip has no entry"),
+    };
+    Ok(StatedFacts {
+        block_time: info.remove("tx_timestamp"),
+        block_slot: info.remove("absolute_slot"),
+        block_height: info.remove("block_height"),
+        tip_height: object_of(first_tip, "tip")?.remove("block_height"),
     })
 }
 
-fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, ProviderFailure> {
-    let clean = hex
-        .strip_prefix("0x")
-        .or_else(|| hex.strip_prefix("0X"))
-        .unwrap_or(hex);
-    crate::hex::decode(clean).map_err(|e| ProviderFailure::Unavailable(format!("invalid hex: {e}")))
+fn blockfrost_facts(
+    explorer: &Explorer,
+    tx_hash: &str,
+    egress: &Egress<'_>,
+) -> Result<StatedFacts, Passed> {
+    let headers = blockfrost_headers(explorer);
+    let tx_answer = ask(
+        egress,
+        &format!("{}/txs/{tx_hash}", explorer.url),
+        HttpMethod::Get,
+        &headers,
+        None,
+    )?;
+    let mut tx = object_of(json_of(&tx_answer, "the transaction")?, "the transaction")?;
+    if is_about_another(tx.get("hash"), tx_hash) {
+        return unusable("it describes another transaction");
+    }
+    let tip_answer = ask(
+        egress,
+        &format!("{}/blocks/latest", explorer.url),
+        HttpMethod::Get,
+        &headers,
+        None,
+    )?;
+    let mut tip = object_of(
+        json_of(&tip_answer, "the latest block")?,
+        "the latest block",
+    )?;
+    Ok(StatedFacts {
+        block_time: tx.remove("block_time"),
+        block_slot: tx.remove("slot"),
+        block_height: tx.remove("block_height"),
+        tip_height: tip.remove("height"),
+    })
+}
+
+/// The JSON value of an answer. A byte order mark before it is not part of
+/// the text.
+fn json_of(answer: &ExplorerAnswer, what: &str) -> Result<Value, Passed> {
+    if answer.status != 200 {
+        return unusable(format!("{what} answered HTTP {}", answer.status));
+    }
+    let text = answer
+        .bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(&answer.bytes);
+    serde_json::from_slice(text).or_else(|_| unusable(format!("{what} did not answer with JSON")))
+}
+
+fn object_of(value: Value, what: &str) -> Result<serde_json::Map<String, Value>, Passed> {
+    match value {
+        Value::Object(members) => Ok(members),
+        _ => unusable(format!("{what} did not answer with an object")),
+    }
+}
+
+/// A JSON number with an integral value from 0 to 2^53 - 1. `1700000000.0`
+/// is one; a number written as text is not.
+fn natural_number(value: Option<&Value>, what: &str) -> Result<u64, Passed> {
+    let number = match value {
+        Some(Value::Number(number)) => number,
+        _ => return unusable(format!("{what} is not a whole number from 0 to 2^53 - 1")),
+    };
+    let natural = match number.as_u64() {
+        Some(whole) => Some(whole),
+        // A number written with a fraction or an exponent, or minus zero.
+        None => number.as_f64().and_then(|float| {
+            let whole = float.is_finite() && float.fract() == 0.0 && float >= 0.0;
+            // Within these bounds the conversion is exact.
+            (whole && float <= MAX_SAFE_INTEGER as f64).then_some(float as u64)
+        }),
+    };
+    match natural {
+        Some(whole) if whole <= MAX_SAFE_INTEGER => Ok(whole),
+        _ => unusable(format!("{what} is not a whole number from 0 to 2^53 - 1")),
+    }
+}
+
+fn bytes_of_hex(value: Option<&Value>) -> Result<Vec<u8>, Passed> {
+    let decoded = match value {
+        Some(Value::String(text)) => crate::hex::decode(text).ok(),
+        _ => None,
+    };
+    decoded.map_or_else(
+        || unusable("the transaction bytes are not hexadecimal text"),
+        Ok,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_number_is_the_one_its_digits_say_however_it_is_written() {
+        for text in [
+            "9007199254740991",
+            "9007199254740991.0",
+            "9.007199254740991e15",
+            "90071992547409910e-1",
+        ] {
+            let value: Value = serde_json::from_str(text).expect("a number");
+            let read = natural_number(Some(&value), "the height").ok();
+            assert_eq!(read, Some(MAX_SAFE_INTEGER), "{text}");
+        }
+    }
 }

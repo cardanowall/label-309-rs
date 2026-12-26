@@ -49,7 +49,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -74,7 +74,7 @@ jobs:
       - name: Exchange OIDC for a crates.io token
         id: auth
         if: ${{ env.BOOTSTRAP_CARGO_TOKEN == '' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true') }}
-        uses: rust-lang/crates-io-auth-action@v1.0.4
+        uses: rust-lang/crates-io-auth-action@v1.0.6
 
       - name: Publish `cardanowall` to crates.io (dry-run on workflow_dispatch)
         env:

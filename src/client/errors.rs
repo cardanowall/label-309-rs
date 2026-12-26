@@ -50,7 +50,7 @@ pub struct ProblemDetails {
     pub r#type: String,
     /// Short, human-readable summary of the problem type.
     pub title: String,
-    /// HTTP status code (mirrors the response status).
+    /// The HTTP status of the response, also when the body names another one.
     pub status: u16,
     /// Human-readable explanation specific to this occurrence.
     pub detail: String,
@@ -102,11 +102,22 @@ impl ProblemDetails {
     /// Read an extension member as a decimal-string-encoded `u64`.
     ///
     /// Money fields cross the wire as decimal strings to preserve bigint
-    /// precision; this parses them the way the reference SDKs do
-    /// (`balance_usd_micros`, `required_usd_micros`).
+    /// precision; this parses the ones that can never be negative, such as a
+    /// cost (`required_usd_micros`).
     #[must_use]
     pub fn extension_decimal_u64(&self, key: &str) -> Option<u64> {
         self.extension_str(key).and_then(|s| s.parse::<u64>().ok())
+    }
+
+    /// Read an extension member as a decimal-string-encoded `i64`.
+    ///
+    /// The signed counterpart of
+    /// [`extension_decimal_u64`](Self::extension_decimal_u64), for money fields
+    /// that can go below zero: a balance (`balance_usd_micros`) is negative
+    /// when the account owes money.
+    #[must_use]
+    pub fn extension_decimal_i64(&self, key: &str) -> Option<i64> {
+        self.extension_str(key).and_then(|s| s.parse::<i64>().ok())
     }
 
     /// Read an extension member as an array of strings (e.g. scope lists).
@@ -154,9 +165,22 @@ pub enum HttpErrorKind {
     /// 402 — the account balance is below the operation cost.
     InsufficientFunds {
         /// Current balance in USD micro-cents (decimal-string extension).
-        balance_usd_micros: Option<u64>,
+        balance_usd_micros: Option<i64>,
         /// Required amount in USD micro-cents (decimal-string extension).
         required_usd_micros: Option<u64>,
+        /// Billing top-up URL.
+        top_up_url: Option<String>,
+    },
+    /// 402 — the account owes money (a reversed payment drove its balance
+    /// below zero) and may publish nothing until a top-up clears the debt.
+    ///
+    /// Unlike [`InsufficientFunds`](Self::InsufficientFunds) this is not a
+    /// shortfall against one operation's cost: every publish is refused,
+    /// whatever it costs, so there is no required amount.
+    AccountInArrears {
+        /// Current balance in USD micro-cents (decimal-string extension):
+        /// negative by the amount owed.
+        balance_usd_micros: Option<i64>,
         /// Billing top-up URL.
         top_up_url: Option<String>,
     },
@@ -240,7 +264,7 @@ impl Label309HttpError {
         &self.problem.code
     }
 
-    /// The HTTP status carried by the problem document.
+    /// The HTTP status of the response.
     #[must_use]
     pub fn http_status(&self) -> u16 {
         self.problem.status
@@ -346,18 +370,12 @@ fn to_problem_details(
         return synthesise_problem(http_status, request_id);
     }
 
-    let status = obj
-        .get("status")
-        .and_then(serde_json::Value::as_u64)
-        // Clamp rather than wrap: an out-of-range `status` (e.g. 99999) must not
-        // narrow modulo 2^16 into a misleadingly small HTTP status.
-        .map_or(http_status, |s| u16::try_from(s).unwrap_or(u16::MAX));
-    let code = code.map_or_else(|| format!("http-{status}"), str::to_string);
+    let code = code.map_or_else(|| format!("http-{http_status}"), str::to_string);
     let r#type = obj
         .get("type")
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| "about:blank".to_string(), str::to_string);
-    let title = title.map_or_else(|| format!("HTTP {status}"), str::to_string);
+    let title = title.map_or_else(|| format!("HTTP {http_status}"), str::to_string);
     let detail = obj
         .get("detail")
         .and_then(serde_json::Value::as_str)
@@ -385,7 +403,10 @@ fn to_problem_details(
     ProblemDetails {
         r#type,
         title,
-        status,
+        // A proxy can change the status, and whether a request may be
+        // repeated depends on the answer that came, not on what its body says
+        // about another one.
+        status: http_status,
         detail,
         code,
         trace_id,
@@ -433,11 +454,19 @@ pub fn parse_http_error(args: ParseHttpErrorArgs) -> Label309HttpError {
         // create path (which treats any 402 as a funding error).
         "insufficient-funds" | "insufficient-storage-credit" | "no-funding-grant" => {
             HttpErrorKind::InsufficientFunds {
-                balance_usd_micros: problem.extension_decimal_u64("balance_usd_micros"),
+                balance_usd_micros: problem.extension_decimal_i64("balance_usd_micros"),
                 required_usd_micros: problem.extension_decimal_u64("required_usd_micros"),
                 top_up_url: problem.extension_str("top_up_url"),
             }
         }
+        // Arrears is NOT one of them: the account owes money and may publish
+        // nothing at all until the debt is cleared, whatever the operation
+        // costs. It gets its own kind carrying the negative balance instead of
+        // a per-operation shortfall.
+        "account-in-arrears" => HttpErrorKind::AccountInArrears {
+            balance_usd_micros: problem.extension_decimal_i64("balance_usd_micros"),
+            top_up_url: problem.extension_str("top_up_url"),
+        },
         "quote-expired" => HttpErrorKind::QuoteExpired {
             quote_id: problem.extension_str("quote_id"),
         },

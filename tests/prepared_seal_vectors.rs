@@ -6,9 +6,10 @@
 //! fixtures, so the portable artifact cannot drift between implementations.
 #![cfg(feature = "client")]
 
+use cardanowall::client::testing::seal_prepare_with_rng;
 use cardanowall::client::{
-    encode_sealed_record, seal_prepare_with_rng, PreparedSeal, SealPrepareInput, SealPrepareItem,
-    SealedKemChoice, SupportedHashAlg,
+    encode_sealed_record, PreparedSeal, SealPrepareInput, SealPrepareItem, SealedKemChoice,
+    SupportedHashAlg,
 };
 use cardanowall::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
 
@@ -127,13 +128,6 @@ fn run_vector(name: &str) {
             .collect::<Vec<_>>(),
         string_array(&expected["item_ids"])
     );
-    assert_eq!(
-        (0..prepared.items().len())
-            .map(|i| prepared.upload_idempotency_key(i))
-            .collect::<Vec<_>>(),
-        string_array(&expected["upload_idempotency_keys"])
-    );
-
     // The record bytes for the pinned uris, unsigned, no supersedes.
     let uris = string_array(&vector["uris"]);
     assert!(vector["supersedes"].is_null());

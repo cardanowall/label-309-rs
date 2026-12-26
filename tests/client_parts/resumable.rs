@@ -1,11 +1,16 @@
-// Resumable / chunked upload helper coverage. Assertions target the protocol the
-// helper drives — the path-selection gate, the multi-chunk session flow, the
-// resume-from-missing contract, the create-time dedup short-circuit, the
-// accepted -> poll convergence, and the funding short-circuit — never log
-// strings. Every case runs through the capturing MockTransport, so the exact
-// request sequence (method, URL, headers, body) is observable.
+// The upload helper: path selection by size, the chunked session flow, resume,
+// the three outcomes of an upload (stored, refused, accepted), what is sent
+// again after a passing failure and how long the client waits first, and what
+// happens to a session when an upload stops. Every case runs through the
+// scripted MockTransport, so the exact request sequence (method, URL, headers,
+// body, time limit) and the waits between retries are observable. Nothing
+// here waits for real.
 
-use cardanowall::client::DEFAULT_RESUMABLE_THRESHOLD_BYTES;
+use cardanowall::client::{UploadProgress, DEFAULT_RESUMABLE_THRESHOLD_BYTES};
+
+const GW: &str = "https://gw.example.com/api/v1";
+const SESSION: &str = "01956b41-7c00-7000-8000-0000000000aa";
+const ATTEMPT: &str = "01956b41-7c00-7000-8000-0000000000dd";
 
 /// Standard base64 (RFC 4648, padded) — independent of the SDK's encoder so the
 /// Digest-header assertion is a genuine cross-check, not a tautology.
@@ -32,6 +37,11 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
+/// A well-formed Arweave address with a name a failure can show.
+fn ar(name: &str) -> String {
+    format!("ar://{name:A<43}")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     cardanowall::hex::encode(&cardanowall::hash::sha256(bytes))
 }
@@ -44,1086 +54,1662 @@ fn resumable_input(source: Vec<u8>) -> ResumableUploadInput {
         threshold_bytes: None,
         chunk_bytes: None,
         resume_session_id: None,
+        expected_sha256: None,
         idempotency_key: None,
+        max_retries: None,
         on_progress: None,
         cancel: None,
         on_session_created: None,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Threshold gate
-// ---------------------------------------------------------------------------
-
-#[test]
-fn small_source_takes_the_single_shot_path() {
-    // A source at/under the threshold rides the existing single-shot multipart
-    // POST /uploads — one request, no session sub-resource is ever touched.
-    let content = b"a small blob".to_vec();
-    let upload_body = serde_json::json!({
-        "uploads": [{
-            "idx": 0, "ok": true,
-            "uri": "ar://single-shot-tx",
-            "sha256": sha256_hex(&content),
-            "bytes": content.len(),
-        }]
-    });
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, upload_body)));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content.clone());
-    input.threshold_bytes = Some(content.len() as u64); // <= threshold -> single-shot
-    let result = client.poe().upload_resumable(&input).unwrap();
-
-    assert_eq!(result.uri, "ar://single-shot-tx");
-    assert!(result.session_id.is_none(), "single-shot uses no session");
-    assert!(!result.deduplicated);
-    assert_eq!(mock(ptr).call_count(), 1, "exactly one request");
-    let req = mock(ptr).first();
-    assert_eq!(req.method, HttpMethod::Post);
-    assert!(req.url.ends_with("/api/v1/poe/uploads"));
-    // It is a multipart body, not a session JSON create.
-    matches!(req.body, RequestBodySnapshot::Multipart(_));
+/// A source that goes down the chunked path in 100-byte chunks.
+fn chunked_input(source: Vec<u8>) -> ResumableUploadInput {
+    let mut input = resumable_input(source);
+    input.threshold_bytes = Some(5);
+    input.chunk_bytes = Some(100);
+    input
 }
 
-// ---------------------------------------------------------------------------
-// Multi-chunk assemble
-// ---------------------------------------------------------------------------
+/// The same, continuing the session a previous try left.
+fn resuming_input(source: Vec<u8>) -> ResumableUploadInput {
+    let mut input = chunked_input(source);
+    input.resume_session_id = Some(SESSION.to_string());
+    input
+}
 
-#[test]
-fn large_source_runs_the_session_flow_and_assembles_in_chunks() {
-    // A 250-byte source over a forced 5-byte threshold + 100-byte chunk size:
-    // create -> 3 chunk PUTs (100, 100, 50) -> complete. The declared hash, the
-    // chunk slices, the per-chunk Digest headers, and the terminal URI are all
-    // asserted on the wire.
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
+/// The 250 bytes most chunked cases upload: three chunks of 100, 100 and 50.
+fn content_250() -> Vec<u8> {
+    (0u8..250).collect()
+}
 
-    let create = StubResponse::json(
+fn session_created(chunk_bytes: u64, chunk_count: u32) -> StubResponse {
+    StubResponse::json(
         201,
         serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-0000000000aa",
-            "chunk_bytes": 100,
-            "chunk_count": 3,
+            "session_id": SESSION,
+            "chunk_bytes": chunk_bytes,
+            "chunk_count": chunk_count,
             "received": [],
             "expires_at": "2026-06-09T00:00:00Z",
             "max_chunk_bytes": 67108864,
         }),
-    );
-    let chunk_ack = |idx: u32, received: Vec<u32>, complete: bool| {
-        let remaining = 3u32 - received.len() as u32;
-        StubResponse::json(
-            200,
-            serde_json::json!({
-                "index": idx,
-                "received": received,
-                "remaining": remaining,
-                "complete": complete,
-            }),
-        )
-    };
-    let complete = StubResponse::json(
-        200,
-        serde_json::json!({
-            "ok": true,
-            "uri": "ar://assembled-tx",
-            "sha256": whole_hex,
-            "bytes": 250,
-            "charged_usd_micros": 4242,
-        }),
-    );
-
-    let transport = Box::new(MockTransport::new(vec![
-        create,
-        chunk_ack(0, vec![0], false),
-        chunk_ack(1, vec![0, 1], false),
-        chunk_ack(2, vec![0, 1, 2], true),
-        complete,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content.clone());
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    let result = client.poe().upload_resumable(&input).unwrap();
-
-    // Terminal outcome.
-    assert_eq!(result.uri, "ar://assembled-tx");
-    assert_eq!(result.charged_usd_micros, Some(4242));
-    assert!(!result.deduplicated);
-    assert_eq!(
-        result.session_id.as_deref(),
-        Some("01956b41-7c00-7000-8000-0000000000aa")
-    );
-
-    // Request sequence: create + 3 chunks + complete.
-    assert_eq!(mock(ptr).call_count(), 5);
-
-    // Create declares the whole-file hash + size + the requested chunk size.
-    let create_req = mock(ptr).nth(0);
-    assert_eq!(create_req.method, HttpMethod::Post);
-    assert!(create_req.url.ends_with("/api/v1/poe/uploads/sessions"));
-    let create_json: serde_json::Value =
-        serde_json::from_str(create_req.body.as_json()).unwrap();
-    assert_eq!(create_json["sha256"], whole_hex);
-    assert_eq!(create_json["total_bytes"], 250);
-    assert_eq!(create_json["chunk_bytes"], 100);
-    assert_eq!(create_json["target"], "arweave");
-
-    // Each chunk PUT carries its slice, a matching Digest, and the correct index.
-    for (idx, range) in [(0u32, 0..100usize), (1, 100..200), (2, 200..250)] {
-        let req = mock(ptr).nth(1 + idx as usize);
-        assert_eq!(req.method, HttpMethod::Put);
-        assert!(req
-            .url
-            .ends_with(&format!("/api/v1/poe/uploads/sessions/01956b41-7c00-7000-8000-0000000000aa/chunks/{idx}")));
-        let slice = &content[range];
-        assert_eq!(req.body.as_bytes(), slice, "chunk {idx} bytes");
-        // The required RFC 9530 Digest header is sha-256=<base64(sha256(slice))>.
-        let expected_digest = format!("sha-256={}", b64(&cardanowall::hash::sha256(slice)));
-        assert_eq!(header(&req, "digest").as_deref(), Some(expected_digest.as_str()));
-        assert_eq!(
-            header(&req, "content-length").as_deref(),
-            Some(slice.len().to_string().as_str())
-        );
-    }
-
-    // Complete is a POST to the session's /complete with the bearer.
-    let complete_req = mock(ptr).nth(4);
-    assert_eq!(complete_req.method, HttpMethod::Post);
-    assert!(complete_req.url.ends_with("/complete"));
-    assert_eq!(
-        header(&complete_req, "authorization").as_deref(),
-        Some(format!("Bearer {}", bearer_key()).as_str())
-    );
+    )
 }
 
-// ---------------------------------------------------------------------------
-// Resume: GET status -> send only the missing indices -> complete
-// ---------------------------------------------------------------------------
+fn chunk_ack(index: u32) -> StubResponse {
+    StubResponse::json(
+        200,
+        serde_json::json!({ "index": index, "received": [index], "remaining": 0, "complete": false }),
+    )
+}
 
-#[test]
-fn resume_sends_only_the_missing_chunks() {
-    // A reconnecting client passes the original session id. The helper GETs the
-    // session, reads `missing == [1]`, sends ONLY chunk 1, and completes. Chunks
-    // 0 and 2 are never re-sent.
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let status = StubResponse::json(
+fn session_status(state: &str, content: &[u8], received: &[u32], missing: &[u32]) -> StubResponse {
+    StubResponse::json(
         200,
         serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-0000000000bb",
-            "state": "open",
-            "sha256": whole_hex,
-            "total_bytes": 250,
+            "session_id": SESSION,
+            "state": state,
+            "sha256": sha256_hex(content),
+            "total_bytes": content.len(),
             "chunk_bytes": 100,
-            "chunk_count": 3,
-            "received": [0, 2],
-            "missing": [1],
+            "chunk_count": content.len().div_ceil(100),
+            "received": received,
+            "missing": missing,
             "expires_at": "2026-06-09T00:00:00Z",
             "attempt_id": null,
             "uri": null,
         }),
-    );
-    let chunk_ack = StubResponse::json(
+    )
+}
+
+/// The status of a session that finished storing `content` at `uri`.
+fn session_completed(content: &[u8], uri: &str) -> StubResponse {
+    StubResponse::json(
         200,
-        serde_json::json!({ "index": 1, "received": [0,1,2], "remaining": 0, "complete": true }),
-    );
-    let complete = StubResponse::json(
+        serde_json::json!({
+            "session_id": SESSION,
+            "state": "completed",
+            "sha256": sha256_hex(content),
+            "total_bytes": content.len(),
+            "chunk_bytes": 100,
+            "chunk_count": content.len().div_ceil(100),
+            "received": [0, 1, 2],
+            "missing": [],
+            "uri": uri,
+        }),
+    )
+}
+
+fn completed(uri: &str, content: &[u8]) -> StubResponse {
+    StubResponse::json(
         200,
-        serde_json::json!({ "ok": true, "uri": "ar://resumed-tx", "sha256": whole_hex, "bytes": 250, "charged_usd_micros": 7 }),
-    );
+        serde_json::json!({
+            "ok": true,
+            "uri": uri,
+            "sha256": sha256_hex(content),
+            "bytes": content.len(),
+            "charged_usd_micros": 4242,
+        }),
+    )
+}
 
-    let transport = Box::new(MockTransport::new(vec![status, chunk_ack, complete]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
+fn accepted_completion() -> StubResponse {
+    StubResponse::json(
+        200,
+        serde_json::json!({ "accepted": true, "attempt_id": ATTEMPT }),
+    )
+}
 
-    let mut input = resumable_input(content.clone());
-    input.chunk_bytes = Some(100);
-    input.resume_session_id = Some("01956b41-7c00-7000-8000-0000000000bb".to_string());
-    let result = client.poe().upload_resumable(&input).unwrap();
+fn attempt(state: &str, content: &[u8], extra: serde_json::Value) -> StubResponse {
+    let mut body = serde_json::json!({
+        "attempt_id": ATTEMPT,
+        "state": state,
+        "sha256": sha256_hex(content),
+        "bytes": content.len(),
+        "backend": "turbo",
+    });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    StubResponse::json(200, body)
+}
 
-    assert_eq!(result.uri, "ar://resumed-tx");
-    assert_eq!(mock(ptr).call_count(), 3, "status + one chunk + complete");
+fn single_shot_stored(uri: &str, content: &[u8]) -> StubResponse {
+    StubResponse::json(
+        200,
+        serde_json::json!({
+            "uploads": [{
+                "idx": 0, "ok": true, "uri": uri,
+                "sha256": sha256_hex(content), "bytes": content.len(),
+            }]
+        }),
+    )
+}
 
-    // First call is a GET status, not a create.
-    let status_req = mock(ptr).nth(0);
-    assert_eq!(status_req.method, HttpMethod::Get);
-    assert!(status_req
-        .url
-        .ends_with("/api/v1/poe/uploads/sessions/01956b41-7c00-7000-8000-0000000000bb"));
+fn single_shot_accepted() -> StubResponse {
+    StubResponse::json(
+        200,
+        serde_json::json!({ "uploads": [{ "idx": 0, "accepted": true, "attempt_id": ATTEMPT }] }),
+    )
+}
 
-    // The single chunk PUT is index 1 with the right slice — chunks 0 and 2 are
-    // never sent.
-    let put_req = mock(ptr).nth(1);
-    assert_eq!(put_req.method, HttpMethod::Put);
-    assert!(put_req.url.ends_with("/chunks/1"));
-    assert_eq!(put_req.body.as_bytes(), &content[100..200]);
+fn problem(status: u16, code: &str) -> StubResponse {
+    StubResponse::json(
+        status,
+        problem_body(serde_json::json!({ "status": status, "code": code })),
+    )
+}
 
-    let complete_req = mock(ptr).nth(2);
-    assert!(complete_req.url.ends_with("/complete"));
+/// The answer to a session `DELETE`.
+fn deleted() -> StubResponse {
+    StubResponse::raw(204, Vec::new())
+}
+
+/// A progress sink and the ticks it saw, as `(bytes_sent, chunk_index)`.
+fn progress_sink(input: &mut ResumableUploadInput) -> Arc<Mutex<Vec<(u64, u32)>>> {
+    let ticks = Arc::new(Mutex::new(Vec::new()));
+    let sink = ticks.clone();
+    input.on_progress = Some(Arc::new(move |p: UploadProgress| {
+        sink.lock().unwrap().push((p.bytes_sent, p.chunk_index));
+    }));
+    ticks
+}
+
+fn session_path(suffix: &str) -> String {
+    format!("/poe/uploads/sessions/{SESSION}{suffix}")
+}
+
+fn upload_client(script: Vec<StubResponse>) -> (Label309Client, Arc<MockTransport>) {
+    client_with(GW, Some(&bearer_key()), MockTransport::new(script))
+}
+
+/// The cause of an interrupted upload, or a panic naming what came instead.
+fn interruption(err: &ResumableUploadError) -> &ResumableUploadErrorKind {
+    match &err.kind {
+        ResumableUploadErrorKind::Interrupted(cause) => cause,
+        other => panic!("expected Interrupted, got {other:?}"),
+    }
+}
+
+/// The typed HTTP error an upload stopped on, or a panic naming what came
+/// instead.
+fn refusal(kind: &ResumableUploadErrorKind) -> &Label309HttpError {
+    match kind {
+        ResumableUploadErrorKind::Http(ClientError::Http(http)) => http,
+        other => panic!("expected a typed HTTP error, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Dedup short-circuit at create
+// Path selection
 // ---------------------------------------------------------------------------
 
 #[test]
+fn small_source_takes_the_single_shot_path() {
+    // A source at or under the threshold rides one multipart POST /uploads; no
+    // session sub-resource is ever touched.
+    let content = b"a small blob".to_vec();
+    let (client, mock) = upload_client(vec![single_shot_stored(&ar("single-shot-tx"), &content)]);
+
+    let mut input = resumable_input(content.clone());
+    input.threshold_bytes = Some(content.len() as u64);
+    let result = client.poe().upload_resumable(&input).unwrap();
+
+    assert_eq!(result.uri, ar("single-shot-tx"));
+    assert!(result.session_id.is_none(), "single-shot uses no session");
+    assert!(!result.deduplicated);
+    // The answer named no charge: the file matched bytes already stored.
+    assert_eq!(result.charged_usd_micros, None);
+    assert_eq!(mock.calls(GW), ["POST /poe/uploads"]);
+    let req = mock.first();
+    assert!(matches!(req.body, RequestBodySnapshot::Multipart(_)));
+    // The helper adds no idempotency key of its own.
+    assert_eq!(header(&req, "idempotency-key"), None);
+    // A storing request gets the long limit.
+    assert_eq!(req.timeout, Duration::from_secs(330));
+}
+
+#[test]
+fn a_single_request_upload_carries_the_charge_the_gateway_names() {
+    let content = b"a small blob".to_vec();
+    let stored = StubResponse::json(
+        200,
+        serde_json::json!({
+            "uploads": [{
+                "idx": 0, "ok": true, "uri": ar("single-shot-tx"),
+                "sha256": sha256_hex(&content), "bytes": content.len(),
+                "charged_usd_micros": 77,
+            }]
+        }),
+    );
+    let (client, _) = upload_client(vec![stored]);
+    let result = client
+        .poe()
+        .upload_resumable(&resumable_input(content))
+        .unwrap();
+    assert_eq!(result.charged_usd_micros, Some(77));
+}
+
+#[test]
+fn a_source_that_is_not_the_one_the_caller_named_is_not_sent() {
+    // The caller put a digest into a record and then uploads the content. A
+    // source with another digest of the same length would be stored and
+    // charged, and the record would point at other bytes. Neither way of
+    // uploading sends a request for it or opens a session.
+    let named = content_250();
+    let other: Vec<u8> = named.iter().map(|byte| byte ^ 0xff).collect();
+    let created = Arc::new(Mutex::new(Vec::<String>::new()));
+    for mut input in [resumable_input(other.clone()), chunked_input(other)] {
+        let (client, mock) = upload_client(vec![]);
+        input.expected_sha256 = Some(sha256_hex(&named));
+        let sink = Arc::clone(&created);
+        input.on_session_created = Some(Arc::new(move |id: &str| {
+            sink.lock().unwrap().push(id.to_string());
+        }));
+        let err = client.poe().upload_resumable(&input).unwrap_err();
+
+        assert!(matches!(
+            err.kind,
+            ResumableUploadErrorKind::SourceMismatch(_)
+        ));
+        assert_eq!(err.session_id, None);
+        assert_eq!(err.resumable_session(), None);
+        assert_eq!(mock.call_count(), 0, "nothing was sent");
+    }
+    assert!(created.lock().unwrap().is_empty(), "no session was opened");
+}
+
+#[test]
+fn the_digest_the_caller_names_may_be_written_in_upper_case() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![single_shot_stored(&ar("one-request"), &content)]);
+    let mut input = resumable_input(content.clone());
+    input.expected_sha256 = Some(sha256_hex(&content).to_uppercase());
+    assert_eq!(
+        client.poe().upload_resumable(&input).unwrap().uri,
+        ar("one-request")
+    );
+    assert_eq!(mock.calls(GW), ["POST /poe/uploads"]);
+
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("in-chunks"), &content),
+    ]);
+    let mut input = chunked_input(content.clone());
+    input.expected_sha256 = Some(sha256_hex(&content).to_uppercase());
+    assert_eq!(
+        client.poe().upload_resumable(&input).unwrap().uri,
+        ar("in-chunks")
+    );
+    assert_eq!(mock.call_count(), 5);
+}
+
+#[test]
+fn a_file_changed_after_it_was_hashed_is_not_sent() {
+    // The caller hashed the file, and it was overwritten with other bytes of
+    // the same length before the upload read it.
+    let path = std::env::temp_dir().join(format!(
+        "label-309-upload-changed-{}-{:?}.bin",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&path, b"what the caller hashed").unwrap();
+    let hashed = sha256_hex(&std::fs::read(&path).unwrap());
+    std::fs::write(&path, b"what is there now, ok.").unwrap();
+
+    let (client, mock) = upload_client(vec![]);
+    let mut input = resumable_input(Vec::new());
+    input.source = ResumableSource::Path(path.clone());
+    input.expected_sha256 = Some(hashed);
+    let result = client.poe().upload_resumable(&input);
+    std::fs::remove_file(&path).unwrap();
+
+    assert!(matches!(
+        result.unwrap_err().kind,
+        ResumableUploadErrorKind::SourceMismatch(_)
+    ));
+    assert_eq!(mock.call_count(), 0, "nothing was sent");
+}
+
+#[test]
+fn default_threshold_sends_a_small_source_single_shot() {
+    let (client, mock) = upload_client(vec![single_shot_stored(&ar("x"), b"hi")]);
+    let result = client
+        .poe()
+        .upload_resumable(&resumable_input(b"hi".to_vec()))
+        .unwrap();
+    assert_eq!(result.uri, ar("x"));
+    assert_eq!(mock.calls(GW), ["POST /poe/uploads"]);
+    // 48 MiB keeps a single-shot body well under the ~100 MB cap a CDN or
+    // proxy commonly puts on one request.
+    assert_eq!(DEFAULT_RESUMABLE_THRESHOLD_BYTES, 50_331_648);
+}
+
+// ---------------------------------------------------------------------------
+// The chunked session flow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn large_source_runs_the_session_flow_and_assembles_in_chunks() {
+    // 250 bytes over a 100-byte grid: create -> 3 chunk PUTs (100, 100, 50) ->
+    // complete. The declared hash, the chunk slices, the per-chunk Digest
+    // headers, the time limits and the terminal URI are asserted on the wire.
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("assembled-tx"), &content),
+    ]);
+
+    let result = client
+        .poe()
+        .upload_resumable(&chunked_input(content.clone()))
+        .unwrap();
+
+    assert_eq!(result.uri, ar("assembled-tx"));
+    assert_eq!(result.charged_usd_micros, Some(4242));
+    assert!(!result.deduplicated);
+    assert_eq!(result.session_id.as_deref(), Some(SESSION));
+    assert_eq!(
+        mock.calls(GW),
+        [
+            "POST /poe/uploads/sessions".to_string(),
+            format!("PUT {}", session_path("/chunks/0")),
+            format!("PUT {}", session_path("/chunks/1")),
+            format!("PUT {}", session_path("/chunks/2")),
+            format!("POST {}", session_path("/complete")),
+        ]
+    );
+
+    // Create declares the whole-file hash, the size and the wanted chunk size.
+    let create_req = mock.nth(0);
+    let create_json: serde_json::Value = serde_json::from_str(create_req.body.as_json()).unwrap();
+    assert_eq!(create_json["sha256"], sha256_hex(&content));
+    assert_eq!(create_json["total_bytes"], 250);
+    assert_eq!(create_json["chunk_bytes"], 100);
+    assert_eq!(create_json["target"], "arweave");
+    assert_eq!(create_req.timeout, Duration::from_secs(60));
+
+    // Each chunk PUT carries its slice and a matching RFC 9530 Digest.
+    for (idx, range) in [(0usize, 0..100usize), (1, 100..200), (2, 200..250)] {
+        let req = mock.nth(1 + idx);
+        let slice = &content[range];
+        assert_eq!(req.body.as_bytes(), slice, "chunk {idx} bytes");
+        let expected_digest = format!("sha-256={}", b64(&cardanowall::hash::sha256(slice)));
+        assert_eq!(
+            header(&req, "digest").as_deref(),
+            Some(expected_digest.as_str())
+        );
+        assert_eq!(
+            header(&req, "content-length").as_deref(),
+            Some(slice.len().to_string().as_str())
+        );
+        // The request limit, plus the time the slice needs on the slowest
+        // link the client allows for (64 KiB a second).
+        assert_eq!(
+            req.timeout,
+            Duration::from_millis(60_000 + slice.len() as u64 * 1000 / 65_536)
+        );
+    }
+
+    let complete_req = mock.nth(4);
+    assert_eq!(
+        header(&complete_req, "authorization").as_deref(),
+        Some(format!("Bearer {}", bearer_key()).as_str())
+    );
+    // No key the caller did not supply.
+    assert_eq!(header(&complete_req, "idempotency-key"), None);
+    assert_eq!(complete_req.timeout, Duration::from_secs(330));
+    assert!(mock.waits_ms().is_empty(), "a clean run waits for nothing");
+}
+
+#[test]
+fn a_caller_supplied_idempotency_key_rides_the_completion() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("explicit-key-tx"), &content),
+    ]);
+    let mut input = chunked_input(content);
+    input.idempotency_key = Some("caller-chosen-key".to_string());
+    client.poe().upload_resumable(&input).unwrap();
+
+    assert_eq!(
+        header(&mock.nth(4), "idempotency-key").as_deref(),
+        Some("caller-chosen-key")
+    );
+    // The key belongs to the request that stores; chunk PUTs carry none.
+    assert_eq!(header(&mock.nth(1), "idempotency-key"), None);
+}
+
+#[test]
+fn server_chunk_bytes_overrides_the_client_request() {
+    // The client asks for 100-byte chunks; the gateway lays a 60-byte grid.
+    // The helper slices on the gateway's grid.
+    let content: Vec<u8> = (0u8..200).collect();
+    let (client, mock) = upload_client(vec![
+        session_created(60, 4),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        chunk_ack(3),
+        completed(&ar("clamped-tx"), &content),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&chunked_input(content.clone()))
+        .unwrap();
+    assert_eq!(result.uri, ar("clamped-tx"));
+    for (idx, range) in [
+        (0usize, 0..60usize),
+        (1, 60..120),
+        (2, 120..180),
+        (3, 180..200),
+    ] {
+        assert_eq!(mock.nth(1 + idx).body.as_bytes(), &content[range]);
+    }
+}
+
+#[test]
+fn a_chunk_grid_that_cannot_cover_the_file_is_not_acted_on() {
+    // A grid of 2 chunks of 100 bytes cannot be the grid of a 250-byte file.
+    // Reading chunks off it would send bytes from the wrong offsets.
+    let (client, mock) = upload_client(vec![session_created(100, 2)]);
+    let err = client
+        .poe()
+        .upload_resumable(&chunked_input(content_250()))
+        .unwrap_err();
+    assert!(matches!(
+        interruption(&err),
+        ResumableUploadErrorKind::Http(ClientError::Malformed(_))
+    ));
+    assert_eq!(mock.calls(GW), ["POST /poe/uploads/sessions"]);
+}
+
+#[test]
 fn create_dedup_short_circuit_uploads_no_bytes() {
-    // The declared bytes are already a committed receipt: create returns 200
-    // { deduplicated: true, uri }. The helper returns that URI and sends NO
-    // chunks and NO complete.
+    // The declared bytes are already stored: create answers 200 with the URI.
     let content: Vec<u8> = (0u8..200).collect();
     let dedup = StubResponse::json(
         200,
         serde_json::json!({
             "deduplicated": true,
-            "uri": "ar://already-stored",
+            "uri": ar("already-stored"),
             "sha256": sha256_hex(&content),
             "bytes": content.len(),
             "charged_usd_micros": 0,
         }),
     );
-    let transport = Box::new(MockTransport::single(dedup));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
+    let (client, mock) = upload_client(vec![dedup]);
+    let result = client
+        .poe()
+        .upload_resumable(&chunked_input(content))
+        .unwrap();
 
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    let result = client.poe().upload_resumable(&input).unwrap();
-
-    assert_eq!(result.uri, "ar://already-stored");
+    assert_eq!(result.uri, ar("already-stored"));
     assert!(result.deduplicated);
     assert_eq!(result.charged_usd_micros, Some(0));
-    assert!(result.session_id.is_none(), "a dedup hit creates no session");
-    assert_eq!(mock(ptr).call_count(), 1, "only the create call");
-}
-
-// ---------------------------------------------------------------------------
-// accepted -> poll the attempt endpoint to the terminal outcome
-// ---------------------------------------------------------------------------
-
-#[test]
-fn complete_accepted_then_polls_attempt_to_committed() {
-    // complete returns { accepted, attempt_id }; the helper polls
-    // GET /uploads/attempts/{id} until it is committed, then returns the URI.
-    let content: Vec<u8> = (0u8..150).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-0000000000cc",
-            "chunk_bytes": 100,
-            "chunk_count": 2,
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": 67108864,
-        }),
-    );
-    let ack0 = StubResponse::json(
-        200,
-        serde_json::json!({ "index": 0, "received": [0], "remaining": 1, "complete": false }),
-    );
-    let ack1 = StubResponse::json(
-        200,
-        serde_json::json!({ "index": 1, "received": [0,1], "remaining": 0, "complete": true }),
-    );
-    let accepted = StubResponse::json(
-        200,
-        serde_json::json!({ "accepted": true, "attempt_id": "01956b41-7c00-7000-8000-0000000000dd" }),
-    );
-    let reserved = StubResponse::json(
-        200,
-        serde_json::json!({
-            "attempt_id": "01956b41-7c00-7000-8000-0000000000dd",
-            "state": "reserved",
-            "sha256": whole_hex,
-            "bytes": 150,
-            "backend": "turbo",
-        }),
-    );
-    let committed = StubResponse::json(
-        200,
-        serde_json::json!({
-            "attempt_id": "01956b41-7c00-7000-8000-0000000000dd",
-            "state": "committed",
-            "sha256": whole_hex,
-            "bytes": 150,
-            "backend": "turbo",
-            "uri": "ar://polled-tx",
-            "charged_usd_micros": 99,
-        }),
-    );
-
-    let transport = Box::new(MockTransport::new(vec![
-        create, ack0, ack1, accepted, reserved, committed,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    let result = client.poe().upload_resumable(&input).unwrap();
-
-    assert_eq!(result.uri, "ar://polled-tx");
-    assert_eq!(result.charged_usd_micros, Some(99));
-    // create + 2 chunks + complete + 2 attempt polls (reserved then committed).
-    assert_eq!(mock(ptr).call_count(), 6);
-    let first_poll = mock(ptr).nth(4);
-    assert_eq!(first_poll.method, HttpMethod::Get);
-    assert!(first_poll
-        .url
-        .ends_with("/api/v1/poe/uploads/attempts/01956b41-7c00-7000-8000-0000000000dd"));
-}
-
-// ---------------------------------------------------------------------------
-// Funding rejection at create
-// ---------------------------------------------------------------------------
-
-#[test]
-fn create_funding_rejection_surfaces_typed_error() {
-    // A 402 at create (chargeable bytes the account cannot fund) surfaces as the
-    // typed InsufficientFunds error carrying the verbatim problem; no chunk flows.
-    let content: Vec<u8> = (0u8..200).collect();
-    let problem = problem_body(serde_json::json!({
-        "status": 402,
-        "code": "insufficient-funds",
-        "title": "Insufficient funds",
-        "detail": "the account balance is below the upload cost",
-        "balance_usd_micros": 1000,
-        "required_usd_micros": 500000,
-    }));
-    let transport = Box::new(MockTransport::single(StubResponse::json(402, problem)));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    let err = client.poe().upload_resumable(&input).unwrap_err();
-
-    match err {
-        ResumableUploadError::InsufficientFunds(problem) => {
-            assert_eq!(problem.http_status(), 402);
-            assert_eq!(problem.code(), "insufficient-funds");
-            assert!(matches!(
-                problem.kind(),
-                HttpErrorKind::InsufficientFunds { .. }
-            ));
-        }
-        other => panic!("expected InsufficientFunds, got {other:?}"),
-    }
-    assert_eq!(mock(ptr).call_count(), 1, "rejected before any chunk");
-}
-
-// ---------------------------------------------------------------------------
-// Server max_chunk_bytes is authoritative
-// ---------------------------------------------------------------------------
-
-#[test]
-fn server_chunk_bytes_overrides_the_client_request() {
-    // The client requests 100-byte chunks, but the server clamps to 60 and
-    // reports chunk_bytes=60 / chunk_count=4 in the create response. The helper
-    // honours the server value: it slices at 60 bytes, not the requested 100.
-    let content: Vec<u8> = (0u8..200).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-0000000000ee",
-            "chunk_bytes": 60,          // server clamped down from the requested 100
-            "chunk_count": 4,           // ceil(200 / 60)
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": 60,
-        }),
-    );
-    let ack = |idx: u32, complete: bool| {
-        StubResponse::json(
-            200,
-            serde_json::json!({ "index": idx, "received": [idx], "remaining": 0, "complete": complete }),
-        )
-    };
-    let complete = StubResponse::json(
-        200,
-        serde_json::json!({ "ok": true, "uri": "ar://clamped-tx", "sha256": whole_hex, "bytes": 200, "charged_usd_micros": 1 }),
-    );
-
-    let transport = Box::new(MockTransport::new(vec![
-        create,
-        ack(0, false),
-        ack(1, false),
-        ack(2, false),
-        ack(3, true),
-        complete,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content.clone());
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100); // requested 100, but the server says 60
-    let result = client.poe().upload_resumable(&input).unwrap();
-    assert_eq!(result.uri, "ar://clamped-tx");
-
-    // Four chunks at the SERVER's 60-byte boundary: 60, 60, 60, 20.
-    for (idx, range) in [(0u32, 0..60usize), (1, 60..120), (2, 120..180), (3, 180..200)] {
-        let req = mock(ptr).nth(1 + idx as usize);
-        assert_eq!(req.method, HttpMethod::Put);
-        assert!(req.url.ends_with(&format!("/chunks/{idx}")));
-        assert_eq!(req.body.as_bytes(), &content[range], "chunk {idx} honours server chunk_bytes");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Defaults
-// ---------------------------------------------------------------------------
-
-#[test]
-fn default_threshold_drives_path_selection_below_the_cdn_cap() {
-    // With no explicit threshold, a source one byte over the default takes the
-    // chunked path (it would create a session); a source at the default takes the
-    // single-shot path. Asserting the BEHAVIOUR at the boundary, not the literal:
-    // a regressed default that crossed the ~100 MB CDN cap would route a too-large
-    // body single-shot and 413 at the proxy — this guards the boundary.
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-0000000000ff",
-            "chunk_bytes": DEFAULT_RESUMABLE_THRESHOLD_BYTES,
-            "chunk_count": 0,
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": DEFAULT_RESUMABLE_THRESHOLD_BYTES,
-        }),
-    );
-    // A small source on a default threshold goes single-shot — one multipart call.
-    let single = StubResponse::json(
-        200,
-        serde_json::json!({
-            "uploads": [{ "idx": 0, "ok": true, "uri": "ar://x", "sha256": sha256_hex(b"hi"), "bytes": 2 }]
-        }),
-    );
-    let transport = Box::new(MockTransport::new(vec![single, create]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    // Default threshold (~48 MiB): a 2-byte source is well below it -> single-shot.
-    let input = resumable_input(b"hi".to_vec());
-    let result = client.poe().upload_resumable(&input).unwrap();
-    assert_eq!(result.uri, "ar://x");
-    assert!(result.session_id.is_none());
-    assert_eq!(mock(ptr).call_count(), 1);
-    assert!(mock(ptr).first().url.ends_with("/api/v1/poe/uploads"));
-
-    // The default is the owner-mandated 48 MiB, comfortably under the ~100 MB cap.
-    assert_eq!(DEFAULT_RESUMABLE_THRESHOLD_BYTES, 50_331_648);
-}
-
-// ---------------------------------------------------------------------------
-// 409 incomplete-upload at complete -> resume the gap -> retry complete
-// ---------------------------------------------------------------------------
-
-#[test]
-fn complete_409_incomplete_resumes_the_missing_chunk_then_succeeds() {
-    // The first /complete returns 409 incomplete-upload with missing: [1] (a chunk
-    // acknowledged client-side that did not persist). The helper re-reads the
-    // session status, re-sends ONLY chunk 1, and retries complete, which then
-    // succeeds. The retry is the protocol's intended resume, not a raw error.
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-000000000111",
-            "chunk_bytes": 100,
-            "chunk_count": 3,
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": 67108864,
-        }),
-    );
-    let chunk_ack = |idx: u32, received: Vec<u32>, complete: bool| {
-        let remaining = 3u32 - received.len() as u32;
-        StubResponse::json(
-            200,
-            serde_json::json!({
-                "index": idx, "received": received, "remaining": remaining, "complete": complete,
-            }),
-        )
-    };
-    // First complete: 409 incomplete-upload carrying the missing set.
-    let complete_409 = StubResponse::json(
-        409,
-        problem_body(serde_json::json!({
-            "status": 409,
-            "code": "incomplete-upload",
-            "title": "Conflict",
-            "detail": "not every chunk has been received",
-            "missing": [1],
-        })),
-    );
-    // The resume status GET reports chunk 1 still missing.
-    let status_missing_1 = StubResponse::json(
-        200,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-000000000111",
-            "state": "open",
-            "sha256": whole_hex,
-            "total_bytes": 250,
-            "chunk_bytes": 100,
-            "chunk_count": 3,
-            "received": [0, 2],
-            "missing": [1],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "attempt_id": null,
-            "uri": null,
-        }),
-    );
-    let resend_ack = StubResponse::json(
-        200,
-        serde_json::json!({ "index": 1, "received": [0,1,2], "remaining": 0, "complete": true }),
-    );
-    let complete_ok = StubResponse::json(
-        200,
-        serde_json::json!({
-            "ok": true, "uri": "ar://resumed-after-409", "sha256": whole_hex, "bytes": 250, "charged_usd_micros": 11,
-        }),
-    );
-
-    let transport = Box::new(MockTransport::new(vec![
-        create,
-        chunk_ack(0, vec![0], false),
-        chunk_ack(1, vec![0, 1], false),
-        chunk_ack(2, vec![0, 1, 2], true),
-        complete_409,
-        status_missing_1,
-        resend_ack,
-        complete_ok,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content.clone());
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    let result = client.poe().upload_resumable(&input).unwrap();
-
-    // The resume converged on the terminal URI.
-    assert_eq!(result.uri, "ar://resumed-after-409");
-    assert_eq!(result.charged_usd_micros, Some(11));
-
-    // create + 3 chunks + complete(409) + status + resend chunk 1 + complete(200).
-    assert_eq!(mock(ptr).call_count(), 8);
-
-    // The first complete was a POST to /complete.
-    let first_complete = mock(ptr).nth(4);
-    assert_eq!(first_complete.method, HttpMethod::Post);
-    assert!(first_complete.url.ends_with("/complete"));
-
-    // The resume re-read status (GET), not a re-create.
-    let status_req = mock(ptr).nth(5);
-    assert_eq!(status_req.method, HttpMethod::Get);
-    assert!(status_req
-        .url
-        .ends_with("/api/v1/poe/uploads/sessions/01956b41-7c00-7000-8000-000000000111"));
-
-    // Exactly chunk 1 was re-sent, with the right slice — chunks 0 and 2 are not.
-    let resend_req = mock(ptr).nth(6);
-    assert_eq!(resend_req.method, HttpMethod::Put);
-    assert!(resend_req.url.ends_with("/chunks/1"));
-    assert_eq!(resend_req.body.as_bytes(), &content[100..200]);
-
-    // The second complete is again a POST to /complete and is the one that won.
-    let second_complete = mock(ptr).nth(7);
-    assert_eq!(second_complete.method, HttpMethod::Post);
-    assert!(second_complete.url.ends_with("/complete"));
-}
-
-// ---------------------------------------------------------------------------
-// accepted -> poll paces between attempts and tolerates a long-reserved attempt
-// ---------------------------------------------------------------------------
-
-#[test]
-fn poll_attempt_paces_between_polls_and_does_not_reject_a_long_reserved_attempt() {
-    // A real Turbo/Arweave commit stays `reserved` for seconds. The poll must wait
-    // between attempts and keep polling rather than spin a tight loop that rejects
-    // a still-valid upload prematurely. This feeds several `reserved` polls before
-    // `committed`; the helper must converge on the URI (no premature error), and
-    // the paced sleep between polls must make the wall-clock elapsed measurably
-    // non-zero (a tight spin would finish in microseconds).
-    let content: Vec<u8> = (0u8..150).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-000000000222",
-            "chunk_bytes": 100,
-            "chunk_count": 2,
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": 67108864,
-        }),
-    );
-    let ack = |idx: u32, complete: bool| {
-        StubResponse::json(
-            200,
-            serde_json::json!({ "index": idx, "received": [idx], "remaining": 0, "complete": complete }),
-        )
-    };
-    let accepted = StubResponse::json(
-        200,
-        serde_json::json!({ "accepted": true, "attempt_id": "01956b41-7c00-7000-8000-000000000333" }),
-    );
-    let reserved = || {
-        StubResponse::json(
-            200,
-            serde_json::json!({
-                "attempt_id": "01956b41-7c00-7000-8000-000000000333",
-                "state": "reserved",
-                "sha256": whole_hex,
-                "bytes": 150,
-                "backend": "turbo",
-            }),
-        )
-    };
-    let committed = StubResponse::json(
-        200,
-        serde_json::json!({
-            "attempt_id": "01956b41-7c00-7000-8000-000000000333",
-            "state": "committed",
-            "sha256": whole_hex,
-            "bytes": 150,
-            "backend": "turbo",
-            "uri": "ar://paced-poll-tx",
-            "charged_usd_micros": 5,
-        }),
-    );
-
-    // Three reserved polls before the commit lands: the old tight loop would have
-    // burned its whole budget in microseconds; the paced loop waits and converges.
-    let transport = Box::new(MockTransport::new(vec![
-        create,
-        ack(0, false),
-        ack(1, true),
-        accepted,
-        reserved(),
-        reserved(),
-        reserved(),
-        committed,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-
-    let started = std::time::Instant::now();
-    let result = client.poe().upload_resumable(&input).unwrap();
-    let elapsed = started.elapsed();
-
-    assert_eq!(result.uri, "ar://paced-poll-tx");
-    assert_eq!(result.charged_usd_micros, Some(5));
-    // create + 2 chunks + complete + 4 attempt polls (3 reserved, 1 committed).
-    assert_eq!(mock(ptr).call_count(), 8);
-    // The helper slept between the four polls rather than spinning: three inter-poll
-    // intervals at ~1s each means the run cannot have finished near-instantly.
     assert!(
-        elapsed >= std::time::Duration::from_secs(2),
-        "poll loop must pace between attempts, elapsed was {elapsed:?}"
+        result.session_id.is_none(),
+        "a dedup hit creates no session"
     );
-}
-
-// ---------------------------------------------------------------------------
-// complete derives the default idempotency key from the declared digest
-// ---------------------------------------------------------------------------
-
-#[test]
-fn complete_default_idempotency_key_matches_the_resumable_sha256_scheme() {
-    // When the caller supplies no idempotency key, the helper must derive the SAME
-    // deterministic default the other-language SDKs use: `resumable-<sha256hex>`
-    // over the declared whole-file digest. A TS and a Rust client completing the
-    // same content then send an identical key and replay one terminal result.
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-000000000444",
-            "chunk_bytes": 100,
-            "chunk_count": 3,
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": 67108864,
-        }),
-    );
-    let chunk_ack = |idx: u32, complete: bool| {
-        StubResponse::json(
-            200,
-            serde_json::json!({ "index": idx, "received": [idx], "remaining": 0, "complete": complete }),
-        )
-    };
-    let complete = StubResponse::json(
-        200,
-        serde_json::json!({
-            "ok": true, "uri": "ar://default-key-tx", "sha256": whole_hex, "bytes": 250, "charged_usd_micros": 3,
-        }),
-    );
-
-    let transport = Box::new(MockTransport::new(vec![
-        create,
-        chunk_ack(0, false),
-        chunk_ack(1, false),
-        chunk_ack(2, true),
-        complete,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content.clone());
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    // No idempotency_key supplied -> the helper must derive the default.
-    assert!(input.idempotency_key.is_none());
-    let result = client.poe().upload_resumable(&input).unwrap();
-    assert_eq!(result.uri, "ar://default-key-tx");
-
-    // The /complete request carried the derived default key, byte-identical to the
-    // `resumable-<sha256hex>` scheme shared with the TypeScript SDK.
-    let complete_req = mock(ptr).nth(4);
-    assert!(complete_req.url.ends_with("/complete"));
-    let expected_key = format!("resumable-{whole_hex}");
-    assert_eq!(
-        header(&complete_req, "idempotency-key").as_deref(),
-        Some(expected_key.as_str()),
-        "default completion key must be resumable-<declared sha256 hex>"
-    );
+    assert_eq!(mock.calls(GW), ["POST /poe/uploads/sessions"]);
 }
 
 #[test]
-fn complete_caller_supplied_idempotency_key_overrides_the_default() {
-    // An explicit idempotency key the caller passes must be sent verbatim on
-    // /complete, NOT replaced by the derived default.
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-000000000555",
-            "chunk_bytes": 100,
-            "chunk_count": 3,
-            "received": [],
-            "expires_at": "2026-06-09T00:00:00Z",
-            "max_chunk_bytes": 67108864,
-        }),
-    );
-    let chunk_ack = |idx: u32, complete: bool| {
-        StubResponse::json(
-            200,
-            serde_json::json!({ "index": idx, "received": [idx], "remaining": 0, "complete": complete }),
-        )
-    };
-    let complete = StubResponse::json(
-        200,
-        serde_json::json!({
-            "ok": true, "uri": "ar://explicit-key-tx", "sha256": whole_hex, "bytes": 250, "charged_usd_micros": 3,
-        }),
-    );
-
-    let transport = Box::new(MockTransport::new(vec![
-        create,
-        chunk_ack(0, false),
-        chunk_ack(1, false),
-        chunk_ack(2, true),
-        complete,
-    ]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    input.idempotency_key = Some("caller-chosen-key".to_string());
-    client.poe().upload_resumable(&input).unwrap();
-
-    let complete_req = mock(ptr).nth(4);
-    assert_eq!(
-        header(&complete_req, "idempotency-key").as_deref(),
-        Some("caller-chosen-key"),
-        "an explicit key must not be overridden by the default"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 402 insufficient-storage-credit at create -> funding error (all 402 codes)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn create_402_storage_credit_surfaces_funding_error() {
-    // A 402 at create with the `insufficient-storage-credit` code (one of the three
-    // funding/affordability codes the gateway can return alongside
-    // `insufficient-funds` and `no-funding-grant`) maps to the SAME typed funding
-    // error as `insufficient-funds`: the funding mapping is keyed on the 402 status,
-    // so every funding code surfaces consistently. No chunk flows.
-    let content: Vec<u8> = (0u8..200).collect();
-    let problem = problem_body(serde_json::json!({
-        "status": 402,
-        "code": "insufficient-storage-credit",
-        "title": "Payment Required",
-        "detail": "the drawable storage credit is below the safety floor",
-    }));
-    let transport = Box::new(MockTransport::single(StubResponse::json(402, problem)));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1",Some(&bearer_key()), transport);
-
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    let err = client.poe().upload_resumable(&input).unwrap_err();
-
-    match err {
-        ResumableUploadError::InsufficientFunds(problem) => {
-            assert_eq!(problem.http_status(), 402);
-            assert_eq!(problem.code(), "insufficient-storage-credit");
+fn every_402_at_create_is_the_funding_error() {
+    for code in [
+        "insufficient-funds",
+        "insufficient-storage-credit",
+        "no-funding-grant",
+    ] {
+        let (client, mock) = upload_client(vec![problem(402, code)]);
+        let err = client
+            .poe()
+            .upload_resumable(&chunked_input(content_250()))
+            .unwrap_err();
+        match err.kind {
+            ResumableUploadErrorKind::InsufficientFunds(problem) => {
+                assert_eq!(problem.http_status(), 402);
+                assert_eq!(problem.code(), code);
+            }
+            other => panic!("expected InsufficientFunds for {code}, got {other:?}"),
         }
-        other => panic!("expected InsufficientFunds for a 402 funding code, got {other:?}"),
+        assert_eq!(err.session_id, None);
+        assert_eq!(mock.call_count(), 1, "rejected before any chunk");
     }
-    assert_eq!(mock(ptr).call_count(), 1, "rejected before any chunk");
 }
 
-// ---------------------------------------------------------------------------
-// Progress reporting
-// ---------------------------------------------------------------------------
+#[test]
+fn the_session_create_is_sent_once_even_when_it_fails_in_passing() {
+    // A create that did not get through may still have opened a session, so
+    // the helper never sends a second one on its own.
+    for failure in [
+        StubResponse::network_error(),
+        problem(503, "service-unavailable"),
+    ] {
+        let (client, mock) = upload_client(vec![failure]);
+        let err = client
+            .poe()
+            .upload_resumable(&chunked_input(content_250()))
+            .unwrap_err();
+        assert!(matches!(err.kind, ResumableUploadErrorKind::Http(_)));
+        assert_eq!(mock.calls(GW), ["POST /poe/uploads/sessions"]);
+        assert!(mock.waits_ms().is_empty());
+    }
+}
+
+#[test]
+fn on_session_created_fires_with_the_id_before_any_chunk() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("sc"), &content),
+    ]);
+    // What the callback sees: the id, and how many requests had gone out.
+    let seen = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
+    let sink = seen.clone();
+    let observed = mock.clone();
+    let mut input = chunked_input(content);
+    input.on_session_created = Some(Arc::new(move |id: &str| {
+        sink.lock()
+            .unwrap()
+            .push((id.to_string(), observed.call_count()));
+    }));
+
+    client.poe().upload_resumable(&input).unwrap();
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[(SESSION.to_string(), 1)],
+        "the id is handed over once, right after the create and before any chunk"
+    );
+}
 
 #[test]
 fn chunked_upload_reports_progress_after_each_chunk() {
-    // A 250-byte source over a 100-byte chunk grid: progress fires once per
-    // acknowledged chunk with the cumulative bytes and the chunk index, ending at
-    // 100%. The byte totals are the assertion (a UI binds to them), not a string.
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
-
-    let create = StubResponse::json(
-        201,
-        serde_json::json!({
-            "session_id": "01956b41-7c00-7000-8000-0000000aa000",
-            "chunk_bytes": 100, "chunk_count": 3, "received": [],
-            "expires_at": "2026-06-09T00:00:00Z", "max_chunk_bytes": 67108864,
-        }),
-    );
-    let ack = |idx: u32, received: Vec<u32>, complete: bool| {
-        let remaining = 3u32 - received.len() as u32;
-        StubResponse::json(200, serde_json::json!({
-            "index": idx, "received": received, "remaining": remaining, "complete": complete,
-        }))
-    };
-    let complete = StubResponse::json(200, serde_json::json!({
-        "ok": true, "uri": "ar://progress-tx", "sha256": whole_hex, "bytes": 250, "charged_usd_micros": 1,
-    }));
-    let transport = Box::new(MockTransport::new(vec![
-        create, ack(0, vec![0], false), ack(1, vec![0,1], false), ack(2, vec![0,1,2], true), complete,
-    ]));
-    let (client, _ptr) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-
-    let ticks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64, u32, u32)>::new()));
-    let sink = ticks.clone();
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    input.on_progress = Some(std::sync::Arc::new(move |p: cardanowall::client::UploadProgress| {
-        sink.lock().unwrap().push((p.bytes_sent, p.total_bytes, p.chunk_index, p.chunks_total));
-    }));
-
-    let result = client.poe().upload_resumable(&input).unwrap();
-    assert_eq!(result.uri, "ar://progress-tx");
-
-    let ticks = ticks.lock().unwrap().clone();
-    // The three per-chunk ticks: cumulative 100/200/250, indices 0/1/2, total 3.
+    let content = content_250();
+    let (client, _) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("progress-tx"), &content),
+    ]);
+    let mut input = chunked_input(content);
+    let ticks = progress_sink(&mut input);
+    client.poe().upload_resumable(&input).unwrap();
     assert_eq!(
-        ticks,
-        vec![(100, 250, 0, 3), (200, 250, 1, 3), (250, 250, 2, 3)],
-        "progress reports cumulative bytes and chunk index per chunk, ending at 100%"
+        ticks.lock().unwrap().as_slice(),
+        &[(100, 0), (200, 1), (250, 2)],
+        "cumulative bytes and chunk index per chunk, ending at the whole file"
     );
 }
 
 #[test]
 fn single_shot_reports_one_full_progress_tick() {
     let content = b"a small blob".to_vec();
-    let body = serde_json::json!({
-        "uploads": [{ "idx": 0, "ok": true, "uri": "ar://ss", "sha256": sha256_hex(&content), "bytes": content.len() }]
-    });
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, body)));
-    let (client, _ptr) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-
-    let ticks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<cardanowall::client::UploadProgress>::new()));
-    let sink = ticks.clone();
+    let (client, _) = upload_client(vec![single_shot_stored(&ar("ss"), &content)]);
     let mut input = resumable_input(content.clone());
-    input.threshold_bytes = Some(content.len() as u64); // single-shot
-    input.on_progress = Some(std::sync::Arc::new(move |p| sink.lock().unwrap().push(p)));
-
+    let ticks = progress_sink(&mut input);
     client.poe().upload_resumable(&input).unwrap();
-    let ticks = ticks.lock().unwrap();
-    assert_eq!(ticks.len(), 1, "single-shot reports exactly one tick");
-    assert_eq!(ticks[0].bytes_sent, content.len() as u64);
-    assert_eq!(ticks[0].total_bytes, content.len() as u64);
-    assert_eq!(ticks[0].chunks_total, 1);
+    assert_eq!(
+        ticks.lock().unwrap().as_slice(),
+        &[(content.len() as u64, 0)]
+    );
 }
 
 // ---------------------------------------------------------------------------
-// on_session_created fires before any chunk
+// Resume
 // ---------------------------------------------------------------------------
 
 #[test]
-fn on_session_created_fires_with_the_id_before_any_chunk() {
-    let content: Vec<u8> = (0u8..250).collect();
-    let whole_hex = sha256_hex(&content);
-    let sid = "01956b41-7c00-7000-8000-0000000bb000";
+fn resume_sends_only_the_missing_chunks() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_status("open", &content, &[0, 2], &[1]),
+        chunk_ack(1),
+        completed(&ar("resumed-tx"), &content),
+    ]);
+    let mut input = resuming_input(content.clone());
+    let ticks = progress_sink(&mut input);
+    let result = client.poe().upload_resumable(&input).unwrap();
 
-    let create = StubResponse::json(201, serde_json::json!({
-        "session_id": sid, "chunk_bytes": 100, "chunk_count": 3, "received": [],
-        "expires_at": "2026-06-09T00:00:00Z", "max_chunk_bytes": 67108864,
-    }));
-    let ack = |idx: u32, complete: bool| StubResponse::json(200, serde_json::json!({
-        "index": idx, "received": [idx], "remaining": 0, "complete": complete,
-    }));
-    let complete = StubResponse::json(200, serde_json::json!({
-        "ok": true, "uri": "ar://sc", "sha256": whole_hex, "bytes": 250, "charged_usd_micros": 1,
-    }));
-    let transport = Box::new(MockTransport::new(vec![
-        create, ack(0, false), ack(1, false), ack(2, true), complete,
-    ]));
-    let (client, _ptr) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink = seen.clone();
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    input.on_session_created = Some(std::sync::Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_string())));
-
-    client.poe().upload_resumable(&input).unwrap();
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.as_slice(), &[sid.to_string()], "the session id is surfaced exactly once, at creation");
-}
-
-// ---------------------------------------------------------------------------
-// Cancellation -> abandon
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cancel_before_first_chunk_abandons_the_session_and_returns_cancelled() {
-    // A cancel predicate that trips after the session is created (it is checked at
-    // the send-loop top, before the first chunk read): the helper must abandon the
-    // session (DELETE) and return Cancelled, sending NO chunk PUT.
-    let content: Vec<u8> = (0u8..250).collect();
-    let sid = "01956b41-7c00-7000-8000-0000000cc000";
-    let create = StubResponse::json(201, serde_json::json!({
-        "session_id": sid, "chunk_bytes": 100, "chunk_count": 3, "received": [],
-        "expires_at": "2026-06-09T00:00:00Z", "max_chunk_bytes": 67108864,
-    }));
-    // The abandon DELETE returns 204.
-    let abandon = StubResponse::json(204, serde_json::json!({}));
-    let transport = Box::new(MockTransport::new(vec![create, abandon]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-
-    // Cancel only AFTER the session exists: the create call is allowed, the first
-    // send-loop cancel check trips.
-    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = armed.clone();
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    input.on_session_created = Some(std::sync::Arc::new(move |_id: &str| {
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    }));
-    let cancel_flag = armed.clone();
-    input.cancel = Some(std::sync::Arc::new(move || cancel_flag.load(std::sync::atomic::Ordering::SeqCst)));
-
-    let err = client.poe().upload_resumable(&input).unwrap_err();
-    assert!(matches!(err, ResumableUploadError::Cancelled), "expected Cancelled, got {err:?}");
-
-    // create + abandon DELETE, no chunk PUT.
-    assert_eq!(mock(ptr).call_count(), 2);
-    let del = mock(ptr).nth(1);
-    assert_eq!(del.method, HttpMethod::Delete);
-    assert!(del.url.ends_with(&format!("/poe/uploads/sessions/{sid}")), "url was {}", del.url);
+    assert_eq!(result.uri, ar("resumed-tx"));
+    assert_eq!(
+        mock.calls(GW),
+        [
+            format!("GET {}", session_path("")),
+            format!("PUT {}", session_path("/chunks/1")),
+            format!("POST {}", session_path("/complete")),
+        ]
+    );
+    assert_eq!(mock.nth(1).body.as_bytes(), &content[100..200]);
+    // Progress counts what the gateway already held.
+    assert_eq!(ticks.lock().unwrap().as_slice(), &[(250, 1)]);
 }
 
 #[test]
-fn cancel_with_failing_abandon_surfaces_abandon_failed_with_the_session_id() {
-    // On cancel the helper attempts the abandon; if the DELETE itself fails (here
-    // a 500), the error carries the session id so the caller can retry the
-    // abandon rather than leak the session.
-    let content: Vec<u8> = (0u8..250).collect();
-    let sid = "01956b41-7c00-7000-8000-0000000dd000";
-    let create = StubResponse::json(201, serde_json::json!({
-        "session_id": sid, "chunk_bytes": 100, "chunk_count": 3, "received": [],
-        "expires_at": "2026-06-09T00:00:00Z", "max_chunk_bytes": 67108864,
-    }));
-    let abandon_500 = StubResponse::json(500, problem_body(serde_json::json!({
-        "status": 500, "code": "internal-error", "detail": "could not delete the session",
-    })));
-    let transport = Box::new(MockTransport::new(vec![create, abandon_500]));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
+fn resume_derives_the_missing_chunks_when_the_gateway_lists_only_the_received() {
+    let content = content_250();
+    let status = StubResponse::json(
+        200,
+        serde_json::json!({
+            "session_id": SESSION,
+            "state": "open",
+            "sha256": sha256_hex(&content),
+            "total_bytes": 250,
+            "chunk_bytes": 100,
+            "chunk_count": 3,
+            "received": [1],
+        }),
+    );
+    let (client, mock) = upload_client(vec![
+        status,
+        chunk_ack(0),
+        chunk_ack(2),
+        completed(&ar("derived"), &content),
+    ]);
+    client
+        .poe()
+        .upload_resumable(&resuming_input(content))
+        .unwrap();
+    assert_eq!(
+        mock.calls(GW),
+        [
+            format!("GET {}", session_path("")),
+            format!("PUT {}", session_path("/chunks/0")),
+            format!("PUT {}", session_path("/chunks/2")),
+            format!("POST {}", session_path("/complete")),
+        ]
+    );
+}
 
-    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = armed.clone();
-    let mut input = resumable_input(content);
-    input.threshold_bytes = Some(5);
-    input.chunk_bytes = Some(100);
-    input.on_session_created = Some(std::sync::Arc::new(move |_id: &str| {
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    }));
-    let cancel_flag = armed.clone();
-    input.cancel = Some(std::sync::Arc::new(move || cancel_flag.load(std::sync::atomic::Ordering::SeqCst)));
+#[test]
+fn resume_with_a_source_of_another_size_sends_nothing() {
+    // The session was opened for 250 bytes; the source handed to the resume
+    // has 200. Its chunks would be cut at the wrong offsets, so nothing is
+    // sent, and the session is left as it was. A session that is already
+    // completed is held to the same check: its URI is the URI of other bytes.
+    let session_content = content_250();
+    for status in [
+        session_status("open", &session_content, &[0], &[1, 2]),
+        session_completed(&session_content, &ar("of-other-bytes")),
+    ] {
+        let (client, mock) = upload_client(vec![status]);
+        let err = client
+            .poe()
+            .upload_resumable(&resuming_input((0u8..200).collect()))
+            .unwrap_err();
 
-    let err = client.poe().upload_resumable(&input).unwrap_err();
-    match err {
-        ResumableUploadError::AbandonFailed { session_id, .. } => {
-            assert_eq!(session_id, sid, "the abandon failure carries the session id");
-        }
-        other => panic!("expected AbandonFailed, got {other:?}"),
+        assert!(matches!(
+            err.kind,
+            ResumableUploadErrorKind::SourceMismatch(_)
+        ));
+        assert_eq!(err.session_id.as_deref(), Some(SESSION));
+        assert_eq!(err.resumable_session(), None, "not with this source");
+        assert_eq!(mock.calls(GW), [format!("GET {}", session_path(""))]);
     }
-    assert_eq!(mock(ptr).call_count(), 2, "create + the failed abandon DELETE");
+}
+
+#[test]
+fn resume_refuses_a_session_of_other_content_of_the_same_size() {
+    // The session was opened for other bytes of the same length. Only the
+    // digest tells them apart, and a caller that knows its own is not let
+    // into the session: no chunk goes into it and it is not completed,
+    // whether it is still open or already finished.
+    let session_content = content_250();
+    let mine: Vec<u8> = session_content.iter().map(|byte| byte ^ 0xff).collect();
+    for status in [
+        session_status("open", &session_content, &[0], &[1, 2]),
+        session_completed(&session_content, &ar("of-other-bytes")),
+    ] {
+        let (client, mock) = upload_client(vec![status]);
+        let mut input = resuming_input(mine.clone());
+        input.expected_sha256 = Some(sha256_hex(&mine));
+        let err = client.poe().upload_resumable(&input).unwrap_err();
+
+        assert!(matches!(
+            err.kind,
+            ResumableUploadErrorKind::SourceMismatch(_)
+        ));
+        assert_eq!(err.resumable_session(), None, "not with this source");
+        assert_eq!(mock.calls(GW), [format!("GET {}", session_path(""))]);
+    }
+}
+
+#[test]
+fn resume_goes_on_when_the_digest_is_the_sessions_own() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_status("open", &content, &[0, 1], &[2]),
+        chunk_ack(2),
+        completed(&ar("resumed"), &content),
+    ]);
+    let mut input = resuming_input(content.clone());
+    input.expected_sha256 = Some(sha256_hex(&content).to_uppercase());
+    let result = client.poe().upload_resumable(&input).unwrap();
+
+    assert_eq!(result.uri, ar("resumed"));
+    assert_eq!(result.charged_usd_micros, Some(4242));
+    assert_eq!(mock.call_count(), 3);
+}
+
+#[test]
+fn resume_of_a_session_that_is_gone_reports_it_without_touching_anything() {
+    for (stub, gone_by_status) in [
+        (problem(404, "not-found"), true),
+        (problem(410, "session-expired"), true),
+        (
+            session_status("expired", &content_250(), &[], &[0, 1, 2]),
+            false,
+        ),
+        (
+            session_status("failed", &content_250(), &[0, 1, 2], &[]),
+            false,
+        ),
+    ] {
+        let (client, mock) = upload_client(vec![stub]);
+        let err = client
+            .poe()
+            .upload_resumable(&resuming_input(content_250()))
+            .unwrap_err();
+        match err.kind {
+            ResumableUploadErrorKind::Http(ClientError::Http(_)) => assert!(gone_by_status),
+            ResumableUploadErrorKind::Failed(_) => assert!(!gone_by_status),
+            other => panic!("unexpected error {other:?}"),
+        }
+        assert_eq!(err.resumable_session(), None);
+        assert_eq!(mock.calls(GW), [format!("GET {}", session_path(""))]);
+    }
+}
+
+#[test]
+fn resume_of_a_completed_session_returns_its_file_without_sending() {
+    // The gateway has the file already. What storing it cost stands in the
+    // answer to the completion only, so that is asked for again. A gateway that
+    // does not complete a session twice has still said where the file is, and
+    // the finished session is not deleted over it.
+    let content = content_250();
+    for (completion, charge) in [
+        (completed(&ar("already-done"), &content), Some(4242)),
+        (problem(409, "conflict"), None),
+        (problem(404, "not-found"), None),
+    ] {
+        let (client, mock) = upload_client(vec![
+            session_completed(&content, &ar("already-done")),
+            completion,
+        ]);
+        let result = client
+            .poe()
+            .upload_resumable(&resuming_input(content.clone()))
+            .unwrap();
+        assert_eq!(result.uri, ar("already-done"));
+        assert_eq!(result.charged_usd_micros, charge);
+        assert_eq!(
+            mock.calls(GW),
+            [
+                format!("GET {}", session_path("")),
+                format!("POST {}", session_path("/complete")),
+            ]
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
-// abandon_upload_session primitive
+// 409 incomplete-upload at complete
+// ---------------------------------------------------------------------------
+
+fn incomplete_409() -> StubResponse {
+    StubResponse::json(
+        409,
+        problem_body(serde_json::json!({
+            "status": 409, "code": "incomplete-upload", "missing": [1],
+        })),
+    )
+}
+
+#[test]
+fn complete_409_incomplete_resends_the_missing_chunk_then_succeeds() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        incomplete_409(),
+        session_status("open", &content, &[0, 2], &[1]),
+        chunk_ack(1),
+        completed(&ar("resumed-after-409"), &content),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&chunked_input(content.clone()))
+        .unwrap();
+
+    assert_eq!(result.uri, ar("resumed-after-409"));
+    assert_eq!(
+        mock.calls(GW)[4..],
+        [
+            format!("POST {}", session_path("/complete")),
+            format!("GET {}", session_path("")),
+            format!("PUT {}", session_path("/chunks/1")),
+            format!("POST {}", session_path("/complete")),
+        ]
+    );
+    assert_eq!(mock.nth(6).body.as_bytes(), &content[100..200]);
+}
+
+#[test]
+fn a_gateway_that_never_stops_reporting_gaps_is_given_up_on() {
+    // Two rounds of sending the gap again; the third 409 is raised as the
+    // refusal it is. It answers this completion, not the session: the chunks
+    // the gateway holds stay for a later try.
+    let content = content_250();
+    let round = |content: &[u8]| {
+        vec![
+            incomplete_409(),
+            session_status("open", content, &[0, 2], &[1]),
+            chunk_ack(1),
+        ]
+    };
+    let mut script = vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+    ];
+    script.extend(round(&content));
+    script.extend(round(&content));
+    script.push(incomplete_409());
+    let (client, mock) = upload_client(script);
+
+    let err = client
+        .poe()
+        .upload_resumable(&chunked_input(content))
+        .unwrap_err();
+    let http = refusal(&err.kind);
+    assert_eq!(http.http_status(), 409);
+    assert_eq!(http.code(), "incomplete-upload");
+    assert_eq!(err.resumable_session(), Some(SESSION));
+    assert_eq!(
+        mock.calls(GW).last().map(String::as_str),
+        Some(format!("POST {}", session_path("/complete")).as_str()),
+        "no DELETE"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The accepted outcome: follow the attempt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_accepted_completion_is_followed_to_committed() {
+    let content: Vec<u8> = (0u8..150).collect();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 2),
+        chunk_ack(0),
+        chunk_ack(1),
+        accepted_completion(),
+        attempt("reserved", &content, serde_json::json!({})),
+        attempt("reserved", &content, serde_json::json!({})),
+        attempt(
+            "committed",
+            &content,
+            serde_json::json!({ "uri": ar("polled-tx"), "charged_usd_micros": 99 }),
+        ),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&chunked_input(content))
+        .unwrap();
+
+    assert_eq!(result.uri, ar("polled-tx"));
+    assert_eq!(result.charged_usd_micros, Some(99));
+    assert_eq!(result.session_id.as_deref(), Some(SESSION));
+    let attempt_read = format!("GET /poe/uploads/attempts/{ATTEMPT}");
+    assert_eq!(
+        mock.calls(GW)[4..],
+        [attempt_read.clone(), attempt_read.clone(), attempt_read]
+    );
+    // The reads are paced a second apart rather than spun.
+    assert_eq!(mock.waits_ms(), [1000, 1000]);
+}
+
+#[test]
+fn an_accepted_completion_that_is_released_fails_and_drops_the_session() {
+    let content: Vec<u8> = (0u8..150).collect();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 2),
+        chunk_ack(0),
+        chunk_ack(1),
+        accepted_completion(),
+        attempt("reserved", &content, serde_json::json!({})),
+        attempt(
+            "released",
+            &content,
+            serde_json::json!({ "reason": "provider_rejected" }),
+        ),
+        deleted(),
+    ]);
+    let err = client
+        .poe()
+        .upload_resumable(&chunked_input(content))
+        .unwrap_err();
+
+    assert!(matches!(
+        err.kind,
+        ResumableUploadErrorKind::Failed(ref reason) if reason == "provider_rejected"
+    ));
+    assert_eq!(err.attempt_id.as_deref(), Some(ATTEMPT));
+    assert_eq!(err.session_id.as_deref(), Some(SESSION));
+    assert_eq!(err.resumable_session(), None);
+    assert!(err.abandon_error.is_none());
+    assert_eq!(
+        mock.calls(GW).last().map(String::as_str),
+        Some(format!("DELETE {}", session_path("")).as_str())
+    );
+}
+
+#[test]
+fn a_single_shot_accepted_entry_is_followed_to_committed() {
+    let content = b"bytes already on their way".to_vec();
+    let (client, mock) = upload_client(vec![
+        single_shot_accepted(),
+        attempt("reserved", &content, serde_json::json!({})),
+        attempt(
+            "committed",
+            &content,
+            serde_json::json!({ "uri": ar("attached"), "charged_usd_micros": 0 }),
+        ),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&resumable_input(content.clone()))
+        .unwrap();
+
+    assert_eq!(result.uri, ar("attached"));
+    assert_eq!(result.sha256, sha256_hex(&content));
+    assert!(result.session_id.is_none());
+    let attempt_read = format!("GET /poe/uploads/attempts/{ATTEMPT}");
+    assert_eq!(
+        mock.calls(GW),
+        [
+            "POST /poe/uploads".to_string(),
+            attempt_read.clone(),
+            attempt_read
+        ]
+    );
+    assert_eq!(mock.waits_ms(), [1000]);
+}
+
+#[test]
+fn a_single_shot_accepted_entry_that_is_released_fails_naming_the_attempt() {
+    let content = b"bytes the backend gave up on".to_vec();
+    let (client, mock) = upload_client(vec![
+        single_shot_accepted(),
+        attempt(
+            "released",
+            &content,
+            serde_json::json!({ "reason": "backend_timeout" }),
+        ),
+    ]);
+    let err = client
+        .poe()
+        .upload_resumable(&resumable_input(content))
+        .unwrap_err();
+    assert!(matches!(
+        err.kind,
+        ResumableUploadErrorKind::Failed(ref reason) if reason == "backend_timeout"
+    ));
+    assert_eq!(err.attempt_id.as_deref(), Some(ATTEMPT));
+    assert_eq!(err.session_id, None);
+    // There is no session, so nothing is deleted.
+    assert_eq!(mock.call_count(), 2);
+}
+
+#[test]
+fn an_attempt_in_a_state_the_client_cannot_act_on_is_not_waited_on() {
+    let content = b"bytes".to_vec();
+    for unusable in [
+        attempt("paused", &content, serde_json::json!({})),
+        // Committed, but naming no stored object.
+        attempt("committed", &content, serde_json::json!({ "uri": "" })),
+        // Released, but not saying why.
+        attempt("released", &content, serde_json::json!({})),
+    ] {
+        let (client, mock) = upload_client(vec![single_shot_accepted(), unusable]);
+        let err = client
+            .poe()
+            .upload_resumable(&resumable_input(content.clone()))
+            .unwrap_err();
+        assert!(matches!(
+            interruption(&err),
+            ResumableUploadErrorKind::Http(ClientError::Malformed(_))
+        ));
+        assert_eq!(err.attempt_id.as_deref(), Some(ATTEMPT));
+        assert_eq!(mock.call_count(), 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The refused outcome, and what is sent again
+// ---------------------------------------------------------------------------
+
+fn refused(code: &str) -> StubResponse {
+    StubResponse::json(
+        200,
+        serde_json::json!({
+            "uploads": [{ "idx": 0, "ok": false, "error": { "code": code, "detail": "no" } }]
+        }),
+    )
+}
+
+#[test]
+fn a_per_file_service_unavailable_is_sent_again_without_any_key() {
+    let content = b"retry me".to_vec();
+    let (client, mock) = upload_client(vec![
+        refused("service-unavailable"),
+        single_shot_stored(&ar("second-try"), &content),
+    ]);
+    let mut input = resumable_input(content.clone());
+    let ticks = progress_sink(&mut input);
+    let result = client.poe().upload_resumable(&input).unwrap();
+
+    assert_eq!(result.uri, ar("second-try"));
+    assert_eq!(mock.calls(GW), ["POST /poe/uploads", "POST /poe/uploads"]);
+    for index in 0..2 {
+        assert_eq!(header(&mock.nth(index), "idempotency-key"), None);
+    }
+    // Both requests carry the same bytes.
+    assert_eq!(mock.nth(0).body, mock.nth(1).body);
+    assert_eq!(mock.waits_ms(), [250]);
+    assert_eq!(
+        ticks.lock().unwrap().len(),
+        1,
+        "progress fires once, on success"
+    );
+}
+
+#[test]
+fn a_per_file_refusal_of_any_other_kind_is_final() {
+    let (client, mock) = upload_client(vec![refused("insufficient-funds")]);
+    let err = client
+        .poe()
+        .upload_resumable(&resumable_input(b"refused".to_vec()))
+        .unwrap_err();
+    assert!(matches!(
+        err.kind,
+        ResumableUploadErrorKind::UploadRejected(ref error) if error.code == "insufficient-funds"
+    ));
+    assert_eq!(mock.call_count(), 1);
+    assert!(mock.waits_ms().is_empty());
+}
+
+#[test]
+fn a_single_shot_upload_is_retried_over_passing_failures() {
+    let content = b"flaky network".to_vec();
+    let (client, mock) = upload_client(vec![
+        StubResponse::network_error(),
+        StubResponse::timed_out(),
+        problem(502, "bad-gateway"),
+        single_shot_stored(&ar("fourth-try"), &content),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&resumable_input(content))
+        .unwrap();
+    assert_eq!(result.uri, ar("fourth-try"));
+    assert_eq!(mock.call_count(), 4);
+    assert_eq!(mock.waits_ms(), [250, 500, 1000]);
+}
+
+#[test]
+fn a_chunk_put_is_retried_over_a_network_error_a_timeout_and_a_429() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        StubResponse::network_error(),
+        StubResponse::timed_out(),
+        problem(429, "rate-limited").with_retry_after(7),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("after-retries"), &content),
+    ]);
+    let mut input = chunked_input(content.clone());
+    let ticks = progress_sink(&mut input);
+    let result = client.poe().upload_resumable(&input).unwrap();
+
+    assert_eq!(result.uri, ar("after-retries"));
+    let put0 = format!("PUT {}", session_path("/chunks/0"));
+    assert_eq!(
+        mock.calls(GW)[1..5],
+        [put0.clone(), put0.clone(), put0.clone(), put0]
+    );
+    // Every try carries the same slice.
+    for index in 1..5 {
+        assert_eq!(mock.nth(index).body.as_bytes(), &content[0..100]);
+    }
+    // 250 ms, 500 ms, then the gateway's Retry-After, which is longer than the
+    // scheduled 1 s.
+    assert_eq!(mock.waits_ms(), [250, 500, 7000]);
+    assert_eq!(
+        ticks.lock().unwrap().as_slice(),
+        &[(100, 0), (200, 1), (250, 2)],
+        "a retried chunk is reported once"
+    );
+}
+
+#[test]
+fn a_retry_after_never_shortens_a_wait_and_is_capped() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        problem(429, "rate-limited").with_retry_after(0),
+        problem(503, "service-unavailable").with_retry_after(100_000),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        completed(&ar("paced"), &content),
+    ]);
+    client
+        .poe()
+        .upload_resumable(&chunked_input(content))
+        .unwrap();
+    // Never under the schedule, never over the cap.
+    assert_eq!(mock.waits_ms(), [250, 300_000]);
+}
+
+#[test]
+fn a_502_on_complete_is_retried() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        problem(502, "bad-gateway"),
+        completed(&ar("completed-on-retry"), &content),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&chunked_input(content))
+        .unwrap();
+    assert_eq!(result.uri, ar("completed-on-retry"));
+    let complete = format!("POST {}", session_path("/complete"));
+    assert_eq!(mock.calls(GW)[4..], [complete.clone(), complete]);
+    assert_eq!(mock.waits_ms(), [250]);
+}
+
+#[test]
+fn a_session_status_read_and_an_attempt_read_are_retried() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        problem(503, "service-unavailable"),
+        session_status("open", &content, &[0, 1, 2], &[]),
+        accepted_completion(),
+        StubResponse::network_error(),
+        attempt(
+            "committed",
+            &content,
+            serde_json::json!({ "uri": ar("read-again") }),
+        ),
+    ]);
+    let result = client
+        .poe()
+        .upload_resumable(&resuming_input(content))
+        .unwrap();
+    assert_eq!(result.uri, ar("read-again"));
+    assert_eq!(mock.call_count(), 5);
+    assert_eq!(
+        mock.waits_ms(),
+        [250, 250],
+        "each request has its own schedule"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What happens to the session when an upload stops
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exhausted_retries_keep_the_session_and_name_it() {
+    // Chunk 0 lands; chunk 1 fails in passing five times (the first try and
+    // four retries). The session is left alone, the error names it, no later
+    // chunk is sent, and progress is not reported again.
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        problem(503, "service-unavailable"),
+    ]);
+    let mut input = chunked_input(content_250());
+    let ticks = progress_sink(&mut input);
+    let err = client.poe().upload_resumable(&input).unwrap_err();
+
+    // The cause is the last failure.
+    assert_eq!(refusal(interruption(&err)).http_status(), 503);
+    assert_eq!(err.resumable_session(), Some(SESSION));
+    assert!(err.abandon_error.is_none());
+
+    let put1 = format!("PUT {}", session_path("/chunks/1"));
+    assert_eq!(
+        mock.calls(GW)[2..],
+        [put1.clone(), put1.clone(), put1.clone(), put1.clone(), put1],
+        "five tries of chunk 1, then nothing: no chunk 2, no DELETE"
+    );
+    assert_eq!(mock.waits_ms(), [250, 500, 1000, 2000]);
+    assert_eq!(ticks.lock().unwrap().as_slice(), &[(100, 0)]);
+}
+
+#[test]
+fn running_out_of_retries_is_the_same_interruption_on_every_session_request() {
+    // The stop is reported one way whichever request it happened on: the
+    // session status read, a chunk, the completion, or the attempt read. The
+    // cause says which failure it was.
+    let content = content_250();
+    let open = |missing: &[u32]| {
+        let received: Vec<u32> = (0..3).filter(|index| !missing.contains(index)).collect();
+        session_status("open", &content, &received, missing)
+    };
+    // Each script ends on the failure that repeats; the flag says whether an
+    // attempt id was known by then.
+    let scripts = [
+        (vec![StubResponse::network_error()], false),
+        (vec![open(&[1]), StubResponse::network_error()], false),
+        (vec![open(&[1]), StubResponse::timed_out()], false),
+        (vec![open(&[]), problem(503, "service-unavailable")], false),
+        (
+            vec![
+                open(&[]),
+                accepted_completion(),
+                problem(500, "internal-error"),
+            ],
+            true,
+        ),
+    ];
+    for (script, knows_attempt) in scripts {
+        let (client, mock) = upload_client(script);
+        let err = client
+            .poe()
+            .upload_resumable(&resuming_input(content.clone()))
+            .unwrap_err();
+        assert!(matches!(
+            interruption(&err),
+            ResumableUploadErrorKind::Http(_)
+        ));
+        assert_eq!(err.resumable_session(), Some(SESSION));
+        assert_eq!(err.attempt_id.is_some(), knows_attempt);
+        assert!(
+            mock.calls(GW)
+                .iter()
+                .all(|call| !call.starts_with("DELETE")),
+            "the session is left in place"
+        );
+    }
+}
+
+#[test]
+fn max_retries_sets_how_often_a_request_is_sent_again() {
+    for (max_retries, expected_tries) in [(0u32, 1usize), (2, 3)] {
+        let (client, mock) =
+            upload_client(vec![session_created(100, 3), StubResponse::timed_out()]);
+        let mut input = chunked_input(content_250());
+        input.max_retries = Some(max_retries);
+        let err = client.poe().upload_resumable(&input).unwrap_err();
+        assert_eq!(err.resumable_session(), Some(SESSION));
+        assert_eq!(mock.call_count() - 1, expected_tries);
+    }
+}
+
+#[test]
+fn a_source_that_cannot_be_read_keeps_the_session() {
+    // The file has the size the session was opened for when the resume
+    // starts, and is cut short while the first missing chunk is on its way.
+    // The read of the next one fails; the session stays for another try.
+    let content = content_250();
+    let path = std::env::temp_dir().join(format!(
+        "label309-upload-source-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&path, &content).unwrap();
+
+    let (client, mock) = upload_client(vec![
+        session_status("open", &content, &[1], &[0, 2]),
+        chunk_ack(0),
+    ]);
+    let mut input = resuming_input(Vec::new());
+    input.source = ResumableSource::Path(path.clone());
+    let cut = path.clone();
+    input.on_progress = Some(Arc::new(move |_progress: UploadProgress| {
+        std::fs::write(&cut, b"short").unwrap();
+    }));
+    let err = client.poe().upload_resumable(&input).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+
+    assert!(matches!(
+        interruption(&err),
+        ResumableUploadErrorKind::Source(_)
+    ));
+    assert_eq!(err.resumable_session(), Some(SESSION));
+    assert_eq!(
+        mock.calls(GW),
+        [
+            format!("GET {}", session_path("")),
+            format!("PUT {}", session_path("/chunks/0")),
+        ],
+        "nothing after the failed read, and no DELETE"
+    );
+}
+
+#[test]
+fn an_answer_that_ends_the_session_deletes_it_and_is_the_typed_http_error() {
+    // The answers with which the gateway says the session itself is over, on
+    // a chunk and on the completion.
+    for (status, code) in [
+        (400u16, "sha256-mismatch"),
+        (422, "storage-rejected"),
+        (410, "session-expired"),
+        (404, "not-found"),
+    ] {
+        let (client, mock) = upload_client(vec![
+            session_created(100, 3),
+            chunk_ack(0),
+            problem(status, code),
+            deleted(),
+        ]);
+        let mut input = chunked_input(content_250());
+        let ticks = progress_sink(&mut input);
+        let err = client.poe().upload_resumable(&input).unwrap_err();
+
+        let http = refusal(&err.kind);
+        assert_eq!(http.http_status(), status);
+        assert_eq!(http.code(), code);
+        assert_eq!(err.session_id.as_deref(), Some(SESSION));
+        assert_eq!(err.resumable_session(), None, "the session is gone");
+        assert_eq!(
+            mock.calls(GW)[2..],
+            [
+                format!("PUT {}", session_path("/chunks/1")),
+                format!("DELETE {}", session_path("")),
+            ],
+            "one try, then the delete; no further chunk"
+        );
+        assert!(mock.waits_ms().is_empty());
+        assert_eq!(ticks.lock().unwrap().as_slice(), &[(100, 0)]);
+
+        let content = content_250();
+        let (client, mock) = upload_client(vec![
+            session_status("open", &content, &[0, 1, 2], &[]),
+            problem(status, code),
+            deleted(),
+        ]);
+        let err = client
+            .poe()
+            .upload_resumable(&resuming_input(content))
+            .unwrap_err();
+        assert_eq!(refusal(&err.kind).code(), code);
+        assert_eq!(err.resumable_session(), None);
+        assert_eq!(
+            mock.calls(GW).last().map(String::as_str),
+            Some(format!("DELETE {}", session_path("")).as_str())
+        );
+    }
+}
+
+#[test]
+fn an_attempt_the_gateway_does_not_know_says_nothing_against_the_session() {
+    let content = content_250();
+    let (client, mock) = upload_client(vec![
+        session_status("open", &content, &[0, 1, 2], &[]),
+        accepted_completion(),
+        problem(404, "not-found"),
+    ]);
+    let err = client
+        .poe()
+        .upload_resumable(&resuming_input(content))
+        .unwrap_err();
+
+    assert_eq!(refusal(&err.kind).code(), "not-found");
+    assert_eq!(err.attempt_id.as_deref(), Some(ATTEMPT));
+    assert_eq!(err.resumable_session(), Some(SESSION));
+    assert_eq!(mock.call_count(), 3, "no DELETE");
+}
+
+#[test]
+fn a_404_that_is_not_the_gateways_own_does_not_end_the_session() {
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        StubResponse::raw(404, b"<html>no such page</html>".to_vec()),
+    ]);
+    let err = client
+        .poe()
+        .upload_resumable(&chunked_input(content_250()))
+        .unwrap_err();
+
+    assert_eq!(refusal(&err.kind).http_status(), 404);
+    assert_eq!(err.resumable_session(), Some(SESSION));
+    assert_eq!(mock.call_count(), 2, "no DELETE");
+}
+
+#[test]
+fn a_refusal_of_the_request_is_returned_at_once_and_keeps_the_session() {
+    // A wrong key, an empty balance, a missing permission, an idempotency key
+    // that was used before, a malformed request: each says something about
+    // the request, not about the session. The typed error comes back without
+    // a retry and without a DELETE, on whichever session request it arrives.
+    let content = content_250();
+    for (status, code) in [
+        (401u16, "unauthorized"),
+        (402, "insufficient-funds"),
+        (403, "forbidden"),
+        (409, "idempotency-key-conflict"),
+        (422, "validation-failed"),
+    ] {
+        let on_the_status_read = vec![problem(status, code)];
+        let on_a_chunk = vec![
+            session_status("open", &content, &[0], &[1, 2]),
+            problem(status, code),
+        ];
+        let on_complete = vec![
+            session_status("open", &content, &[0, 1, 2], &[]),
+            problem(status, code),
+        ];
+        let on_the_attempt_read = vec![
+            session_status("open", &content, &[0, 1, 2], &[]),
+            accepted_completion(),
+            problem(status, code),
+        ];
+        for script in [
+            on_the_status_read,
+            on_a_chunk,
+            on_complete,
+            on_the_attempt_read,
+        ] {
+            let requests = script.len();
+            let (client, mock) = upload_client(script);
+            let err = client
+                .poe()
+                .upload_resumable(&resuming_input(content.clone()))
+                .unwrap_err();
+
+            let http = refusal(&err.kind);
+            assert_eq!(http.http_status(), status);
+            assert_eq!(http.code(), code);
+            assert_eq!(err.resumable_session(), Some(SESSION));
+            assert!(err.abandon_error.is_none());
+            assert_eq!(mock.call_count(), requests, "no retry and no DELETE");
+            assert!(mock.waits_ms().is_empty());
+        }
+    }
+}
+
+#[test]
+fn after_a_top_up_the_kept_session_completes_without_uploading_again() {
+    // The completion is where storage is charged. A 402 there leaves every
+    // chunk on the gateway; the resume after the top-up sends none of them.
+    let content = content_250();
+    let (client, _) = upload_client(vec![
+        session_created(100, 3),
+        chunk_ack(0),
+        chunk_ack(1),
+        chunk_ack(2),
+        problem(402, "insufficient-funds"),
+    ]);
+    let err = client
+        .poe()
+        .upload_resumable(&chunked_input(content.clone()))
+        .unwrap_err();
+    let session = err
+        .resumable_session()
+        .expect("the session is kept")
+        .to_string();
+
+    let (client, mock) = upload_client(vec![
+        session_status("open", &content, &[0, 1, 2], &[]),
+        completed(&ar("paid-for"), &content),
+    ]);
+    let mut input = chunked_input(content);
+    input.resume_session_id = Some(session);
+    let result = client.poe().upload_resumable(&input).unwrap();
+
+    assert_eq!(result.uri, ar("paid-for"));
+    assert_eq!(
+        mock.calls(GW),
+        [
+            format!("GET {}", session_path("")),
+            format!("POST {}", session_path("/complete")),
+        ]
+    );
+}
+
+#[test]
+fn a_failing_delete_does_not_hide_the_refusal() {
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        problem(410, "session-expired"),
+        problem(500, "internal-error"),
+    ]);
+    let err = client
+        .poe()
+        .upload_resumable(&chunked_input(content_250()))
+        .unwrap_err();
+
+    // The reason the upload stopped is still the 410.
+    assert_eq!(refusal(&err.kind).http_status(), 410);
+    // The failed delete is reported next to it, with the session it left.
+    match err.abandon_error.as_deref() {
+        Some(ClientError::Http(http)) => assert_eq!(http.http_status(), 500),
+        other => panic!("expected the failed delete, got {other:?}"),
+    }
+    assert_eq!(err.session_id.as_deref(), Some(SESSION));
+    assert_eq!(mock.call_count(), 3);
+}
+
+/// A cancel predicate that turns true once the session exists.
+fn cancel_once_the_session_exists(input: &mut ResumableUploadInput) {
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = armed.clone();
+    input.on_session_created = Some(Arc::new(move |_id: &str| {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    input.cancel = Some(Arc::new(move || {
+        armed.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+}
+
+#[test]
+fn a_cancel_deletes_the_session_and_sends_no_chunk() {
+    let (client, mock) = upload_client(vec![session_created(100, 3), deleted()]);
+    let mut input = chunked_input(content_250());
+    cancel_once_the_session_exists(&mut input);
+    let err = client.poe().upload_resumable(&input).unwrap_err();
+
+    assert!(matches!(err.kind, ResumableUploadErrorKind::Cancelled));
+    assert_eq!(err.resumable_session(), None);
+    assert!(err.abandon_error.is_none());
+    assert_eq!(
+        mock.calls(GW),
+        [
+            "POST /poe/uploads/sessions".to_string(),
+            format!("DELETE {}", session_path("")),
+        ]
+    );
+}
+
+#[test]
+fn a_cancel_whose_delete_fails_still_reports_the_cancel() {
+    let (client, mock) = upload_client(vec![
+        session_created(100, 3),
+        problem(500, "internal-error"),
+    ]);
+    let mut input = chunked_input(content_250());
+    cancel_once_the_session_exists(&mut input);
+    let err = client.poe().upload_resumable(&input).unwrap_err();
+
+    assert!(matches!(err.kind, ResumableUploadErrorKind::Cancelled));
+    assert_eq!(err.session_id.as_deref(), Some(SESSION));
+    assert!(err.abandon_error.is_some());
+    assert_eq!(mock.call_count(), 2, "create + the failed delete");
+}
+
+#[test]
+fn an_unusable_chunk_acknowledgement_does_not_count_as_a_delivered_chunk() {
+    // A 2xx that is not the gateway's acknowledgement of this chunk (a proxy's
+    // page, an acknowledgement of another index) stops the upload and leaves
+    // the session for a resume.
+    for stub in [StubResponse::raw(200, "<html>ok</html>"), chunk_ack(2)] {
+        let (client, mock) = upload_client(vec![session_created(100, 3), stub]);
+        let mut input = chunked_input(content_250());
+        let ticks = progress_sink(&mut input);
+        let err = client.poe().upload_resumable(&input).unwrap_err();
+        match interruption(&err) {
+            ResumableUploadErrorKind::Http(ClientError::Malformed(malformed)) => {
+                assert_eq!(malformed.http_status, 200);
+                assert_eq!(malformed.endpoint, session_path("/chunks/0"));
+            }
+            other => panic!("expected a malformed answer, got {other:?}"),
+        }
+        assert_eq!(err.resumable_session(), Some(SESSION));
+        assert_eq!(
+            mock.call_count(),
+            2,
+            "no retry, no further chunk, no delete"
+        );
+        assert!(ticks.lock().unwrap().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// abandon_upload_session
 // ---------------------------------------------------------------------------
 
 #[test]
 fn abandon_upload_session_deletes_and_treats_gone_as_success() {
-    let sid = "01956b41-7c00-7000-8000-0000000ee000";
-
-    // 204 success.
-    let transport = Box::new(MockTransport::single(StubResponse::json(204, serde_json::json!({}))));
-    let (client, ptr) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-    client.poe().abandon_upload_session(sid).unwrap();
-    let req = mock(ptr).first();
-    assert_eq!(req.method, HttpMethod::Delete);
-    assert!(req.url.ends_with(&format!("/poe/uploads/sessions/{sid}")));
-
-    // 404 (already gone) is also success — idempotent.
-    let transport = Box::new(MockTransport::single(StubResponse::json(404, problem_body(
-        serde_json::json!({ "status": 404, "code": "not-found", "detail": "no such session" }),
-    ))));
-    let (client, _) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-    client.poe().abandon_upload_session(sid).expect("a gone session is already abandoned");
-
-    // 410 (expired) is also success.
-    let transport = Box::new(MockTransport::single(StubResponse::json(410, problem_body(
-        serde_json::json!({ "status": 410, "code": "gone", "detail": "the session expired" }),
-    ))));
-    let (client, _) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-    client.poe().abandon_upload_session(sid).expect("an expired session is already abandoned");
+    for stub in [deleted(), problem(404, "not-found"), problem(410, "gone")] {
+        let (client, mock) = upload_client(vec![stub]);
+        client.poe().abandon_upload_session(SESSION).unwrap();
+        assert_eq!(mock.calls(GW), [format!("DELETE {}", session_path(""))]);
+    }
 }
 
 #[test]
 fn abandon_upload_session_surfaces_a_real_error() {
-    let sid = "01956b41-7c00-7000-8000-0000000ff000";
-    let transport = Box::new(MockTransport::single(StubResponse::json(500, problem_body(
-        serde_json::json!({ "status": 500, "code": "internal-error", "detail": "boom" }),
-    ))));
-    let (client, _) = client_with("https://gw.example.com/api/v1", Some(&bearer_key()), transport);
-    let err = client.poe().abandon_upload_session(sid).unwrap_err();
+    let (client, _) = upload_client(vec![problem(500, "internal-error")]);
+    let err = client.poe().abandon_upload_session(SESSION).unwrap_err();
     assert_eq!(http_err(err).http_status(), 500);
 }

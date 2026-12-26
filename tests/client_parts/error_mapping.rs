@@ -112,6 +112,54 @@ fn all_three_402_funding_codes_map_to_insufficient_funds() {
 }
 
 #[test]
+fn account_in_arrears_maps_to_its_own_kind_with_a_negative_balance() {
+    let err = parse(
+        402,
+        problem_body(serde_json::json!({
+            "code": "account-in-arrears",
+            "status": 402,
+            "title": "Payment Required",
+            "balance_usd_micros": "-1250000",
+            "top_up_url": "/billing/top-up",
+        })),
+    );
+    // Arrears blocks every publish, so it must not read as the per-operation
+    // shortfall a caller might retry after a small top-up.
+    match err.kind() {
+        HttpErrorKind::AccountInArrears {
+            balance_usd_micros,
+            top_up_url,
+        } => {
+            assert_eq!(*balance_usd_micros, Some(-1_250_000));
+            assert_eq!(top_up_url.as_deref(), Some("/billing/top-up"));
+        }
+        other => panic!("expected AccountInArrears, got {other:?}"),
+    }
+}
+
+#[test]
+fn funding_balance_is_signed_like_the_reference_sdks() {
+    // The TypeScript and Python SDKs parse `balance_usd_micros` as a signed
+    // bigint; a negative balance on a funding 402 must survive here too rather
+    // than silently becoming `None`.
+    let err = parse(
+        402,
+        problem_body(serde_json::json!({
+            "code": "insufficient-funds",
+            "status": 402,
+            "balance_usd_micros": "-5",
+            "required_usd_micros": "180000",
+        })),
+    );
+    match err.kind() {
+        HttpErrorKind::InsufficientFunds {
+            balance_usd_micros, ..
+        } => assert_eq!(*balance_usd_micros, Some(-5)),
+        other => panic!("expected InsufficientFunds, got {other:?}"),
+    }
+}
+
+#[test]
 fn request_id_falls_back_to_trace_id_when_header_absent() {
     let err = parse(
         500,
@@ -313,16 +361,15 @@ fn errors_non_array_is_none_but_empty_array_is_some_empty() {
 }
 
 #[test]
-fn out_of_range_status_saturates_instead_of_wrapping() {
-    // A hostile body claims an absurd `status` (> u16::MAX). It must clamp to
-    // u16::MAX, never wrap modulo 2^16 into a misleadingly small status (99999 mod
-    // 2^16 would otherwise be 34463).
-    let err = parse(
-        500,
-        problem_body(serde_json::json!({ "code": "internal-error", "status": 99999 })),
-    );
-    assert_eq!(err.problem().status, u16::MAX);
-    assert_ne!(err.problem().status, 99999u32 as u16);
+fn the_status_is_that_of_the_response_and_not_that_of_the_body() {
+    // A proxy answered 503 with the document of a refusal: the request may be
+    // repeated, and a caller that saw 422 would give it up for good.
+    let err = parse(503, problem_body(serde_json::json!({ "status": 422 })));
+    assert_eq!(err.http_status(), 503);
+    assert_eq!(err.problem().status, 503);
+
+    let bare = parse(503, serde_json::json!({ "title": "Down", "status": 422 }));
+    assert_eq!(bare.code(), "http-503");
 }
 
 #[test]
@@ -351,14 +398,13 @@ fn publish_surfaces_insufficient_funds_with_bigint_money_fields() {
         "detail": "Required $0.18; balance $0.00.",
         "balance_usd_micros": "0", "required_usd_micros": "180000", "top_up_url": "/billing/top-up",
     }));
-    let transport = Box::new(MockTransport::single(StubResponse::json(402, body)));
+    let transport = MockTransport::single(StubResponse::json(402, body));
     let (client, _) = client_with("http://test", Some(&bearer_key()), transport);
     let err = client
         .poe()
         .publish(&PublishInput {
             record: vec![0xaa],
             quote_id: QUOTE_ID.to_string(),
-            signatures: None,
             idempotency_key: None,
         })
         .unwrap_err();
@@ -376,9 +422,9 @@ fn publish_surfaces_insufficient_funds_with_bigint_money_fields() {
 #[test]
 fn publish_surfaces_rate_limited_with_retry_after_header() {
     let body = problem_body(serde_json::json!({ "code": "rate-limited", "status": 429, "title": "Too Many Requests" }));
-    let transport = Box::new(MockTransport::single(
+    let transport = MockTransport::single(
         StubResponse::json(429, body).with_retry_after(7),
-    ));
+    );
     let (client, _) = client_with("http://test", Some(&bearer_key()), transport);
     let err = http_err(
         client
@@ -386,7 +432,6 @@ fn publish_surfaces_rate_limited_with_retry_after_header() {
             .publish(&PublishInput {
                 record: vec![0xaa],
                 quote_id: QUOTE_ID.to_string(),
-                signatures: None,
                 idempotency_key: None,
             })
             .unwrap_err(),
@@ -398,9 +443,9 @@ fn publish_surfaces_rate_limited_with_retry_after_header() {
 #[test]
 fn internal_error_threads_x_request_id_header() {
     let body = problem_body(serde_json::json!({ "code": "internal-error", "status": 500, "title": "Internal Server Error" }));
-    let transport = Box::new(MockTransport::single(
+    let transport = MockTransport::single(
         StubResponse::json(500, body).with_request_id("req-correlate"),
-    ));
+    );
     let (client, _) = client_with("http://test", Some(&bearer_key()), transport);
     let err = http_err(
         client
@@ -408,7 +453,6 @@ fn internal_error_threads_x_request_id_header() {
             .publish(&PublishInput {
                 record: vec![0xaa],
                 quote_id: QUOTE_ID.to_string(),
-                signatures: None,
                 idempotency_key: None,
             })
             .unwrap_err(),
@@ -425,7 +469,7 @@ fn quote_surfaces_fx_stale_as_service_unavailable() {
         "code": "fx-stale", "status": 503, "title": "Service Unavailable",
         "detail": "No fresh FX snapshot.",
     }));
-    let transport = Box::new(MockTransport::single(StubResponse::json(503, body)));
+    let transport = MockTransport::single(StubResponse::json(503, body));
     let (client, _) = client_with("http://test", Some(&bearer_key()), transport);
     let err = http_err(
         client
@@ -433,7 +477,7 @@ fn quote_surfaces_fx_stale_as_service_unavailable() {
             .quote(&QuoteInput {
                 record_bytes: 256,
                 recipient_count: 0,
-                file_bytes_total: 0,
+                file_sizes: vec![],
             })
             .unwrap_err(),
     );

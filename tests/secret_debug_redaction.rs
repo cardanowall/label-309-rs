@@ -8,7 +8,8 @@
 use cardanowall::sealed_poe::{
     PassphraseOpenResult, RecipientKeyBundle, TrialDecryptResult, UnwrapResult,
 };
-use cardanowall::verifier::Decryption;
+use cardanowall::verifier::fetch::{HttpMethod, TransportRequest};
+use cardanowall::verifier::{check_explorers, CardanoNetwork, Decryption};
 
 /// A byte a derived `Vec<u8>`/array `Debug` would print as the decimal `173`,
 /// repeated so the leaked form is always `"173, 173"` — a sequence that can
@@ -104,4 +105,39 @@ fn unwrap_and_passphrase_open_debug_redact_the_recovered_plaintext() {
         opened.contains("redacted") && opened.contains("24 byte(s)"),
         "{opened}"
     );
+}
+
+#[test]
+fn the_explorer_credential_is_not_printed() {
+    let settings = check_explorers(
+        CardanoNetwork::Mainnet,
+        None,
+        Some("mainnet-project-credential"),
+        None,
+    )
+    .expect("explorers");
+    let printed = format!("{settings:?}");
+    assert!(
+        !printed.contains("mainnet-project-credential"),
+        "project id leaked: {printed}"
+    );
+    assert!(printed.contains("redacted"), "no redaction: {printed}");
+
+    let headers = [(
+        "project_id".to_string(),
+        "mainnet-project-credential".to_string(),
+    )];
+    let mut request = TransportRequest::new(HttpMethod::Post);
+    request.headers = &headers;
+    request.body = Some("the-body-of-the-request");
+    let printed = format!("{request:?}");
+    assert!(
+        !printed.contains("mainnet-project-credential"),
+        "header value leaked: {printed}"
+    );
+    assert!(
+        !printed.contains("the-body-of-the-request"),
+        "body leaked: {printed}"
+    );
+    assert!(printed.contains("project_id"), "{printed}");
 }

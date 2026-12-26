@@ -1,29 +1,46 @@
-//! Canonical wire-form serialiser for [`VerifyReport`].
+//! The JSON form of a [`VerifyReport`].
 //!
 //! [`verify_report_to_dict`] lowers a report to a [`serde_json::Value`] whose
 //! key names, enums, and entry shapes follow the published verify-report JSON
-//! Schema — the cross-implementation contract — plus this implementation's
-//! informational extras (`record`, `signatures`, the transaction description):
+//! Schema, the contract between implementations, plus this implementation's
+//! informational extras (`record`, `signatures`, `chainFactSources`, the
+//! transaction description):
 //!
 //! - schema-required keys: `verdict`, `exitCode`, `issues`, `items`, `merkle`,
 //!   `auditTrail`;
 //! - chain facts: `network`, `confirmationDepth`, `confirmationThreshold`,
-//!   and the spec-pinned snake_case `block_time` / `block_slot`;
-//! - byte strings → lowercase hex (no `0x`);
-//! - absent optional values are omitted;
-//! - the `record` is the CBOR→JSON projection of its canonical encoding
-//!   (map keys as strings, byte values as hex).
+//!   and the snake_case `block_time` / `block_slot`;
+//! - byte strings are lowercase hex (no `0x`);
+//! - an absent optional value is left out, never written as null; the one
+//!   null of the form is the `status` of a request that got no answer;
+//! - an integer a JSON reader could not hold exactly (beyond 2^53 - 1 in
+//!   either direction) is its decimal digits as text;
+//! - the `record` is the projection of its canonical encoding, see
+//!   [`record_value_to_json`].
 
 use serde_json::{Map, Value};
 
-use crate::cbor::{decode_canonical_cbor, CborValue};
-use crate::poe_standard::{encode_poe_record, PathSegment, PoeRecord, Severity};
+use crate::cbor::{decode_canonical_cbor, encode_canonical_cbor, CborValue};
+use crate::poe_standard::{PathSegment, PoeRecord, Severity};
 
 use crate::verifier::fetch::HttpCallRecord;
 use crate::verifier::types::{
-    DecryptionOutcome, ItemReportEntry, MerkleReportEntry, SignatureCheck, VerifierIssue,
-    VerifyReport, VerifyTxSummary, VerifyTxWitness,
+    ChainFactSource, DecryptionOutcome, ItemReportEntry, MerkleReportEntry, SignatureCheck,
+    VerifierIssue, VerifyReport, VerifyTxSummary, VerifyTxWitness,
 };
+
+/// The largest integer every JSON reader holds exactly: 2^53 - 1.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// An unsigned integer of the JSON form: a number while every reader holds
+/// it exactly, its decimal digits as text beyond that.
+fn unsigned(value: u64) -> Value {
+    if value <= MAX_SAFE_INTEGER {
+        Value::from(value)
+    } else {
+        Value::String(value.to_string())
+    }
+}
 
 /// Lower a [`VerifyReport`] to its canonical JSON object.
 #[must_use]
@@ -83,6 +100,12 @@ pub fn verify_report_to_dict(report: &VerifyReport) -> Value {
     if let Some(s) = report.block_slot {
         out.insert("block_slot".into(), Value::from(s));
     }
+    if let Some(sources) = &report.chain_fact_sources {
+        out.insert(
+            "chainFactSources".into(),
+            Value::Array(sources.iter().map(chain_fact_source_to_value).collect()),
+        );
+    }
 
     // Implementation extras (the schema is an open map).
     if let Some(record) = &report.record {
@@ -108,7 +131,7 @@ pub fn verify_report_to_dict(report: &VerifyReport) -> Value {
     if let Some(labels) = &report.metadata_labels {
         out.insert(
             "metadataLabels".into(),
-            Value::Array(labels.iter().copied().map(Value::from).collect()),
+            Value::Array(labels.iter().copied().map(unsigned).collect()),
         );
     }
 
@@ -197,6 +220,39 @@ fn audit_entry_to_value(call: &HttpCallRecord) -> Value {
     Value::Object(m)
 }
 
+fn chain_fact_source_to_value(source: &ChainFactSource) -> Value {
+    let mut m = Map::new();
+    match source {
+        ChainFactSource::Explorer {
+            provider,
+            url,
+            confirmation_depth,
+            block_time,
+            block_slot,
+        } => {
+            m.insert("source".into(), Value::String("explorer".into()));
+            m.insert("provider".into(), Value::String(provider.as_str().into()));
+            m.insert("url".into(), Value::String(url.clone()));
+            m.insert("confirmationDepth".into(), Value::from(*confirmation_depth));
+            m.insert("block_time".into(), Value::from(*block_time));
+            m.insert("block_slot".into(), Value::from(*block_slot));
+        }
+        ChainFactSource::Caller {
+            confirmation_depth,
+            block_time,
+            block_slot,
+        } => {
+            m.insert("source".into(), Value::String("caller".into()));
+            m.insert("confirmationDepth".into(), Value::from(*confirmation_depth));
+            m.insert("block_time".into(), Value::from(*block_time));
+            if let Some(slot) = block_slot {
+                m.insert("block_slot".into(), Value::from(*slot));
+            }
+        }
+    }
+    Value::Object(m)
+}
+
 fn signature_check_to_value(check: &SignatureCheck) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(check.index));
@@ -252,10 +308,10 @@ fn tx_summary_to_value(s: &VerifyTxSummary) -> Value {
         Value::from(s.script_witness_count),
     );
     if let Some(v) = s.invalid_before {
-        m.insert("invalid_before".into(), Value::from(v));
+        m.insert("invalid_before".into(), unsigned(v));
     }
     if let Some(v) = s.invalid_hereafter {
-        m.insert("invalid_hereafter".into(), Value::from(v));
+        m.insert("invalid_hereafter".into(), unsigned(v));
     }
     if let Some(hashes) = &s.required_signer_key_hashes {
         m.insert(
@@ -269,58 +325,74 @@ fn tx_summary_to_value(s: &VerifyTxSummary) -> Value {
     Value::Object(m)
 }
 
-/// Project a validated record to JSON via its canonical CBOR encoding.
+/// Project a validated record to JSON through its canonical CBOR encoding.
 ///
-/// The record re-encodes to the same canonical bytes the metadata carried, so
-/// the projection (byte strings → hex, map keys → strings) matches the wire
-/// shape exactly. On the impossible duplicate-extension-key encode failure the
-/// record is rendered as an empty object rather than panicking.
+/// The record re-encodes to the canonical bytes the metadata carried, so the
+/// projection is the one of the wire. An encoding that fails (a record built
+/// by hand with a duplicate extension key) is written as an empty object.
 fn record_to_value(record: &PoeRecord) -> Value {
-    let Ok(bytes) = encode_poe_record(record) else {
+    let Ok(bytes) = encode_canonical_cbor(&record.to_cbor()) else {
         return Value::Object(Map::new());
     };
     let Ok(cbor) = decode_canonical_cbor(&bytes) else {
         return Value::Object(Map::new());
     };
-    cbor_to_value(&cbor)
+    record_value_to_json(&cbor)
 }
 
-/// Project a decoded canonical [`CborValue`] to a [`serde_json::Value`].
+/// How one decoded value of a record is written in the JSON form of a
+/// report.
 ///
-/// Byte strings become lowercase hex; map keys are stringified (text keys
-/// verbatim, integer keys as their decimal form); integers and booleans pass
-/// through. A Label 309 record carries no floats, so none arise here.
-fn cbor_to_value(value: &CborValue) -> Value {
+/// Text, booleans and null stay what they are; a byte string is lowercase
+/// hex; an integer within 2^53 - 1 of zero is a number, one beyond it is its
+/// decimal digits as text. A map whose keys are all text is an object; any
+/// other map is a list of `[key, value]` pairs in the order of the wire, so
+/// that a key that is not text is never read as one.
+#[must_use]
+pub fn record_value_to_json(value: &CborValue) -> Value {
     match value {
-        CborValue::Unsigned(n) => Value::from(*n),
+        CborValue::Unsigned(n) => unsigned(*n),
         CborValue::Negative(m) => {
-            // CBOR negative integer is -1 - m; m fits in u64, so the signed
-            // value fits in i128 and (for record fields) in i64.
+            // The value is -1 - m, which a signed 128-bit integer always
+            // holds.
             let signed = -1_i128 - i128::from(*m);
-            i64::try_from(signed).map_or_else(|_| Value::String(signed.to_string()), Value::from)
+            if signed >= -i128::from(MAX_SAFE_INTEGER) {
+                i64::try_from(signed)
+                    .map_or_else(|_| Value::String(signed.to_string()), Value::from)
+            } else {
+                Value::String(signed.to_string())
+            }
         }
         CborValue::Bytes(b) => Value::String(crate::hex::encode(b)),
         CborValue::Text(s) => Value::String(s.clone()),
         CborValue::Bool(b) => Value::Bool(*b),
         CborValue::Null => Value::Null,
-        CborValue::Array(items) => Value::Array(items.iter().map(cbor_to_value).collect()),
+        CborValue::Array(items) => Value::Array(items.iter().map(record_value_to_json).collect()),
         CborValue::Map(pairs) => {
-            let mut m = Map::new();
-            for (k, v) in pairs {
-                m.insert(cbor_key_to_string(k), cbor_to_value(v));
+            let all_text = pairs
+                .iter()
+                .all(|(key, _)| matches!(key, CborValue::Text(_)));
+            if all_text {
+                let mut m = Map::new();
+                for (key, element) in pairs {
+                    if let CborValue::Text(name) = key {
+                        m.insert(name.clone(), record_value_to_json(element));
+                    }
+                }
+                Value::Object(m)
+            } else {
+                Value::Array(
+                    pairs
+                        .iter()
+                        .map(|(key, element)| {
+                            Value::Array(vec![
+                                record_value_to_json(key),
+                                record_value_to_json(element),
+                            ])
+                        })
+                        .collect(),
+                )
             }
-            Value::Object(m)
         }
-    }
-}
-
-/// Stringify a CBOR map key for the JSON projection.
-fn cbor_key_to_string(key: &CborValue) -> String {
-    match key {
-        CborValue::Text(s) => s.clone(),
-        CborValue::Unsigned(n) => n.to_string(),
-        CborValue::Negative(m) => (-1_i128 - i128::from(*m)).to_string(),
-        CborValue::Bytes(b) => crate::hex::encode(b),
-        other => format!("{other:?}"),
     }
 }

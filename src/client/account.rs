@@ -14,12 +14,13 @@
 //! `String` and never parsed into a numeric type, so the bigint value survives
 //! without precision loss.
 
-use crate::client::http::{decode, json_headers, send, ClientError, NamespaceConfig};
-use crate::client::transport::RequestBody;
+use crate::client::http::{ClientError, NamespaceConfig};
 use crate::client::types::AccountBalance;
-use crate::verifier::fetch::HttpMethod;
+
+const BALANCE_ENDPOINT: &str = "/account/balance";
 
 /// The `client.account.*` namespace.
+#[derive(Debug)]
 pub struct AccountNamespace<'t> {
     config: NamespaceConfig<'t>,
 }
@@ -44,17 +45,9 @@ impl<'t> AccountNamespace<'t> {
     /// when the caller is anonymous and
     /// [`HttpErrorKind::InsufficientScope`](crate::client::HttpErrorKind::InsufficientScope)
     /// when the Bearer key lacks the `account:read` scope, plus other typed
-    /// errors on any non-2xx response.
+    /// errors on any non-2xx response, and [`ClientError::Malformed`] on a 2xx
+    /// whose balance is not a decimal string.
     pub fn balance(&self) -> Result<AccountBalance, ClientError> {
-        let url = format!("{}/account/balance", self.config.base_url);
-        let headers = json_headers(self.config.api_key.as_deref(), None);
-        let response = send(
-            self.config.transport,
-            &url,
-            HttpMethod::Get,
-            &headers,
-            &RequestBody::None,
-        )?;
-        decode(&response.body)
+        self.config.get(BALANCE_ENDPOINT, "")
     }
 }

@@ -4,10 +4,7 @@
 //! signature or a MAC are serialised as canonical CBOR. "Canonical" here is RFC
 //! 8949 §4.2.1 Core Deterministic Encoding: definite-length items only,
 //! shortest-form integer and length arguments, and map keys sorted ascending by
-//! the bytewise comparison of their *fully encoded* key bytes. Because the
-//! leading header byte of a CBOR item encodes its length, that comparison is
-//! automatically length-first — a shorter encoded key always sorts before a
-//! longer one, and equal-length keys tie-break on their content bytes.
+//! the bytewise comparison of their *fully encoded* key bytes.
 //!
 //! Getting this byte-exact matters more than anything else in the SDK: the
 //! record bytes, the signing body, and the slot bytes a MAC commits to all flow
@@ -16,12 +13,13 @@
 //! the strict decoder use the *same* comparator, so a record this encoder
 //! produces is exactly what this decoder accepts.
 //!
-//! Three entry points mirror the TypeScript and Python SDKs:
+//! The entry points:
 //!
 //! - [`encode_canonical_cbor`] — encode a [`CborValue`] to canonical bytes.
 //! - [`decode_canonical_cbor`] — strict decode; rejects every non-canonical
 //!   input (indefinite length, non-shortest integers, unsorted or duplicate map
-//!   keys, floats, simple values, tags, trailing data, bad UTF-8).
+//!   keys, floats, simple values, tags, trailing data, bad UTF-8, a text string
+//!   that starts with a byte-order mark).
 //! - [`decode_cbor_permissive`] — a tolerant reader for the outer Cardano
 //!   transaction envelope, which is not constrained to canonical form. Label 309
 //!   records themselves MUST go through [`decode_canonical_cbor`].
@@ -29,6 +27,38 @@
 use std::cmp::Ordering;
 
 use thiserror::Error;
+
+/// The deepest nesting of arrays and maps this module encodes or decodes.
+///
+/// The readers below recurse once per level, and an exhausted stack aborts the
+/// whole process instead of returning an error.
+///
+/// The top-level container is level 1. The bound is this implementation's, not
+/// the wire format's: the fields Label 309 defines nest fewer than ten levels,
+/// and only an extension value could go deeper. The TypeScript and Python SDKs
+/// apply the same number, so all three give one answer for the same bytes.
+pub const MAX_NESTING_DEPTH: usize = 64;
+
+/// The most elements to reserve room for on the strength of a declared length.
+/// Nested containers can each declare a length the rest of the input could hold,
+/// so the reservations would multiply; a longer container grows as it is read.
+const MAX_PREALLOCATED_ELEMENTS: usize = 256;
+
+/// A byte-order mark, which no text string may start with. Anywhere else in a
+/// string U+FEFF is an ordinary character.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// The error the decoder and the encoder return for a leading [`BYTE_ORDER_MARK`].
+fn leading_byte_order_mark() -> CanonicalCborError {
+    CanonicalCborError::Malformed("a text string starts with a byte-order mark".to_string())
+}
+
+/// The error every reader and the encoder return past [`MAX_NESTING_DEPTH`].
+fn nesting_too_deep() -> CanonicalCborError {
+    CanonicalCborError::Malformed(format!(
+        "arrays and maps nest deeper than {MAX_NESTING_DEPTH} levels"
+    ))
+}
 
 /// Canonical-CBOR decode error.
 ///
@@ -56,7 +86,8 @@ pub enum CanonicalCborError {
     /// Any other canonical-form violation: non-shortest integer or length
     /// argument, unsorted or duplicate map keys, a float, a non-`{false,true,
     /// null}` simple value, a tag, trailing bytes after the top-level item, a
-    /// truncated item, or invalid UTF-8 in a text string.
+    /// truncated item, nesting past [`MAX_NESTING_DEPTH`], or a text string that is
+    /// not valid UTF-8 or starts with a byte-order mark.
     #[error("MALFORMED_CBOR: {0}")]
     Malformed(String),
 }
@@ -161,15 +192,16 @@ impl CborValue {
 /// Encode a [`CborValue`] to canonical RFC 8949 §4.2.1 bytes.
 ///
 /// Definite-length only, shortest-form integer and length arguments, map keys
-/// sorted by encoded-key bytes (length-first). The encoder operates on the value
+/// sorted by encoded-key bytes. The encoder operates on the value
 /// it is given: it does not invent or drop fields. Omitting absent optional
 /// record fields is the record layer's job, not this layer's.
 ///
 /// # Errors
 ///
 /// Returns [`CanonicalCborError::Malformed`] if a map contains two keys whose
-/// canonical encodings are byte-identical (a duplicate key), which the canonical
-/// form forbids.
+/// canonical encodings are byte-identical (a duplicate key), if a text string
+/// starts with a byte-order mark, or if the value nests deeper than
+/// [`MAX_NESTING_DEPTH`]: the decoder would refuse to read any of these back.
 ///
 /// ```
 /// use cardanowall::cbor::{encode_canonical_cbor, CborValue};
@@ -185,7 +217,7 @@ impl CborValue {
 /// ```
 pub fn encode_canonical_cbor(value: &CborValue) -> Result<Vec<u8>, CanonicalCborError> {
     let mut out = Vec::new();
-    write_value(value, &mut out)?;
+    write_value(value, &mut out, 0)?;
     Ok(out)
 }
 
@@ -217,8 +249,16 @@ fn write_type_and_argument(out: &mut Vec<u8>, major: u8, argument: u64) {
     }
 }
 
-/// Recursively write one value in canonical form.
-fn write_value(value: &CborValue, out: &mut Vec<u8>) -> Result<(), CanonicalCborError> {
+/// Recursively write one value in canonical form. `depth` is how many arrays and
+/// maps enclose it.
+fn write_value(
+    value: &CborValue,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), CanonicalCborError> {
+    if depth == MAX_NESTING_DEPTH && matches!(value, CborValue::Array(_) | CborValue::Map(_)) {
+        return Err(nesting_too_deep());
+    }
     match value {
         CborValue::Unsigned(n) => write_type_and_argument(out, 0, *n),
         CborValue::Negative(m) => write_type_and_argument(out, 1, *m),
@@ -227,6 +267,9 @@ fn write_value(value: &CborValue, out: &mut Vec<u8>) -> Result<(), CanonicalCbor
             out.extend_from_slice(b);
         }
         CborValue::Text(s) => {
+            if s.starts_with(BYTE_ORDER_MARK) {
+                return Err(leading_byte_order_mark());
+            }
             // Length is the UTF-8 byte length, not the char count.
             write_type_and_argument(out, 3, s.len() as u64);
             out.extend_from_slice(s.as_bytes());
@@ -234,10 +277,10 @@ fn write_value(value: &CborValue, out: &mut Vec<u8>) -> Result<(), CanonicalCbor
         CborValue::Array(items) => {
             write_type_and_argument(out, 4, items.len() as u64);
             for item in items {
-                write_value(item, out)?;
+                write_value(item, out, depth + 1)?;
             }
         }
-        CborValue::Map(pairs) => write_map(pairs, out)?,
+        CborValue::Map(pairs) => write_map(pairs, out, depth + 1)?,
         CborValue::Bool(false) => write_header(out, 7, 20),
         CborValue::Bool(true) => write_header(out, 7, 21),
         CborValue::Null => write_header(out, 7, 22),
@@ -245,25 +288,25 @@ fn write_value(value: &CborValue, out: &mut Vec<u8>) -> Result<(), CanonicalCbor
     Ok(())
 }
 
-/// Write a map: sort pairs by encoded key bytes (length-first), reject duplicate
-/// encoded keys, then emit the shortest-form header and the sorted pairs.
+/// Write a map: sort pairs by encoded key bytes, reject duplicate
+/// encoded keys, then emit the shortest-form header and the sorted pairs. `depth`
+/// is the nesting level of the entries.
 fn write_map(
     pairs: &[(CborValue, CborValue)],
     out: &mut Vec<u8>,
+    depth: usize,
 ) -> Result<(), CanonicalCborError> {
     // Pre-encode each key once; the canonical order and the duplicate check both
     // operate on these exact bytes (RFC 8949 §4.2.1).
     let mut encoded: Vec<(Vec<u8>, &CborValue)> = Vec::with_capacity(pairs.len());
     for (key, val) in pairs {
         let mut key_bytes = Vec::new();
-        write_value(key, &mut key_bytes)?;
+        write_value(key, &mut key_bytes, depth)?;
         encoded.push((key_bytes, val));
     }
 
-    // Sort ascending by the encoded key bytes. A plain byte-slice comparison is
-    // length-first because the leading header byte carries the length, so a
-    // shorter encoded key always wins the first differing byte against a longer
-    // one. This is exactly the comparator the strict decoder enforces in-stream.
+    // Sort ascending by the encoded key bytes: exactly the comparator the strict
+    // decoder enforces in-stream.
     encoded.sort_by(|a, b| compare_encoded_keys(&a.0, &b.0));
 
     // Reject duplicate keys: after sorting, byte-identical encoded keys are
@@ -279,19 +322,16 @@ fn write_map(
     write_type_and_argument(out, 5, encoded.len() as u64);
     for (key_bytes, val) in encoded {
         out.extend_from_slice(&key_bytes);
-        write_value(val, out)?;
+        write_value(val, out, depth)?;
     }
     Ok(())
 }
 
 /// Bytewise-lexicographic comparison of two fully-encoded map keys.
 ///
-/// Because each encoded key begins with a header byte that carries its length,
-/// this single comparison is length-first: a shorter encoded key sorts before a
-/// longer one, and equal-length keys tie-break on their content bytes. This is
-/// the one comparator both the encoder (sort) and the strict decoder (in-stream
-/// order check) use, so every record this crate produces round-trips through its
-/// own decoder. (RFC 8949 §4.2.1.)
+/// This is the one comparator both the encoder (sort) and the strict decoder
+/// (in-stream order check) use, so every record this crate produces round-trips
+/// through its own decoder. (RFC 8949 §4.2.1.)
 fn compare_encoded_keys(a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
 }
@@ -304,8 +344,9 @@ fn compare_encoded_keys(a: &[u8], b: &[u8]) -> Ordering {
 ///
 /// Rejects every non-canonical input: indefinite-length items, non-shortest
 /// integer or length arguments, unsorted or duplicate map keys, floats, simple
-/// values other than `false`/`true`/`null`, tags, invalid UTF-8 text, truncated
-/// input, and any trailing bytes after the single top-level item.
+/// values other than `false`/`true`/`null`, tags, text that is not valid UTF-8 or
+/// starts with a byte-order mark, truncated input, and any trailing bytes after
+/// the single top-level item.
 ///
 /// # Errors
 ///
@@ -315,9 +356,24 @@ fn compare_encoded_keys(a: &[u8], b: &[u8]) -> Ordering {
 /// `IndefiniteLength` variant exists only to keep the indefinite-length cause in
 /// the human-readable message.
 pub fn decode_canonical_cbor(bytes: &[u8]) -> Result<CborValue, CanonicalCborError> {
+    decode_canonical_cbor_within(bytes, usize::MAX)
+}
+
+/// [`decode_canonical_cbor`] of a document whose arrays and maps hold at most
+/// `max_items` items in all.
+///
+/// A decoded item takes far more memory than the one byte it may take in the
+/// input, so a reader of large documents says how many a document of that size
+/// can need.
+pub(crate) fn decode_canonical_cbor_within(
+    bytes: &[u8],
+    max_items: usize,
+) -> Result<CborValue, CanonicalCborError> {
     let mut decoder = Decoder {
         data: bytes,
         pos: 0,
+        depth: 0,
+        items_left: max_items,
     };
     let value = decoder.read_value()?;
     if decoder.pos != bytes.len() {
@@ -332,6 +388,10 @@ pub fn decode_canonical_cbor(bytes: &[u8]) -> Result<CborValue, CanonicalCborErr
 struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
+    /// How many arrays and maps enclose the item being read.
+    depth: usize,
+    /// How many items the arrays and maps still to come may hold.
+    items_left: usize,
 }
 
 impl Decoder<'_> {
@@ -420,6 +480,44 @@ impl Decoder<'_> {
         }
     }
 
+    /// Read an array or map count whose every entry holds `items_per_entry` items.
+    ///
+    /// Every item takes at least one byte, so a count the input cannot hold is
+    /// refused before any memory is reserved for it, and so is one past what the
+    /// caller allows the whole document.
+    fn read_count(
+        &mut self,
+        additional: u8,
+        items_per_entry: usize,
+    ) -> Result<usize, CanonicalCborError> {
+        let count = self.read_length(additional)?;
+        if count > (self.data.len() - self.pos) / items_per_entry {
+            return Err(CanonicalCborError::Malformed("truncated item".to_string()));
+        }
+        // The input holds this many, so the product is a length of its own.
+        self.items_left = self
+            .items_left
+            .checked_sub(count * items_per_entry)
+            .ok_or_else(|| {
+                CanonicalCborError::Malformed(
+                    "the arrays and maps hold more items than the document may".to_string(),
+                )
+            })?;
+        Ok(count)
+    }
+
+    /// Step into an array or map, refusing to pass [`MAX_NESTING_DEPTH`].
+    ///
+    /// An error abandons the whole decode, so only the success path steps back
+    /// out by decrementing `depth`.
+    fn enter_container(&mut self) -> Result<(), CanonicalCborError> {
+        if self.depth == MAX_NESTING_DEPTH {
+            return Err(nesting_too_deep());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     /// Read one complete value, enforcing every canonical rule recursively.
     fn read_value(&mut self) -> Result<CborValue, CanonicalCborError> {
         let initial = self.next_byte()?;
@@ -439,14 +537,19 @@ impl Decoder<'_> {
                 let s = std::str::from_utf8(raw).map_err(|_| {
                     CanonicalCborError::Malformed("text string is not valid UTF-8".to_string())
                 })?;
+                if s.starts_with(BYTE_ORDER_MARK) {
+                    return Err(leading_byte_order_mark());
+                }
                 Ok(CborValue::Text(s.to_string()))
             }
             4 => {
-                let len = self.read_length(additional)?;
-                let mut items = Vec::with_capacity(len.min(self.data.len()));
+                let len = self.read_count(additional, 1)?;
+                self.enter_container()?;
+                let mut items = Vec::with_capacity(len.min(MAX_PREALLOCATED_ELEMENTS));
                 for _ in 0..len {
                     items.push(self.read_value()?);
                 }
+                self.depth -= 1;
                 Ok(CborValue::Array(items))
             }
             5 => self.read_map(additional),
@@ -471,8 +574,9 @@ impl Decoder<'_> {
     /// Read a map, enforcing strictly-increasing encoded keys (which catches
     /// both unsorted keys and duplicates in one pass).
     fn read_map(&mut self, additional: u8) -> Result<CborValue, CanonicalCborError> {
-        let len = self.read_length(additional)?;
-        let mut pairs = Vec::with_capacity(len.min(self.data.len()));
+        let len = self.read_count(additional, 2)?;
+        self.enter_container()?;
+        let mut pairs = Vec::with_capacity(len.min(MAX_PREALLOCATED_ELEMENTS));
         let mut prev_key_bytes: Option<&[u8]> = None;
         for _ in 0..len {
             let key_start = self.pos;
@@ -500,6 +604,7 @@ impl Decoder<'_> {
             let value = self.read_value()?;
             pairs.push((key, value));
         }
+        self.depth -= 1;
         Ok(CborValue::Map(pairs))
     }
 
@@ -596,12 +701,14 @@ pub enum PermissiveValue {
 ///
 /// Returns [`CanonicalCborError::Malformed`] only for structurally broken input
 /// (truncation, a dangling indefinite-length break, reserved additional-info,
-/// invalid UTF-8 in a text chunk). Non-canonical-but-well-formed input is
-/// accepted.
+/// invalid UTF-8 in a text chunk) and for input that nests arrays, maps, and tags
+/// deeper than [`MAX_NESTING_DEPTH`]. Other non-canonical-but-well-formed input
+/// is accepted.
 pub fn decode_cbor_permissive(bytes: &[u8]) -> Result<PermissiveValue, CanonicalCborError> {
     let mut decoder = PermissiveDecoder {
         data: bytes,
         pos: 0,
+        depth: 0,
     };
     let value = decoder.read_value()?;
     if decoder.pos != bytes.len() {
@@ -610,6 +717,56 @@ pub fn decode_cbor_permissive(bytes: &[u8]) -> Result<PermissiveValue, Canonical
         ));
     }
     Ok(value)
+}
+
+/// Decode one CBOR item written in any encoding: longer-than-needed integers and
+/// lengths, indefinite lengths, and map keys in any order.
+///
+/// Only the encoding is free. The values are held to what
+/// [`decode_canonical_cbor`] admits, so there are no tags, no floats, and no
+/// duplicate map keys at any depth. A COSE protected header is read this way: it
+/// is signed as the bytes the signer produced, and wallets and hardware signers do
+/// not all produce canonical ones.
+pub(crate) fn decode_cbor_any_encoding(bytes: &[u8]) -> Result<CborValue, CanonicalCborError> {
+    let value = canonical_value(decode_cbor_permissive(bytes)?)?;
+    // Duplicate keys are refused where the keys are encoded, and map entries come
+    // back in canonical order.
+    decode_canonical_cbor(&encode_canonical_cbor(&value)?)
+}
+
+/// `value` in the canonical value model, or an error when it holds something that
+/// model has no place for.
+fn canonical_value(value: PermissiveValue) -> Result<CborValue, CanonicalCborError> {
+    Ok(match value {
+        PermissiveValue::Unsigned(n) => CborValue::Unsigned(n),
+        PermissiveValue::Negative(m) => CborValue::Negative(m),
+        PermissiveValue::Bytes(bytes) => CborValue::Bytes(bytes),
+        PermissiveValue::Text(text) => CborValue::Text(text),
+        PermissiveValue::Array(items) => CborValue::Array(
+            items
+                .into_iter()
+                .map(canonical_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        PermissiveValue::Map(pairs) => CborValue::Map(
+            pairs
+                .into_iter()
+                .map(|(key, value)| Ok((canonical_value(key)?, canonical_value(value)?)))
+                .collect::<Result<_, CanonicalCborError>>()?,
+        ),
+        PermissiveValue::Bool(b) => CborValue::Bool(b),
+        PermissiveValue::Null => CborValue::Null,
+        PermissiveValue::Tag(..)
+        | PermissiveValue::Undefined
+        | PermissiveValue::Simple(_)
+        | PermissiveValue::Float(_) => {
+            return Err(CanonicalCborError::Malformed(
+                "tags, floats, undefined, and simple values other than false, true, and null are \
+                 not permitted"
+                    .to_string(),
+            ))
+        }
+    })
 }
 
 /// Sentinel a permissive read returns when it hits an indefinite-length `break`.
@@ -622,6 +779,8 @@ enum PermissiveItem {
 struct PermissiveDecoder<'a> {
     data: &'a [u8],
     pos: usize,
+    /// How many arrays, maps, and tags enclose the item being read.
+    depth: usize,
 }
 
 impl PermissiveDecoder<'_> {
@@ -673,6 +832,15 @@ impl PermissiveDecoder<'_> {
         }
     }
 
+    /// Step into an array, map, or tag, refusing to pass [`MAX_NESTING_DEPTH`].
+    fn enter_container(&mut self) -> Result<(), CanonicalCborError> {
+        if self.depth == MAX_NESTING_DEPTH {
+            return Err(nesting_too_deep());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     /// Read one top-level value, rejecting a stray indefinite-length break.
     fn read_value(&mut self) -> Result<PermissiveValue, CanonicalCborError> {
         match self.read_item()? {
@@ -702,7 +870,9 @@ impl PermissiveDecoder<'_> {
             5 => self.read_map(additional),
             6 => {
                 let tag = self.read_argument(additional)?;
+                self.enter_container()?;
                 let inner = self.read_value()?;
+                self.depth -= 1;
                 Ok(PermissiveItem::Value(PermissiveValue::Tag(
                     tag,
                     Box::new(inner),
@@ -721,7 +891,8 @@ impl PermissiveDecoder<'_> {
     ) -> Result<PermissiveItem, CanonicalCborError> {
         if additional == 31 {
             // Indefinite-length string: concatenate definite-length chunks of
-            // the same major type until the break.
+            // the same major type until the break. Each chunk of a text string is
+            // a text string of its own: a character may not be split between two.
             let mut buf = Vec::new();
             loop {
                 let initial = self.next_byte()?;
@@ -737,7 +908,13 @@ impl PermissiveDecoder<'_> {
                     ));
                 }
                 let len = self.read_length(chunk_additional)?;
-                buf.extend_from_slice(self.take(len)?);
+                let chunk = self.take(len)?;
+                if is_text && std::str::from_utf8(chunk).is_err() {
+                    return Err(CanonicalCborError::Malformed(
+                        "text string is not valid UTF-8".to_string(),
+                    ));
+                }
+                buf.extend_from_slice(chunk);
             }
             return Ok(PermissiveItem::Value(self.finish_string(buf, is_text)?));
         }
@@ -764,6 +941,7 @@ impl PermissiveDecoder<'_> {
 
     /// Read an array, definite or indefinite.
     fn read_array(&mut self, additional: u8) -> Result<PermissiveItem, CanonicalCborError> {
+        self.enter_container()?;
         let mut items = Vec::new();
         if additional == 31 {
             loop {
@@ -778,11 +956,13 @@ impl PermissiveDecoder<'_> {
                 items.push(self.read_value()?);
             }
         }
+        self.depth -= 1;
         Ok(PermissiveItem::Value(PermissiveValue::Array(items)))
     }
 
     /// Read a map, definite or indefinite (no ordering/duplicate constraint).
     fn read_map(&mut self, additional: u8) -> Result<PermissiveItem, CanonicalCborError> {
+        self.enter_container()?;
         let mut pairs = Vec::new();
         if additional == 31 {
             loop {
@@ -801,6 +981,7 @@ impl PermissiveDecoder<'_> {
                 pairs.push((key, value));
             }
         }
+        self.depth -= 1;
         Ok(PermissiveItem::Value(PermissiveValue::Map(pairs)))
     }
 
@@ -812,10 +993,12 @@ impl PermissiveDecoder<'_> {
             21 => Ok(PermissiveItem::Value(PermissiveValue::Bool(true))),
             22 => Ok(PermissiveItem::Value(PermissiveValue::Null)),
             23 => Ok(PermissiveItem::Value(PermissiveValue::Undefined)),
-            24 => {
-                let v = self.next_byte()?;
-                Ok(PermissiveItem::Value(PermissiveValue::Simple(v)))
-            }
+            24 => match self.next_byte()? {
+                0..=31 => Err(CanonicalCborError::Malformed(
+                    "a simple value below 32 takes the one-byte form".to_string(),
+                )),
+                v => Ok(PermissiveItem::Value(PermissiveValue::Simple(v))),
+            },
             25 => {
                 let raw = self.take(2)?;
                 Ok(PermissiveItem::Value(PermissiveValue::Float(decode_f16(
@@ -936,8 +1119,8 @@ mod tests {
     }
 
     #[test]
-    fn map_keys_sort_length_first() {
-        // Encoded keys: "kem"->0x63.., "aead"->0x64.. ; length-first puts the
+    fn shorter_text_keys_sort_first() {
+        // Encoded keys: "kem"->0x63.., "aead"->0x64.. ; bytewise order puts the
         // 3-char key (smaller header byte) before the 4-char key, even though
         // raw UTF-8 'a' < 'k'.
         let map = CborValue::Map(vec![

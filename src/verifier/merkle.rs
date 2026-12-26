@@ -1,206 +1,218 @@
-//! Merkle list-commitment verification.
+//! The claim of a Merkle commitment: the leaves-list document its URIs point
+//! to (or the one the caller supplied) folds to the root on chain, with the
+//! leaf count on chain.
 //!
-//! For each `record.merkle[i]` the verifier obtains the leaves-list document
-//! (caller-supplied bytes, or fetched from `merkle[i].uris[]` under the same
-//! first-success / attribution / fetch-ceiling semantics as item content),
-//! validates it against the normative CBOR leaves-list container — the ONLY
-//! accepted wire form — recomputes the RFC 9162 §2.1.1 root, and compares
-//! byte-exact against the on-chain commitment.
+//! The document is the canonical-CBOR leaves list and nothing else. What a
+//! document that fails means follows the rule for all claim bytes: an
+//! attributable one is held against the record, any other against the
+//! gateway that served it.
 //!
-//! The record-attributable codes (`SCHEMA_MERKLE_LEAVES_FORMAT_UNSUPPORTED` /
-//! `SCHEMA_MERKLE_LEAVES_MALFORMED` / `SCHEMA_MERKLE_LEAF_COUNT_MISMATCH` /
-//! `MERKLE_ROOT_MISMATCH`) hold the record to account only for an ATTRIBUTABLE
-//! leaves-list — supplied out-of-band, or fetched with a verified
-//! content-address binding. An unattributable fetched document failing them is
-//! `URI_PROVIDER_INTEGRITY_MISMATCH` (warning) and the remaining sources are
-//! tried.
-//!
-//! A claim left with no attributable leaves-list is `MERKLE_LEAVES_UNAVAILABLE`,
-//! whose severity is context-dependent (the commitment floor): warning when at
-//! least one other content commitment of the record was verified, error
-//! (network class, verdict `unverifiable`) when the unavailability leaves the
-//! record with no verified content commitment. Because the floor needs the
-//! whole-record picture, this module returns the unavailability as a PENDING
-//! marker and the report assembly emits the issue once every content check has
-//! run.
+//! A commitment whose document cannot be obtained is
+//! `MERKLE_LEAVES_UNAVAILABLE`. Its severity depends on the rest of the
+//! record (a warning beside another verified content commitment, an error
+//! when it leaves the record with none), so it is returned to the caller,
+//! who knows the whole picture.
+
+use std::convert::Infallible;
 
 use subtle::ConstantTimeEq;
 
-use crate::merkle::{decode_leaves_list, MerkleLeavesListErrorCode};
-use crate::poe_standard::{ErrorCode, MerkleCommit, PathSegment};
-
+use crate::merkle::{decode_leaves_list, MerkleLeavesListErrorCode, MERKLE_ALG_ID};
+use crate::poe_standard::{ErrorCode, MerkleCommit, PathSegment, Severity};
 use crate::verifier::content::{
-    provider_mismatch_path, walk_blob_sources, BlobWalkEnd, ContentFetchPolicy, SourceDecision,
+    limit_message, walk_claim, Claim, ClaimContext, ClaimOutcome, ClaimWalk, Judgement,
 };
-use crate::verifier::egress::GatewayFetcher;
-use crate::verifier::types::{ContentCheck, VerifierIssue};
+use crate::verifier::digests::InMemory;
+use crate::verifier::issues::IssueClass;
+use crate::verifier::types::{ContentCheck, ProgressClaim, VerifyRunError};
 
-/// The single registered Merkle list-commitment algorithm in v1. This
-/// verifier implements it, so `MERKLE_UNSUPPORTED` never fires here (an
-/// unregistered identifier is already rejected by the structural validator
-/// with `UNSUPPORTED_MERKLE_COMMIT_ALG`).
-const MERKLE_ALG: &str = "rfc9162-sha256";
-
-/// The outcome of one commitment check.
+/// What the check of one commitment came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleCommitOutcome {
-    /// The per-claim content-check status of the list commitment.
+    /// The status of the claim.
     pub content_check: ContentCheck,
-    /// Set when the claim ended unchecked because no attributable leaves-list
-    /// could be obtained; the report assembly emits `MERKLE_LEAVES_UNAVAILABLE`
-    /// (or `CONTENT_FETCH_LIMIT_EXCEEDED`) with floor-resolved severity.
-    pub unavailable: Option<MerkleUnavailable>,
+    /// The path of a commitment whose leaves list could not be obtained.
+    pub unavailable: Option<Vec<PathSegment>>,
 }
 
-/// The pending unavailability marker for the commitment floor.
-pub struct MerkleUnavailable {
-    /// The issue path (`["merkle", i]`).
-    pub path: Vec<PathSegment>,
-    /// Whether a leaves-list fetch aborted at the per-URI byte ceiling.
-    pub limit_exceeded: bool,
-}
-
-/// A leaves-list document rejection against the on-chain commitment.
-struct LeavesRejection {
-    code: ErrorCode,
-    message: String,
-}
-
-/// Validate one acquired leaves-list document against the on-chain commitment:
-/// container grammar, document-internal consistency, the RFC 9162 root
-/// recompute, and the leaf-count binding.
-fn validate_leaves_document(bytes: &[u8], commit: &MerkleCommit) -> Result<(), LeavesRejection> {
-    let decoded = decode_leaves_list(bytes).map_err(|e| {
-        // Container codes pass through; every other rejection is the
-        // not-the-container reading.
-        let code = match e.code() {
-            MerkleLeavesListErrorCode::FormatUnsupported => {
-                ErrorCode::SchemaMerkleLeavesFormatUnsupported
-            }
-            MerkleLeavesListErrorCode::LeafCountMismatch => {
-                ErrorCode::SchemaMerkleLeafCountMismatch
-            }
-            MerkleLeavesListErrorCode::RootMismatch => ErrorCode::MerkleRootMismatch,
-            MerkleLeavesListErrorCode::Malformed => ErrorCode::SchemaMerkleLeavesMalformed,
-        };
-        LeavesRejection {
-            code,
-            message: e.to_string(),
+impl MerkleCommitOutcome {
+    const fn of(content_check: ContentCheck) -> Self {
+        Self {
+            content_check,
+            unavailable: None,
         }
-    })?;
-    // The codec already recomputed the root from the decoded leaves and pinned
-    // the document's own `root` to it, so the document root IS the recomputed
-    // root here; compare it against the on-chain commitment.
-    if decoded.root.len() != commit.root.len()
-        || decoded.root.as_slice().ct_eq(&commit.root).unwrap_u8() != 1
-    {
-        return Err(LeavesRejection {
-            code: ErrorCode::MerkleRootMismatch,
-            message:
-                "the RFC 9162 root recomputed from the leaves-list does not equal the on-chain root"
-                    .to_string(),
-        });
     }
-    if decoded.leaf_count as u64 != commit.leaf_count {
-        return Err(LeavesRejection {
-            code: ErrorCode::SchemaMerkleLeafCountMismatch,
-            message: format!(
-                "leaves-list carries {} leaves but the on-chain commitment declares {}",
+}
+
+fn is_base64_character(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/'
+}
+
+/// A checkpoint of a tiled log is text: an origin line, the tree size in
+/// decimal, the root hash in base64. A producer of a very large tree may
+/// point a commitment at one instead of a leaves list; this verifier does not
+/// read tiles, and says so rather than calling the document malformed.
+fn looks_like_checkpoint(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    // A byte order mark before the text is not part of its first line.
+    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).split('\n');
+    let (Some(origin), Some(size), Some(root), Some(_)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return false;
+    };
+    let size_is_decimal = !size.is_empty()
+        && size.bytes().all(|byte| byte.is_ascii_digit())
+        && (size == "0" || !size.starts_with('0'));
+    let root_is_a_hash =
+        root.len() == 44 && root.ends_with('=') && root.bytes().take(43).all(is_base64_character);
+    !origin.is_empty() && size_is_decimal && root_is_a_hash
+}
+
+fn reject(code: ErrorCode, message: impl Into<String>) -> Judgement<(), Infallible> {
+    Judgement::Reject {
+        code,
+        message: message.into(),
+        unsure: false,
+    }
+}
+
+fn judge_leaves_list(bytes: &[u8], commit: &MerkleCommit) -> Judgement<(), Infallible> {
+    let decoded = match decode_leaves_list(bytes) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return match error.code() {
+                MerkleLeavesListErrorCode::Malformed if looks_like_checkpoint(bytes) => reject(
+                    ErrorCode::MerkleUnsupported,
+                    "the commitment points at a checkpoint of a tiled log, which this verifier \
+                     does not read",
+                ),
+                MerkleLeavesListErrorCode::Malformed => reject(
+                    ErrorCode::SchemaMerkleLeavesMalformed,
+                    "the bytes are not a well-formed leaves list",
+                ),
+                MerkleLeavesListErrorCode::FormatUnsupported => reject(
+                    ErrorCode::SchemaMerkleLeavesFormatUnsupported,
+                    "the leaves list declares a format this verifier does not read",
+                ),
+                MerkleLeavesListErrorCode::LeafCountMismatch => reject(
+                    ErrorCode::SchemaMerkleLeafCountMismatch,
+                    "the leaves list holds another number of leaves than it declares",
+                ),
+                MerkleLeavesListErrorCode::RootMismatch => reject(
+                    ErrorCode::MerkleRootMismatch,
+                    "the leaves of the list do not fold to the root the list declares",
+                ),
+            };
+        }
+    };
+    // The decoder has folded the leaves to the root the document declares;
+    // what is left is to compare the document with the chain, count first.
+    if u64::try_from(decoded.leaf_count).ok() != Some(commit.leaf_count) {
+        return reject(
+            ErrorCode::SchemaMerkleLeafCountMismatch,
+            format!(
+                "the leaves list holds {} leaves and the commitment on chain declares {}",
                 decoded.leaf_count, commit.leaf_count
             ),
-        });
+        );
     }
-    Ok(())
+    if !bool::from(decoded.root.as_slice().ct_eq(&commit.root)) {
+        return reject(
+            ErrorCode::MerkleRootMismatch,
+            "the leaves list folds to another root than the commitment on chain",
+        );
+    }
+    Judgement::Accept(())
 }
 
-/// Check one `merkle[i]` commitment.
+/// Check the Merkle commitment at `commit_index`: obtain its leaves list
+/// (the one the caller supplied, or the one its URIs point to), and compare
+/// it with the count and the root on chain. `record_has_items` says whether
+/// the record also makes an `items[]` content claim. What is found is
+/// reported to the issues of `ctx`.
+///
+/// # Errors
+///
+/// [`VerifyRunError::Cancelled`] when the caller gave the run up.
 pub fn check_merkle_commit(
     commit: &MerkleCommit,
     commit_index: usize,
-    out_of_band: Option<&[u8]>,
-    fetch_content: bool,
-    policy: &ContentFetchPolicy<'_>,
-    fetcher: &mut GatewayFetcher<'_>,
-    issues: &mut Vec<VerifierIssue>,
-) -> MerkleCommitOutcome {
-    let base_path = vec![
-        PathSegment::Key("merkle".to_string()),
-        PathSegment::Index(commit_index),
-    ];
+    supplied: Option<&[u8]>,
+    record_has_items: bool,
+    ctx: &ClaimContext<'_, '_>,
+) -> Result<MerkleCommitOutcome, VerifyRunError> {
+    let claim = Claim {
+        kind: ProgressClaim::Merkle,
+        index: commit_index,
+    };
 
-    if commit.alg != MERKLE_ALG {
-        // Defence-in-depth: the structural validator already rejected unknown
-        // identifiers, so an unimplemented-but-registered algorithm cannot
-        // occur in v1 (the registry has exactly one member).
-        let mut alg_path = base_path.clone();
-        alg_path.push(PathSegment::Key("alg".to_string()));
-        issues.push(VerifierIssue::new(
-            ErrorCode::UnsupportedMerkleCommitAlg,
-            alg_path,
-            format!(
-                "merkle commitment algorithm {:?} is not implemented",
-                commit.alg
-            ),
+    // Not being able to check a commitment is no fault of a record that
+    // makes another content claim; it is one of a record that makes no
+    // other.
+    let unsupported = |message: &str| {
+        let (severity, class) = if record_has_items {
+            (None, None)
+        } else {
+            (Some(Severity::Error), Some(IssueClass::Record))
+        };
+        ctx.issues.add_as(
+            ErrorCode::MerkleUnsupported,
+            claim.path(),
+            message,
+            severity,
+            class,
+        );
+        MerkleCommitOutcome::of(ContentCheck::NotChecked)
+    };
+    if commit.alg != MERKLE_ALG_ID {
+        return Ok(unsupported(
+            "the commitment uses an algorithm this verifier does not implement",
         ));
-        return MerkleCommitOutcome {
-            content_check: ContentCheck::NotChecked,
-            unavailable: None,
-        };
     }
 
-    let uris = commit.uris.as_deref().unwrap_or(&[]);
-    // Offline with no out-of-band document: the claim is simply not checked —
-    // the fetch was suppressed by policy, not unavailable.
-    if !fetch_content && out_of_band.is_none() {
-        return MerkleCommitOutcome {
+    let mut judge = |bytes: &[u8]| Ok(judge_leaves_list(bytes, commit));
+    let outcome = walk_claim(
+        ctx,
+        ClaimWalk {
+            claim,
+            uris: commit.uris.as_deref().unwrap_or_default(),
+            supplied,
+            what: "leaves list",
+            taking: &InMemory,
+            judge: &mut judge,
+        },
+    )?;
+    Ok(match outcome {
+        ClaimOutcome::Accepted(()) => MerkleCommitOutcome::of(ContentCheck::Checked),
+        ClaimOutcome::Condemned {
+            code: ErrorCode::MerkleUnsupported,
+            message,
+            ..
+        } => unsupported(&message),
+        ClaimOutcome::Condemned { code, message, .. } => {
+            ctx.issues.add(code, claim.path(), message);
+            MerkleCommitOutcome::of(ContentCheck::Mismatched)
+        }
+        ClaimOutcome::Unavailable { limit: None } => MerkleCommitOutcome {
             content_check: ContentCheck::NotChecked,
-            unavailable: None,
-        };
-    }
-
-    let walk = walk_blob_sources(
-        out_of_band,
-        uris,
-        fetch_content,
-        &base_path,
-        policy,
-        fetcher,
-        issues,
-        |blob, issues| match validate_leaves_document(blob.bytes, commit) {
-            Ok(()) => SourceDecision::Accept(ContentCheck::Checked),
-            Err(rejection) => {
-                if blob.attributable() {
-                    issues.push(VerifierIssue::new(
-                        rejection.code,
-                        base_path.clone(),
-                        rejection.message,
-                    ));
-                    return SourceDecision::Accept(ContentCheck::Mismatched);
-                }
-                issues.push(VerifierIssue::new(
-                    ErrorCode::UriProviderIntegrityMismatch,
-                    provider_mismatch_path(&base_path, blob),
-                    format!(
-                        "leaves-list bytes fetched from {:?} fail validation ({}) and could not be attributed to the URI's content address; the serving provider is indicted, not the record",
-                        blob.uri.unwrap_or("unknown source"),
-                        rejection.code.code()
-                    ),
-                ));
-                SourceDecision::NextSource
-            }
+            unavailable: Some(claim.path()),
         },
-    );
-
-    match walk {
-        BlobWalkEnd::Done(content_check) => MerkleCommitOutcome {
-            content_check,
-            unavailable: None,
-        },
-        BlobWalkEnd::Exhausted { limit_exceeded } => MerkleCommitOutcome {
-            content_check: ContentCheck::NotChecked,
-            unavailable: Some(MerkleUnavailable {
-                path: base_path,
-                limit_exceeded,
-            }),
-        },
-    }
+        ClaimOutcome::Unavailable { limit: Some(limit) } => {
+            ctx.issues.add(
+                ErrorCode::ContentFetchLimitExceeded,
+                claim.path(),
+                limit_message("leaves list", &limit),
+            );
+            MerkleCommitOutcome::of(ContentCheck::NotChecked)
+        }
+        // Fetching is off and nothing was supplied: the claim was not looked
+        // at.
+        ClaimOutcome::NotAttempted | ClaimOutcome::Undecided { .. } => {
+            MerkleCommitOutcome::of(ContentCheck::NotChecked)
+        }
+        ClaimOutcome::Final(never) => match never {},
+    })
 }

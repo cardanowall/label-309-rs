@@ -104,3 +104,39 @@ fn rejects_every_negative_input_with_the_pinned_error_code() {
         );
     }
 }
+
+/// White space around a pasted seed is exactly the Unicode `White_Space` set.
+/// A byte order mark, a zero-width space and the separators below U+0020 are
+/// refused like any character that does not belong to a seed, and the
+/// checksummed form tolerates no white space inside.
+#[test]
+fn white_space_around_a_seed_is_the_unicode_set_and_nothing_else() {
+    let fixture =
+        read_fixture_json(&crypto_core_fixtures().join("seed-derive/seed-white-space.json"));
+
+    let accepted = array(&fixture, "parse_vectors");
+    assert!(!accepted.is_empty(), "parse vectors must not be empty");
+    for vector in accepted {
+        let name = field(vector, "name");
+        let seed = parse_identity_seed(field(vector, "input"))
+            .unwrap_or_else(|e| panic!("vector {name}: {e}"));
+        assert_eq!(
+            hex::encode(&seed),
+            field(vector, "expected_seed_hex"),
+            "vector {name}"
+        );
+    }
+
+    let refused = array(&fixture, "negative_vectors");
+    assert!(!refused.is_empty(), "negative vectors must not be empty");
+    for vector in refused {
+        let name = field(vector, "name");
+        let error = parse_identity_seed(field(vector, "input"))
+            .expect_err(&format!("vector {name}: input must be rejected"));
+        assert_eq!(
+            error.code(),
+            field(vector, "expected_error_code"),
+            "vector {name}: error code ({error})"
+        );
+    }
+}

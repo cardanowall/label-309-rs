@@ -33,7 +33,10 @@
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-use crate::cbor::{decode_canonical_cbor, encode_canonical_cbor, CanonicalCborError, CborValue};
+use crate::cbor::{
+    decode_canonical_cbor, decode_cbor_any_encoding, encode_canonical_cbor, CanonicalCborError,
+    CborValue,
+};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -401,7 +404,7 @@ impl CoseHeader {
     ///
     /// # Errors
     ///
-    /// Returns [`CanonicalCborError`] only if the header carries a duplicate key.
+    /// Returns [`CanonicalCborError`] if the header has no canonical encoding.
     pub fn encode_protected(&self) -> Result<Vec<u8>, CanonicalCborError> {
         if self.is_empty() {
             Ok(Vec::new())
@@ -489,16 +492,37 @@ fn label309_to_sign(record_body_cbor: &[u8]) -> Vec<u8> {
 ///   field removed. The 25-byte prefix is prepended **internally** — callers
 ///   MUST NOT pre-concatenate it.
 /// - `external_aad` is forced to the empty byte string `h''`.
+/// - The payload is `to_sign`, or `BLAKE2b-224(to_sign)` when `hashed` is set:
+///   the CIP-8 hashed form, announced by `"hashed": true` in the unprotected
+///   header.
 ///
 /// `body_protected_bytes` is the COSE_Sign1 protected-header bytes verbatim
 /// (`0x40` when the protected header is empty).
+///
+/// Signing and verifying both build the structure here, so a signature made
+/// for one form of the header is checked under the same form.
 #[must_use]
 pub fn build_label309_sig_structure(
     body_protected_bytes: &[u8],
     record_body_cbor: &[u8],
+    hashed: bool,
 ) -> Vec<u8> {
     let to_sign = label309_to_sign(record_body_cbor);
-    build_sig_structure(body_protected_bytes, &[], &to_sign)
+    if hashed {
+        build_sig_structure(body_protected_bytes, &[], &blake2b224(&to_sign))
+    } else {
+        build_sig_structure(body_protected_bytes, &[], &to_sign)
+    }
+}
+
+/// Whether a COSE_Sign1 announces the hashed form: the text key `"hashed"`
+/// with the boolean `true` in its unprotected header. Anything else is the
+/// plain form.
+fn announces_hashed_form(unprotected_header: &CoseHeader) -> bool {
+    matches!(
+        unprotected_header.get_text(HASHED_MODE_HEADER_KEY),
+        Some(CborValue::Bool(true))
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +543,7 @@ pub fn build_label309_sig_structure(
 ///
 /// # Errors
 ///
-/// Returns [`CanonicalCborError`] only if a header map contains a duplicate key.
+/// Returns [`CanonicalCborError`] if a header map has no canonical encoding.
 pub fn encode_cose_sign1(
     protected_header: &CoseHeader,
     unprotected_header: &CoseHeader,
@@ -538,6 +562,27 @@ pub fn encode_cose_sign1(
         CborValue::bytes(signature.to_vec()),
     ]);
     encode_canonical_cbor(&array)
+}
+
+/// The same signature with its payload field set to `null`.
+///
+/// A CIP-30 `signData` result carries the signed bytes in the payload field; a
+/// record signature must not. Every other field is kept as the wallet encoded it:
+/// the signature covers the protected header byte for byte, so a header written
+/// again from its decoded map would no longer verify.
+///
+/// # Errors
+///
+/// Returns [`CoseDecodeError`] if `message` is not a `COSE_Sign1`.
+pub fn detach_cose_sign1(message: &[u8]) -> Result<Vec<u8>, CoseDecodeError> {
+    let decoded = decode_cose_sign1(message)?;
+    encode_canonical_cbor(&CborValue::Array(vec![
+        CborValue::Bytes(decoded.protected_bytes),
+        decoded.unprotected_header.to_cbor(),
+        CborValue::Null,
+        CborValue::Bytes(decoded.signature),
+    ]))
+    .map_err(|_| CoseDecodeError::new("cose encode failed"))
 }
 
 /// A decoded `COSE_Sign1`.
@@ -559,6 +604,9 @@ pub struct CoseSign1Decoded {
     pub signature: Vec<u8>,
 }
 
+/// Why a value is refused as a COSE header (RFC 9052 §3).
+const NOT_A_HEADER: &str = "a COSE header must be a map whose labels are integers or text strings";
+
 /// Decode an untagged `COSE_Sign1` 4-element array.
 ///
 /// Enforces the Label 309 wire constraints: a 4-element top-level array, a
@@ -566,6 +614,11 @@ pub struct CoseSign1Decoded {
 /// either a byte string or `null`, and a 64-byte signature. An empty protected
 /// header MUST be the zero-length byte string `0x40`; the 1-byte form `0x41 0xA0`
 /// (a byte string wrapping an empty map) is rejected.
+///
+/// The array itself is canonical CBOR, like everything else in a record body. The
+/// protected header inside its byte string may be encoded in any well-formed way:
+/// the signature covers those bytes exactly as published, so they are kept as they
+/// are in `protected_bytes` and only read, never written again.
 ///
 /// # Errors
 ///
@@ -584,8 +637,8 @@ pub fn decode_cose_sign1(bytes: &[u8]) -> Result<CoseSign1Decoded, CoseDecodeErr
     let CborValue::Bytes(protected_bytes) = &items[0] else {
         return Err(CoseDecodeError::new("protected_bytes must be bytes"));
     };
-    let unprotected_header = CoseHeader::from_cbor_map(&items[1])
-        .ok_or_else(|| CoseDecodeError::new("unprotected header must be map"))?;
+    let unprotected_header =
+        CoseHeader::from_cbor_map(&items[1]).ok_or_else(|| CoseDecodeError::new(NOT_A_HEADER))?;
     let payload = match &items[2] {
         CborValue::Null => None,
         CborValue::Bytes(b) => Some(b.clone()),
@@ -601,14 +654,13 @@ pub fn decode_cose_sign1(bytes: &[u8]) -> Result<CoseSign1Decoded, CoseDecodeErr
     let protected_header = if protected_bytes.is_empty() {
         CoseHeader::new()
     } else {
-        let decoded = decode_canonical_cbor(protected_bytes)
+        let decoded = decode_cbor_any_encoding(protected_bytes)
             .map_err(|_| CoseDecodeError::new("protected header decode failed"))?;
         let header = CoseHeader::from_cbor_map(&decoded)
-            .ok_or_else(|| CoseDecodeError::new("protected header must decode to map"))?;
+            .ok_or_else(|| CoseDecodeError::new(NOT_A_HEADER))?;
         // An empty protected header MUST encode as the single byte 0x40
         // (zero-length bstr), not 0x41 0xA0 (a 1-byte bstr wrapping an empty
-        // map). The strict canonical decode above already rejects non-canonical
-        // integer widths and key orders inside the protected header.
+        // map).
         if header.is_empty() {
             return Err(CoseDecodeError::new(
                 "empty protected header must encode as 0x40 (zero-length bstr), not as an empty map",
@@ -726,6 +778,10 @@ pub enum CoseSign1BuildError {
     /// permitted.
     #[error("SIGNER_AND_SEED_BOTH_PROVIDED: {0}")]
     SignerAndSeedBothProvided(String),
+    /// A header map has no canonical encoding, for instance because a text in it
+    /// starts with a byte-order mark.
+    #[error(transparent)]
+    Header(#[from] CanonicalCborError),
 }
 
 impl CoseSign1BuildError {
@@ -735,6 +791,7 @@ impl CoseSign1BuildError {
         match self {
             CoseSign1BuildError::SignerNotProvided(_) => "SIGNER_NOT_PROVIDED",
             CoseSign1BuildError::SignerAndSeedBothProvided(_) => "SIGNER_AND_SEED_BOTH_PROVIDED",
+            CoseSign1BuildError::Header(_) => "MALFORMED_CBOR",
         }
     }
 }
@@ -765,14 +822,17 @@ pub enum Label309Signer<'a> {
 /// 2. Compute `Sig_structure` over
 ///    `to_sign = utf8("cardano-poe-record-sig-v1") || record_body_cbor` — the
 ///    25-byte prefix is prepended internally; callers MUST NOT pre-concatenate.
+///    When `unprotected_header` carries `"hashed": true`, the structure holds
+///    `BLAKE2b-224(to_sign)` in place of `to_sign`, which is what a verifier
+///    checks for that header.
 /// 3. Ed25519-sign the `Sig_structure` (via seed or injected closure).
 /// 4. Emit a `COSE_Sign1` with a detached (`null`) payload.
 ///
 /// # Errors
 ///
 /// Returns [`CoseSign1BuildError::SignerNotProvided`] if a closure returns a
-/// non-64-byte value, and [`CanonicalCborError`] only if a header map carries a
-/// duplicate key. The seed/closure exclusivity is encoded in the [`Label309Signer`]
+/// non-64-byte value, and [`CoseSign1BuildError::Header`] if a header map has no
+/// canonical encoding. The seed/closure exclusivity is encoded in the [`Label309Signer`]
 /// enum, so the both-provided case is unrepresentable here.
 pub fn cose_sign1_label309_build(
     protected_header: &CoseHeader,
@@ -780,8 +840,12 @@ pub fn cose_sign1_label309_build(
     record_body_cbor: &[u8],
     signer: Label309Signer<'_>,
 ) -> Result<Vec<u8>, CoseSign1BuildError> {
-    let protected_bytes = encode_protected_bytes(protected_header)?;
-    let sig_structure = build_label309_sig_structure(&protected_bytes, record_body_cbor);
+    let protected_bytes = protected_header.encode_protected()?;
+    let sig_structure = build_label309_sig_structure(
+        &protected_bytes,
+        record_body_cbor,
+        announces_hashed_form(unprotected_header),
+    );
     let signature = match signer {
         Label309Signer::Seed(seed) => ed25519_sign(seed, &sig_structure).to_vec(),
         Label309Signer::Closure(closure) => {
@@ -795,19 +859,12 @@ pub fn cose_sign1_label309_build(
             sig
         }
     };
-    encode_cose_sign1(protected_header, unprotected_header, None, &signature)
-        .map_err(|e| CoseSign1BuildError::SignerNotProvided(e.to_string()))
-}
-
-/// Encode a protected header to its on-wire bytes (`0x40` payload when empty).
-///
-/// Returns the canonical-CBOR map bytes for a non-empty header, or an empty
-/// vector (which [`encode_cose_sign1`] / [`build_sig_structure`] carry as the
-/// zero-length `0x40` byte string) for an empty header.
-fn encode_protected_bytes(protected_header: &CoseHeader) -> Result<Vec<u8>, CoseSign1BuildError> {
-    protected_header
-        .encode_protected()
-        .map_err(|e| CoseSign1BuildError::SignerNotProvided(e.to_string()))
+    Ok(encode_cose_sign1(
+        protected_header,
+        unprotected_header,
+        None,
+        &signature,
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -839,12 +896,13 @@ pub struct Label309Prepared {
 /// removed).
 ///
 /// This is the byte-identical split of [`cose_sign1_label309_build`]: the
-/// `sig_structure` it returns equals the bytes the build path signs.
+/// `sig_structure` it returns equals the bytes the build path signs, in the
+/// hashed form when `unprotected_header` carries `"hashed": true`.
 ///
 /// # Errors
 ///
-/// Returns [`CanonicalCborError`] only if the protected header carries a
-/// duplicate key.
+/// Returns [`CanonicalCborError`] if the protected header has no canonical
+/// encoding.
 pub fn cose_sign1_label309_prepare(
     protected_header: &CoseHeader,
     unprotected_header: &CoseHeader,
@@ -852,7 +910,11 @@ pub fn cose_sign1_label309_prepare(
 ) -> Result<Label309Prepared, CanonicalCborError> {
     let protected_bytes = protected_header.encode_protected()?;
     Ok(Label309Prepared {
-        sig_structure: build_label309_sig_structure(&protected_bytes, record_body_cbor),
+        sig_structure: build_label309_sig_structure(
+            &protected_bytes,
+            record_body_cbor,
+            announces_hashed_form(unprotected_header),
+        ),
         protected_header: protected_header.clone(),
         unprotected_header: unprotected_header.clone(),
     })
@@ -867,7 +929,8 @@ pub fn cose_sign1_label309_prepare(
 /// # Errors
 ///
 /// Returns [`CoseSign1BuildError::SignerNotProvided`] if `signature` is not
-/// exactly 64 bytes, and folds a duplicate-key header failure into the same code.
+/// exactly 64 bytes, and [`CoseSign1BuildError::Header`] if a header map has no
+/// canonical encoding.
 pub fn cose_sign1_label309_assemble(
     prepared: &Label309Prepared,
     signature: &[u8],
@@ -878,13 +941,12 @@ pub fn cose_sign1_label309_assemble(
             signature.len()
         )));
     }
-    encode_cose_sign1(
+    Ok(encode_cose_sign1(
         &prepared.protected_header,
         &prepared.unprotected_header,
         None,
         signature,
-    )
-    .map_err(|e| CoseSign1BuildError::SignerNotProvided(e.to_string()))
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -954,17 +1016,11 @@ pub fn cose_sign1_label309_verify(
     // CIP-8 hashed mode: when the unprotected header carries `"hashed": true`,
     // the signed payload is BLAKE2b-224 of the full to_sign (prefix + body);
     // otherwise the signed payload is to_sign itself.
-    let hashed = matches!(
-        decoded.unprotected_header.get_text(HASHED_MODE_HEADER_KEY),
-        Some(CborValue::Bool(true))
+    let sig_structure = build_label309_sig_structure(
+        &decoded.protected_bytes,
+        detached_record_body_cbor,
+        announces_hashed_form(&decoded.unprotected_header),
     );
-    let sig_structure = if hashed {
-        let to_sign = label309_to_sign(detached_record_body_cbor);
-        let digest = blake2b224(&to_sign);
-        build_sig_structure(&decoded.protected_bytes, &[], &digest)
-    } else {
-        build_label309_sig_structure(&decoded.protected_bytes, detached_record_body_cbor)
-    };
 
     if ed25519_verify(&signer_key, &sig_structure, &decoded.signature) {
         CoseVerifyResult::Ok {
@@ -1107,7 +1163,7 @@ mod tests {
         let body = crate::hex::decode("a16161182a").unwrap();
         let prepared = cose_sign1_label309_prepare(&protected, &CoseHeader::new(), &body).unwrap();
         let protected_bytes = encode_canonical_cbor(&protected.to_cbor()).unwrap();
-        let direct = build_label309_sig_structure(&protected_bytes, &body);
+        let direct = build_label309_sig_structure(&protected_bytes, &body, false);
         assert_eq!(prepared.sig_structure, direct);
     }
 }

@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use crate::poe_standard::{ErrorCode, PathSegment, PoeRecord, Severity, ValidationIssue};
 
 pub use crate::verifier::fetch::{
-    FetchOutboundOptions, FetchOutboundResult, FetchTransport, HttpCallRecord, HttpMethod,
-    HttpPurpose,
+    FetchTransport, HttpCallRecord, HttpMethod, HttpPurpose, Limit, VerifyLimits,
 };
+use crate::verifier::input::VerifierInputError;
 
 /// The default reorg-safety confirmation-depth threshold, in blocks.
 ///
@@ -304,6 +304,9 @@ pub enum SigFailureReason {
     /// The wallet-path `address` did not bind to the resolved pubkey under the
     /// containing transaction's network.
     WalletAddressMismatch,
+    /// The entry's `cose_key` carries private key material. Whatever the
+    /// signature says, a key that was published signs for nobody.
+    SigPrivateKeyLeaked,
 }
 
 impl SigFailureReason {
@@ -316,6 +319,7 @@ impl SigFailureReason {
             SigFailureReason::SignerKeyUnresolved => ErrorCode::SignerKeyUnresolved,
             SigFailureReason::SignatureInvalid => ErrorCode::SignatureInvalid,
             SigFailureReason::WalletAddressMismatch => ErrorCode::WalletAddressMismatch,
+            SigFailureReason::SigPrivateKeyLeaked => ErrorCode::SigPrivateKeyLeaked,
         }
     }
 
@@ -488,39 +492,170 @@ impl CardanoNetwork {
             CardanoNetwork::Preprod => "cardano:preprod",
         }
     }
+
+    /// The bare name of the network, as an inclusion certificate spells it
+    /// in `anchor.network`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            CardanoNetwork::Mainnet => "mainnet",
+            CardanoNetwork::Preprod => "preprod",
+        }
+    }
 }
 
-/// The verifier input: a transaction reference plus deployment policy,
-/// gateway chains, the decryption keyring, and out-of-band bytes.
+/// The kind of explorer a chain fact came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerProvider {
+    /// A Koios-compatible endpoint.
+    Koios,
+    /// Blockfrost.
+    Blockfrost,
+}
+
+impl ExplorerProvider {
+    /// The stable wire token of the provider.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExplorerProvider::Koios => "koios",
+            ExplorerProvider::Blockfrost => "blockfrost",
+        }
+    }
+}
+
+/// Who stated the chain facts of a report: when the transaction was included
+/// and how deep it lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainFactSource {
+    /// An explorer that served the transaction. Every explorer that served
+    /// it is listed, one that was outvoted on the block included.
+    Explorer {
+        /// Which interface the explorer speaks.
+        provider: ExplorerProvider,
+        /// Its base address, as the caller spelled it.
+        url: String,
+        /// The depth this explorer stated.
+        confirmation_depth: u64,
+        /// The block time this explorer stated, in POSIX seconds.
+        block_time: u64,
+        /// The slot this explorer stated.
+        block_slot: u64,
+    },
+    /// The caller of [`verify_resolved`](crate::verifier::verify_resolved):
+    /// nothing was asked of an explorer.
+    Caller {
+        /// The depth the caller stated.
+        confirmation_depth: u64,
+        /// The block time the caller stated, in POSIX seconds.
+        block_time: u64,
+        /// The slot the caller stated, when it stated one.
+        block_slot: Option<u64>,
+    },
+}
+
+/// The claim of a record whose bytes are arriving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressClaim {
+    /// `items[index]`: its content, or its ciphertext.
+    Items,
+    /// `merkle[index]`: its leaves list.
+    Merkle,
+}
+
+impl ProgressClaim {
+    /// The stable token of the claim: the record field it lives in.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProgressClaim::Items => "items",
+            ProgressClaim::Merkle => "merkle",
+        }
+    }
+}
+
+/// How far the bytes of one claim have arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyProgress<'a> {
+    /// The record field of the claim.
+    pub claim: ProgressClaim,
+    /// The position of the claim in that field.
+    pub index: usize,
+    /// The bytes received from the source that is being read. It starts
+    /// again at every source.
+    pub received: u64,
+    /// The size the source announced, when it announced one.
+    pub total: Option<u64>,
+    /// The gateway that is being read.
+    pub gateway: &'a str,
+}
+
+/// What a callback of the caller fails with.
+pub type CallbackError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Hears how far the bytes of a claim have arrived: after each piece of a
+/// content body. Never called for an explorer, a redirect or bytes the
+/// caller supplied.
+pub type OnProgress<'a> = dyn for<'p> Fn(VerifyProgress<'p>) + 'a;
+
+/// Receives the plaintext of a sealed item: its index in `items[]` and the
+/// bytes. Called once per item, only after the item was decrypted and its
+/// plaintext matched every digest the record commits to. The run waits for
+/// it; when it fails, the run ends with that failure.
+pub type OnPlaintext<'a> = dyn Fn(usize, &[u8]) -> Result<(), CallbackError> + 'a;
+
+/// Why a run ended without a report.
+#[derive(Debug, thiserror::Error)]
+pub enum VerifyRunError {
+    /// An argument is not usable. Nothing was asked of the network.
+    #[error(transparent)]
+    Input(#[from] VerifierInputError),
+    /// The caller gave the run up. A run that was given up has no verdict.
+    #[error("the run was cancelled")]
+    Cancelled,
+    /// The `on_plaintext` callback failed. This is the caller's own failure
+    /// and says nothing about the record.
+    #[error("a callback of the caller failed: {0}")]
+    Callback(#[source] CallbackError),
+}
+
+/// The input of [`verify_tx`](crate::verifier::verify_tx): a transaction
+/// reference plus deployment policy, the explorers, gateway chains, the
+/// decryption keyring, and out-of-band bytes.
 pub struct VerifyTxInput<'a> {
-    /// Lowercase transaction hash (64 hex characters, no `0x`).
+    /// The transaction hash: 64 hexadecimal characters, no `0x`.
     pub tx_hash: String,
     /// The verifier profile. Defaults to [`DEFAULT_PROFILE`].
     pub profile: Profile,
-    /// Koios-compatible explorer URLs, tried in order.
+    /// Koios-compatible explorer addresses, asked in order. Absent means the
+    /// public Koios endpoint of [`cardano_network`](Self::cardano_network).
     pub cardano_gateway_chain: Option<Vec<String>>,
-    /// Enables the Blockfrost fallback explorer when set.
+    /// Adds the Blockfrost endpoint of the network after the Koios chain.
     pub blockfrost_project_id: Option<String>,
-    /// Arweave gateway rotation (defaults baked in when absent).
+    /// How many explorers must serve the transaction and name the same
+    /// block. Defaults to 1.
+    pub min_explorers: Option<u32>,
+    /// Arweave gateways, asked in order (defaults baked in when absent or
+    /// empty).
     pub arweave_gateway_chain: Option<Vec<String>>,
-    /// IPFS gateway rotation. No baked-in default: a deployment that supplies
-    /// none declines every `ipfs://` fetch (`URI_TARGET_FORBIDDEN`).
+    /// IPFS gateways, asked in order. No baked-in default: a deployment that
+    /// supplies none declines every `ipfs://` fetch (`URI_TARGET_FORBIDDEN`).
     pub ipfs_gateway_chain: Option<Vec<String>>,
     /// Confirmation-depth threshold. Defaults to
     /// [`CONFIRMATION_DEPTH_THRESHOLD_DEFAULT`].
     pub confirmation_depth_threshold: Option<u32>,
-    /// Service-independence deny-host patterns.
+    /// Hosts the run never contacts.
     pub deny_hosts: Option<Vec<String>>,
     /// The master content-fetch switch (default `true`). When `false`, every
-    /// outbound content fetch — item URIs, Merkle leaves-lists, and ciphertext
-    /// alike — is suppressed, so the record renders offline with every content
+    /// outbound content fetch (item URIs, Merkle leaves lists and ciphertext
+    /// alike) is suppressed, so the record renders offline with every content
     /// claim reported as not checked. Out-of-band bytes are still consumed.
     pub fetch_content: bool,
-    /// Per-URI fetch ceiling in bytes, enforced incrementally during
-    /// streaming. A fetch that reaches it is aborted and surfaced as
-    /// `CONTENT_FETCH_LIMIT_EXCEEDED` — a statement about the verifier's
-    /// policy, never about the record. `None` applies the transport default.
-    pub max_fetch_bytes: Option<u64>,
+    /// How long the run waits and how much it reads (see [`VerifyLimits`]).
+    /// A fetch that reaches `max_fetch_bytes` is aborted and surfaced as
+    /// `CONTENT_FETCH_LIMIT_EXCEEDED`: a statement about the verifier's
+    /// policy, never about the record.
+    pub limits: VerifyLimits,
     /// The decryption keyring (see [`Decryption`]).
     pub decryption: Option<Vec<Decryption>>,
     /// Out-of-band ciphertext bytes, keyed by item index. Supplied bytes are
@@ -528,13 +663,25 @@ pub struct VerifyTxInput<'a> {
     pub ciphertext_bytes: Option<BTreeMap<usize, Vec<u8>>>,
     /// Out-of-band Merkle leaves-list bytes, keyed by `merkle[i]` index.
     pub merkle_leaves: Option<BTreeMap<usize, Vec<u8>>>,
-    /// The network of the configured explorer chain (see [`CardanoNetwork`]).
+    /// The network the run verifies (see [`CardanoNetwork`]).
     pub cardano_network: CardanoNetwork,
-    /// Injectable transport (the single outbound egress point).
+    /// Asked whether the caller gave the run up: before every request,
+    /// between the pieces of a body, between the pieces of supplied bytes
+    /// while they are hashed, before each key derivation and before
+    /// `on_plaintext`. A read that blocks cannot be ended from outside: the
+    /// run ends at the next piece, or when `limits.idle_timeout_ms` is over.
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+    /// Hears how far the bytes of a claim have arrived (see [`OnProgress`]).
+    pub on_progress: Option<&'a OnProgress<'a>>,
+    /// Receives the plaintext of each sealed item that opened (see
+    /// [`OnPlaintext`]). The report never carries plaintext.
+    pub on_plaintext: Option<&'a OnPlaintext<'a>>,
+    /// The transport every request of the run goes through. Absent means the
+    /// production transport (with the `client` feature).
     pub fetch_outbound: Option<&'a dyn FetchTransport>,
 }
 
-impl<'a> VerifyTxInput<'a> {
+impl VerifyTxInput<'_> {
     /// A minimal input: a transaction hash and the default profile/gateways.
     #[must_use]
     pub fn new(tx_hash: impl Into<String>) -> Self {
@@ -543,50 +690,119 @@ impl<'a> VerifyTxInput<'a> {
             profile: DEFAULT_PROFILE,
             cardano_gateway_chain: None,
             blockfrost_project_id: None,
+            min_explorers: None,
             arweave_gateway_chain: None,
             ipfs_gateway_chain: None,
             confirmation_depth_threshold: None,
             deny_hosts: None,
             fetch_content: true,
-            max_fetch_bytes: None,
+            limits: VerifyLimits::default(),
             decryption: None,
             ciphertext_bytes: None,
             merkle_leaves: None,
             cardano_network: CardanoNetwork::Mainnet,
+            cancel: None,
+            on_progress: None,
+            on_plaintext: None,
             fetch_outbound: None,
         }
     }
-
-    /// The effective confirmation-depth threshold.
-    #[must_use]
-    pub fn threshold(&self) -> u32 {
-        self.confirmation_depth_threshold
-            .unwrap_or(CONFIRMATION_DEPTH_THRESHOLD_DEFAULT)
-    }
-
-    /// Whether the keyring holds at least one credential. Necessary but not
-    /// sufficient for the recipient-verifier reading: the run is a recipient
-    /// verifier only when credentials are held AND the profile admits sealed
-    /// decryption.
-    #[must_use]
-    pub fn has_keyring(&self) -> bool {
-        self.decryption.as_ref().is_some_and(|d| !d.is_empty())
-    }
 }
 
-/// Caller-supplied chain facts for the record-bytes entry point: the block-info
-/// tuple a server-rendered viewer holds from its index, in the pinned
-/// representations (integer POSIX seconds for `block_time`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockInfo {
-    /// Confirmation depth in blocks: explorer tip height − including-block
-    /// height + 1, so a transaction in the tip block has depth exactly 1.
-    pub confirmation_depth: u32,
+/// The input of [`verify_resolved`](crate::verifier::verify_resolved): a
+/// record body and the chain facts of its transaction, both already in the
+/// caller's hands, plus the same policy, gateways, keyring and out-of-band
+/// bytes as [`VerifyTxInput`]. No explorer is asked.
+pub struct VerifyResolvedInput<'a> {
+    /// The transaction hash: 64 hexadecimal characters, no `0x`.
+    pub tx_hash: String,
+    /// The reassembled label 309 metadata value: the record body.
+    pub metadata_cbor: Vec<u8>,
+    /// Confirmation depth in blocks: tip height minus the height of the
+    /// including block, plus 1. A transaction in the tip block has depth 1.
+    pub confirmation_depth: u64,
     /// The POSIX timestamp, in integer seconds UTC, of the slot of the block
     /// that includes the transaction.
     pub block_time: u64,
-    /// The slot number of the including block, when available.
+    /// The slot of the including block, when the caller knows it.
     pub block_slot: Option<u64>,
+    /// The whole transaction, when the caller holds it. The run then checks
+    /// that it is the transaction `tx_hash` names, that it belongs to the
+    /// network of the run, that `block_slot` lies within its validity
+    /// interval and that `metadata_cbor` is the label 309 metadata it
+    /// carries; any disagreement is `TX_INTEGRITY_MISMATCH`. Without it
+    /// nothing binds the record body to the transaction.
+    pub tx_cbor: Option<Vec<u8>>,
+    /// The verifier profile. Defaults to [`DEFAULT_PROFILE`].
+    pub profile: Profile,
+    /// Arweave gateways, asked in order (defaults baked in when absent or
+    /// empty).
+    pub arweave_gateway_chain: Option<Vec<String>>,
+    /// IPFS gateways, asked in order. No baked-in default.
+    pub ipfs_gateway_chain: Option<Vec<String>>,
+    /// Confirmation-depth threshold. Defaults to
+    /// [`CONFIRMATION_DEPTH_THRESHOLD_DEFAULT`].
+    pub confirmation_depth_threshold: Option<u32>,
+    /// Hosts the run never contacts.
+    pub deny_hosts: Option<Vec<String>>,
+    /// The master content-fetch switch (default `true`).
+    pub fetch_content: bool,
+    /// How long the run waits and how much it reads (see [`VerifyLimits`]).
+    pub limits: VerifyLimits,
+    /// The decryption keyring (see [`Decryption`]).
+    pub decryption: Option<Vec<Decryption>>,
+    /// Out-of-band ciphertext bytes, keyed by item index.
+    pub ciphertext_bytes: Option<BTreeMap<usize, Vec<u8>>>,
+    /// Out-of-band Merkle leaves-list bytes, keyed by `merkle[i]` index.
+    pub merkle_leaves: Option<BTreeMap<usize, Vec<u8>>>,
+    /// The network the run verifies (see [`CardanoNetwork`]).
+    pub cardano_network: CardanoNetwork,
+    /// Asked whether the caller gave the run up (see
+    /// [`VerifyTxInput::cancel`]).
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+    /// Hears how far the bytes of a claim have arrived (see [`OnProgress`]).
+    pub on_progress: Option<&'a OnProgress<'a>>,
+    /// Receives the plaintext of each sealed item that opened (see
+    /// [`OnPlaintext`]).
+    pub on_plaintext: Option<&'a OnPlaintext<'a>>,
+    /// The transport every request of the run goes through.
+    pub fetch_outbound: Option<&'a dyn FetchTransport>,
+}
+
+impl VerifyResolvedInput<'_> {
+    /// A minimal input: the record body and the chain facts of its
+    /// transaction, with the default profile and gateways.
+    #[must_use]
+    pub fn new(
+        tx_hash: impl Into<String>,
+        metadata_cbor: Vec<u8>,
+        confirmation_depth: u64,
+        block_time: u64,
+    ) -> Self {
+        Self {
+            tx_hash: tx_hash.into(),
+            metadata_cbor,
+            confirmation_depth,
+            block_time,
+            block_slot: None,
+            tx_cbor: None,
+            profile: DEFAULT_PROFILE,
+            arweave_gateway_chain: None,
+            ipfs_gateway_chain: None,
+            confirmation_depth_threshold: None,
+            deny_hosts: None,
+            fetch_content: true,
+            limits: VerifyLimits::default(),
+            decryption: None,
+            ciphertext_bytes: None,
+            merkle_leaves: None,
+            cardano_network: CardanoNetwork::Mainnet,
+            cancel: None,
+            on_progress: None,
+            on_plaintext: None,
+            fetch_outbound: None,
+        }
+    }
 }
 
 /// The full verifier report.
@@ -611,13 +827,16 @@ pub struct VerifyReport {
     /// The confirmation-depth threshold the resolved depth was compared
     /// against.
     pub confirmation_threshold: u32,
-    /// The explorer-asserted confirmation depth, when the transaction
-    /// resolved.
-    pub confirmation_depth: Option<u32>,
-    /// The block time in integer POSIX seconds UTC, when resolved.
+    /// The confirmation depth, when the chain facts are known: the smallest
+    /// of the explorers that agree on the block, or the caller's.
+    pub confirmation_depth: Option<u64>,
+    /// The block time in integer POSIX seconds UTC, when known.
     pub block_time: Option<u64>,
-    /// The block slot, when resolved.
+    /// The block slot, when known.
     pub block_slot: Option<u64>,
+    /// Who stated the chain facts, when they are known (see
+    /// [`ChainFactSource`]).
+    pub chain_fact_sources: Option<Vec<ChainFactSource>>,
     /// Every issue of the run — structural-validation issues plus
     /// verifier-layer codes — sorted by path with the registry-order
     /// tie-break, each carrying an explicit severity.
@@ -627,8 +846,8 @@ pub struct VerifyReport {
     pub items: Vec<ItemReportEntry>,
     /// One entry per record `merkle[]` element, positionally aligned.
     pub merkle: Vec<MerkleReportEntry>,
-    /// Every outbound network call of the run — success, failure, retry —
-    /// recorded by the single egress wrapper.
+    /// Every request of the run, in the order they were made, whether it
+    /// succeeded or not.
     pub audit_trail: Vec<HttpCallRecord>,
     /// The decoded record, when structural validation passed.
     pub record: Option<PoeRecord>,

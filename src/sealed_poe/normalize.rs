@@ -27,6 +27,8 @@
 //! floating engine or language predicate, whose tables move with their
 //! Unicode version.
 
+use zeroize::Zeroizing;
+
 use super::errors::{EciesSealedPoeError, EciesSealedPoeErrorCode};
 use crate::unicode_nfkc16::{is_white_space16, nfkc16};
 
@@ -80,16 +82,16 @@ pub fn normalize_passphrase(passphrase: &str) -> Result<String, EciesSealedPoeEr
         ));
     }
 
-    let normalized = nfkc16(passphrase).map_err(|cause| {
+    let normalized = Zeroizing::new(nfkc16(passphrase).map_err(|cause| {
         EciesSealedPoeError::new(
             EciesSealedPoeErrorCode::EncPassphraseUnnormalizable,
             cause.to_string(),
         )
-    })?;
+    })?);
 
     // Collapse every maximal White_Space run to one U+0020, then trim a single
     // leading/trailing collapsed space (every run is already a single space).
-    let mut collapsed = String::with_capacity(normalized.len());
+    let mut collapsed = Zeroizing::new(String::with_capacity(normalized.len()));
     let mut in_run = false;
     for ch in normalized.chars() {
         if is_white_space16(ch as u32) {

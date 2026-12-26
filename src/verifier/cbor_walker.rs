@@ -26,6 +26,8 @@
 //!    the label-309 value (the whole-body chunk array is the only conformant
 //!    shape) and byte-concatenate the chunks into the record body.
 
+use std::ops::Range;
+
 use crate::hash::blake2b256;
 use crate::poe_standard::ErrorCode;
 
@@ -70,126 +72,276 @@ impl CarriageError {
 
 /// A decoded CBOR head: major type, additional-info bits, the byte offset where
 /// the payload begins, and the head's unsigned argument value.
-struct CborHead {
-    mt: u8,
+pub(super) struct CborHead {
+    pub(super) mt: u8,
     ai: u8,
-    payload_start: usize,
-    value_u64: u64,
+    pub(super) payload_start: usize,
+    pub(super) value_u64: u64,
 }
 
-/// Read one CBOR head at `pos`, rejecting indefinite-length and reserved
-/// additional-info encodings (canonical CBOR forbids both).
-fn read_head(bytes: &[u8], pos: usize) -> Result<CborHead, CarriageError> {
+impl CborHead {
+    /// Whether this is the head of an indefinite-length string, array, or map.
+    /// Such a head carries no length: `value_u64` is zero.
+    fn is_indefinite(&self) -> bool {
+        self.ai == AI_INDEFINITE
+    }
+}
+
+/// The additional-info value that marks an indefinite length (or, in major type
+/// 7, the break that ends one).
+const AI_INDEFINITE: u8 = 31;
+
+/// The byte that ends an indefinite-length string, array, or map.
+const BREAK: u8 = 0xff;
+
+/// Read one CBOR head at `pos`.
+///
+/// Indefinite-length strings, arrays, and maps are accepted: the ledger allows
+/// them in a transaction, and common tooling emits them for Plutus data and long
+/// lists. The definite-length rule belongs to the label-309 value alone, and
+/// [`reassemble_label_309_value`] enforces it there.
+pub(super) fn read_head(bytes: &[u8], pos: usize) -> Result<CborHead, CarriageError> {
     let head = *bytes
         .get(pos)
         .ok_or_else(|| CarriageError::malformed("truncated input (no head byte)"))?;
     let mt = head >> 5;
     let ai = head & 0x1f;
-    let mut p = pos + 1;
-    let value_u64: u64;
-
-    if ai < 24 {
-        value_u64 = u64::from(ai);
-    } else if ai == 24 {
-        let b = *bytes
-            .get(p)
-            .ok_or_else(|| CarriageError::malformed("truncated 1-byte argument"))?;
-        value_u64 = u64::from(b);
-        p += 1;
-    } else if ai == 25 {
-        let slice = bytes
-            .get(p..p + 2)
-            .ok_or_else(|| CarriageError::malformed("truncated 2-byte argument"))?;
-        value_u64 = u64::from(u16::from_be_bytes([slice[0], slice[1]]));
-        p += 2;
-    } else if ai == 26 {
-        let slice = bytes
-            .get(p..p + 4)
-            .ok_or_else(|| CarriageError::malformed("truncated 4-byte argument"))?;
-        value_u64 = u64::from(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]));
-        p += 4;
-    } else if ai == 27 {
-        let slice = bytes
-            .get(p..p + 8)
-            .ok_or_else(|| CarriageError::malformed("truncated 8-byte argument"))?;
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(slice);
-        value_u64 = u64::from_be_bytes(arr);
-        p += 8;
-    } else if ai == 31 {
+    let argument_len = match ai {
+        0..=23 => 0,
+        24 => 1,
+        25 => 2,
+        26 => 4,
+        27 => 8,
+        AI_INDEFINITE if (2..=5).contains(&mt) => 0,
+        AI_INDEFINITE if mt == 7 => {
+            return Err(CarriageError::malformed(
+                "break outside an indefinite-length item",
+            ))
+        }
+        _ => {
+            return Err(CarriageError::malformed(format!(
+                "reserved additional info ai={ai} for major type {mt}"
+            )))
+        }
+    };
+    let argument_start = pos + 1;
+    let payload_start = argument_start + argument_len;
+    let argument = bytes.get(argument_start..payload_start).ok_or_else(|| {
+        CarriageError::malformed(format!("truncated {argument_len}-byte argument"))
+    })?;
+    let value_u64 = match ai {
+        0..=23 => u64::from(ai),
+        _ => argument
+            .iter()
+            .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)),
+    };
+    if mt == 7 && ai == 24 && value_u64 < 32 {
         return Err(CarriageError::malformed(
-            "indefinite-length encoding (ai=31) not allowed",
+            "a simple value below 32 takes the one-byte form",
         ));
-    } else {
-        return Err(CarriageError::malformed(format!(
-            "reserved additional info ai={ai}"
-        )));
     }
-
     Ok(CborHead {
         mt,
         ai,
-        payload_start: p,
+        payload_start,
         value_u64,
     })
 }
 
-/// Return the byte offset immediately past the CBOR item that begins at `pos`.
-fn skip_cbor_item(bytes: &[u8], pos: usize) -> Result<usize, CarriageError> {
-    let h = read_head(bytes, pos)?;
-    let mut p = h.payload_start;
-    match h.mt {
-        0 | 1 => Ok(p),
-        2 | 3 => {
-            let len = usize::try_from(h.value_u64)
-                .map_err(|_| CarriageError::malformed("string length out of range"))?;
-            let end = p
-                .checked_add(len)
-                .ok_or_else(|| CarriageError::malformed("string length overflow"))?;
-            if end > bytes.len() {
-                return Err(CarriageError::malformed(format!(
+/// Return the byte offset past a byte or text string whose head is `head`.
+fn skip_string(bytes: &[u8], head: &CborHead) -> Result<usize, CarriageError> {
+    if !head.is_indefinite() {
+        return usize::try_from(head.value_u64)
+            .ok()
+            .and_then(|len| head.payload_start.checked_add(len))
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| {
+                CarriageError::malformed(format!(
                     "truncated {} string payload",
-                    if h.mt == 2 { "byte" } else { "text" }
-                )));
-            }
-            Ok(end)
-        }
-        4 => {
-            for _ in 0..h.value_u64 {
-                p = skip_cbor_item(bytes, p)?;
-            }
-            Ok(p)
-        }
-        5 => {
-            for _ in 0..h.value_u64 {
-                p = skip_cbor_item(bytes, p)?; // key
-                p = skip_cbor_item(bytes, p)?; // value
-            }
-            Ok(p)
-        }
-        6 => skip_cbor_item(bytes, p),
-        7 => {
-            if h.ai < 24 {
-                return Ok(p);
-            }
-            if h.ai == 24 {
-                if p + 1 > bytes.len() {
-                    return Err(CarriageError::malformed("truncated simple value"));
-                }
-                return Ok(p + 1);
-            }
-            if h.ai == 25 || h.ai == 26 || h.ai == 27 {
-                return Ok(p);
-            }
-            Err(CarriageError::malformed(format!(
-                "unsupported major-7 ai={}",
-                h.ai
-            )))
-        }
-        other => Err(CarriageError::malformed(format!(
-            "unknown major type {other}"
-        ))),
+                    if head.mt == 2 { "byte" } else { "text" }
+                ))
+            });
     }
+    let mut pos = head.payload_start;
+    while bytes.get(pos) != Some(&BREAK) {
+        let chunk = read_head(bytes, pos)?;
+        if chunk.mt != head.mt || chunk.is_indefinite() {
+            return Err(CarriageError::malformed(
+                "an indefinite-length string holds something other than definite-length \
+                 strings of its own type",
+            ));
+        }
+        pos = skip_string(bytes, &chunk)?;
+    }
+    Ok(pos + 1)
+}
+
+/// The number of items a definite-length array or map holds, a map entry counting
+/// as two. Every item takes at least one byte, so a count the input cannot hold is
+/// refused before anything loops over it.
+fn definite_item_count(bytes: &[u8], head: &CborHead) -> Result<usize, CarriageError> {
+    let items_per_entry = if head.mt == 5 { 2 } else { 1 };
+    usize::try_from(head.value_u64)
+        .ok()
+        .and_then(|entries| entries.checked_mul(items_per_entry))
+        .filter(|items| *items <= bytes.len() - head.payload_start)
+        .ok_or_else(|| CarriageError::malformed("truncated array or map"))
+}
+
+/// An array or map [`skip_cbor_item`] has entered and not yet left.
+enum OpenContainer {
+    /// A definite-length container still owed this many items (never zero).
+    Definite { owed: usize },
+    /// An indefinite-length container that has yielded `seen` items so far.
+    Indefinite { is_map: bool, seen: usize },
+}
+
+/// Return the byte offset immediately past the CBOR item that begins at `pos`.
+///
+/// The open containers live on the heap, never on the call stack: the bytes come
+/// from a provider and are not hash-bound yet, and a transaction may legitimately
+/// carry Plutus data nested far deeper than a recursive walk could survive.
+fn skip_cbor_item(bytes: &[u8], pos: usize) -> Result<usize, CarriageError> {
+    let mut open: Vec<OpenContainer> = Vec::new();
+    let mut pos = pos;
+    loop {
+        // Step over one head. `continue` means the item it starts is not over yet.
+        match open.last() {
+            Some(OpenContainer::Indefinite { is_map, seen }) if bytes.get(pos) == Some(&BREAK) => {
+                if *is_map && seen % 2 != 0 {
+                    return Err(CarriageError::malformed("map key without a value"));
+                }
+                open.pop();
+                pos += 1;
+            }
+            _ => {
+                let mut head = read_head(bytes, pos)?;
+                // A tag is a prefix of the item it tags.
+                while head.mt == 6 {
+                    head = read_head(bytes, head.payload_start)?;
+                }
+                match head.mt {
+                    2 | 3 => pos = skip_string(bytes, &head)?,
+                    4 | 5 => {
+                        pos = head.payload_start;
+                        if head.is_indefinite() {
+                            open.push(OpenContainer::Indefinite {
+                                is_map: head.mt == 5,
+                                seen: 0,
+                            });
+                            continue;
+                        }
+                        let owed = definite_item_count(bytes, &head)?;
+                        if owed > 0 {
+                            open.push(OpenContainer::Definite { owed });
+                            continue;
+                        }
+                    }
+                    // Integers, simple values, and floats are their head alone.
+                    _ => pos = head.payload_start,
+                }
+            }
+        }
+        // An item ended at `pos`. Credit it to its container, which may complete
+        // that container and so on outwards.
+        loop {
+            match open.last_mut() {
+                None => return Ok(pos),
+                Some(OpenContainer::Indefinite { seen, .. }) => {
+                    *seen += 1;
+                    break;
+                }
+                Some(OpenContainer::Definite { owed }) => {
+                    *owed -= 1;
+                    if *owed > 0 {
+                        break;
+                    }
+                    open.pop();
+                }
+            }
+        }
+    }
+}
+
+/// The byte span of every item directly inside the array or map whose head is
+/// `head`; a map yields its keys and values alternately. Both length forms are
+/// accepted.
+pub(super) fn item_spans(
+    bytes: &[u8],
+    head: &CborHead,
+) -> Result<Vec<Range<usize>>, CarriageError> {
+    item_spans_at_most(bytes, head, usize::MAX)
+}
+
+/// [`item_spans`] for a container that may hold no more than `at_most` items; one
+/// that holds more is refused without collecting the rest.
+fn item_spans_at_most(
+    bytes: &[u8],
+    head: &CborHead,
+    at_most: usize,
+) -> Result<Vec<Range<usize>>, CarriageError> {
+    let count = if head.is_indefinite() {
+        None
+    } else {
+        Some(definite_item_count(bytes, head)?)
+    };
+    let mut spans = Vec::new();
+    let mut pos = head.payload_start;
+    while match count {
+        Some(count) => spans.len() < count,
+        None => bytes.get(pos) != Some(&BREAK),
+    } {
+        if spans.len() == at_most {
+            return Err(CarriageError::malformed(format!(
+                "the container holds more than {at_most} items"
+            )));
+        }
+        let end = skip_cbor_item(bytes, pos)?;
+        spans.push(pos..end);
+        pos = end;
+    }
+    if head.mt == 5 && spans.len() % 2 != 0 {
+        return Err(CarriageError::malformed("map key without a value"));
+    }
+    Ok(spans)
+}
+
+/// Require `bytes` to be exactly one CBOR item, with nothing after it.
+pub(super) fn ensure_single_item(bytes: &[u8]) -> Result<(), CarriageError> {
+    if skip_cbor_item(bytes, 0)? != bytes.len() {
+        return Err(CarriageError::malformed(
+            "trailing bytes after the CBOR item",
+        ));
+    }
+    Ok(())
+}
+
+/// One entry of a map: the key's head, and the span of the value under it.
+pub(super) struct MapEntry {
+    pub(super) key: CborHead,
+    pub(super) value: Range<usize>,
+}
+
+impl MapEntry {
+    /// Whether the key is the unsigned integer `n`.
+    pub(super) fn has_key(&self, n: u64) -> bool {
+        self.key.mt == 0 && self.key.value_u64 == n
+    }
+}
+
+/// The entries of the map whose head is `head`, in the order they are encoded.
+pub(super) fn map_entries(bytes: &[u8], head: &CborHead) -> Result<Vec<MapEntry>, CarriageError> {
+    item_spans(bytes, head)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[key, value]| {
+            Ok(MapEntry {
+                key: read_head(bytes, key.start)?,
+                value: value.clone(),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -221,8 +373,9 @@ pub struct TxSlices {
 /// # Errors
 ///
 /// Returns a `MALFORMED_CBOR` [`CarriageError`] when the bytes do not walk as
-/// such an array (wrong shape, truncation, indefinite-length items).
+/// such an array (wrong shape, truncation).
 pub fn slice_tx(tx_cbor: &[u8]) -> Result<TxSlices, CarriageError> {
+    ensure_single_item(tx_cbor)?;
     let tx_head = read_head(tx_cbor, 0)?;
     if tx_head.mt != 4 {
         return Err(CarriageError::malformed(format!(
@@ -230,39 +383,26 @@ pub fn slice_tx(tx_cbor: &[u8]) -> Result<TxSlices, CarriageError> {
             tx_head.mt
         )));
     }
-    if tx_head.value_u64 != 3 && tx_head.value_u64 != 4 {
-        return Err(CarriageError::malformed(format!(
-            "tx CBOR array has {} elements; expected 3 ([body, witness_set, auxiliary_data]) or 4 ([body, witness_set, is_valid, auxiliary_data])",
-            tx_head.value_u64
-        )));
-    }
-
-    let body_start = tx_head.payload_start;
-    let body_end = skip_cbor_item(tx_cbor, body_start)?;
-    let witness_set_start = body_end;
-    let witness_set_end = skip_cbor_item(tx_cbor, witness_set_start)?;
-    let aux_start = if tx_head.value_u64 == 4 {
-        skip_cbor_item(tx_cbor, witness_set_end)? // skip is_valid
-    } else {
-        witness_set_end
+    let items = item_spans_at_most(tx_cbor, &tx_head, 4)?;
+    let (body, witness_set, aux) = match items.as_slice() {
+        [body, witness_set, aux] | [body, witness_set, _, aux] => (body, witness_set, aux),
+        _ => {
+            return Err(CarriageError::malformed(format!(
+                "tx CBOR array has {} elements; expected 3 ([body, witness_set, auxiliary_data]) \
+                 or 4 ([body, witness_set, is_valid, auxiliary_data])",
+                items.len()
+            )))
+        }
     };
-
-    if aux_start >= tx_cbor.len() {
-        return Err(CarriageError::malformed(
-            "truncated tx (auxiliary_data missing)",
-        ));
-    }
-    let aux_first_byte = tx_cbor[aux_start];
-    let aux_data = if aux_first_byte == 0xf6 || aux_first_byte == 0xf7 {
-        None
-    } else {
-        let aux_end = skip_cbor_item(tx_cbor, aux_start)?;
-        Some(tx_cbor[aux_start..aux_end].to_vec())
+    // `null` and `undefined` both mean the transaction carries no auxiliary data.
+    let aux_data = match &tx_cbor[aux.clone()] {
+        [0xf6 | 0xf7] => None,
+        aux_bytes => Some(aux_bytes.to_vec()),
     };
 
     Ok(TxSlices {
-        tx_body: tx_cbor[body_start..body_end].to_vec(),
-        witness_set: tx_cbor[witness_set_start..witness_set_end].to_vec(),
+        tx_body: tx_cbor[body.clone()].to_vec(),
+        witness_set: tx_cbor[witness_set.clone()].to_vec(),
         aux_data,
     })
 }
@@ -290,21 +430,18 @@ pub fn extract_auxiliary_data_hash(tx_body: &[u8]) -> Result<Option<Vec<u8>>, Ca
             body_head.mt
         )));
     }
-    let mut pos = body_head.payload_start;
-    for _ in 0..body_head.value_u64 {
-        let key_head = read_head(tx_body, pos)?;
-        let value_start = skip_cbor_item(tx_body, pos)?;
-        let value_end = skip_cbor_item(tx_body, value_start)?;
-        if key_head.mt == 0 && key_head.value_u64 == 7 {
-            let value_head = read_head(tx_body, value_start)?;
-            if value_head.mt != 2 {
+    for entry in map_entries(tx_body, &body_head)? {
+        if entry.has_key(7) {
+            let value_head = read_head(tx_body, entry.value.start)?;
+            if value_head.mt != 2 || value_head.is_indefinite() {
                 return Err(CarriageError::malformed(
-                    "auxiliary_data_hash (body key 7) is not a byte string",
+                    "auxiliary_data_hash (body key 7) is not a definite-length byte string",
                 ));
             }
-            return Ok(Some(tx_body[value_head.payload_start..value_end].to_vec()));
+            return Ok(Some(
+                tx_body[value_head.payload_start..entry.value.end].to_vec(),
+            ));
         }
-        pos = value_end;
     }
     Ok(None)
 }
@@ -384,6 +521,52 @@ pub fn bind_transaction(
     }
 }
 
+/// Raw transaction bytes, sliced and judged against a transaction hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundTransaction {
+    /// The bytes are the transaction the hash names.
+    Bound(TxSlices),
+    /// The bytes are not a transaction.
+    Unreadable(String),
+    /// The bytes are a transaction, and not the one the hash names.
+    Mismatch(String),
+}
+
+/// Slice raw transaction bytes and bind them to the requested hash (64
+/// hexadecimal characters). Nothing may be read out of a transaction before
+/// this holds.
+///
+/// After the binding holds, every byte of the transaction body and of its
+/// auxiliary data, the record included, is committed to the requested
+/// transaction hash: nobody can substitute, amend or truncate the record
+/// without a second preimage of blake2b-256. Two things stay the word of
+/// whoever served the bytes. The witness set is not committed to: a witness
+/// that verifies is genuine, and one that was left out is not missed. And the
+/// chain facts (inclusion, height, depth, slot, time) are not in the
+/// transaction at all.
+#[must_use]
+pub fn bind_transaction_bytes(tx_hash: &str, tx_cbor: &[u8]) -> BoundTransaction {
+    let slices = match slice_tx(tx_cbor) {
+        Ok(slices) => slices,
+        Err(error) => {
+            return BoundTransaction::Unreadable(format!(
+                "the bytes are not a transaction ({})",
+                error.message
+            ))
+        }
+    };
+    let Ok(requested) = crate::hex::decode(&tx_hash.to_ascii_lowercase()) else {
+        return BoundTransaction::Mismatch(format!(
+            "the requested transaction hash {} is not hexadecimal text",
+            crate::poe_standard::quote_for_message(tx_hash)
+        ));
+    };
+    match bind_transaction(&requested, &slices.tx_body, slices.aux_data.as_deref()) {
+        Ok(()) => BoundTransaction::Bound(slices),
+        Err(error) => BoundTransaction::Mismatch(error.message),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Auxiliary-data envelope forms
 // ---------------------------------------------------------------------------
@@ -419,23 +602,18 @@ pub struct UnwrappedAux {
 /// Returns a `MALFORMED_CBOR` [`CarriageError`] for a non-conformant top-level
 /// shape, a foreign tag, a malformed metadata map, or trailing bytes.
 pub fn unwrap_auxiliary_data(aux: &[u8]) -> Result<UnwrappedAux, CarriageError> {
+    ensure_single_item(aux)?;
     let head = read_head(aux, 0)?;
-    let end = skip_cbor_item(aux, 0)?;
-    if end != aux.len() {
-        return Err(CarriageError::malformed(
-            "trailing bytes after the auxiliary-data value",
-        ));
-    }
 
     let metadata_map_pos: Option<usize> = match head.mt {
         // Untagged map: the metadata map itself. Never key-sniffed.
         5 => Some(0),
         // Untagged array: the two-element [metadata, scripts] form.
         4 => {
-            if head.value_u64 != 2 {
+            let elements = item_spans_at_most(aux, &head, 2)?.len();
+            if elements != 2 {
                 return Err(CarriageError::malformed(format!(
-                    "auxiliary-data array has {} elements; the metadata-with-scripts form has exactly 2",
-                    head.value_u64
+                    "auxiliary-data array has {elements} elements; the metadata-with-scripts form has exactly 2"
                 )));
             }
             Some(head.payload_start)
@@ -455,16 +633,11 @@ pub fn unwrap_auxiliary_data(aux: &[u8]) -> Result<UnwrappedAux, CarriageError> 
                     "tag-259 auxiliary data does not wrap a map",
                 ));
             }
-            let mut pos = inner_head.payload_start;
             let mut found: Option<usize> = None;
-            for _ in 0..inner_head.value_u64 {
-                let key_head = read_head(aux, pos)?;
-                let value_start = skip_cbor_item(aux, pos)?;
-                let value_end = skip_cbor_item(aux, value_start)?;
-                if key_head.mt == 0 && key_head.value_u64 == 0 {
-                    found = Some(value_start);
+            for entry in map_entries(aux, &inner_head)? {
+                if entry.has_key(0) {
+                    found = Some(entry.value.start);
                 }
-                pos = value_end;
             }
             found
         }
@@ -493,25 +666,19 @@ pub fn unwrap_auxiliary_data(aux: &[u8]) -> Result<UnwrappedAux, CarriageError> 
 
     let mut labels: Vec<u64> = Vec::new();
     let mut label_309_value: Option<Vec<u8>> = None;
-    let mut pos = meta_head.payload_start;
-    for _ in 0..meta_head.value_u64 {
-        let key_head = read_head(aux, pos)?;
+    for entry in map_entries(aux, &meta_head)? {
         // Transaction-metadata labels are unsigned integers; any other key
         // type (including a negative integer) is not a metadata map.
-        if key_head.mt != 0 {
+        if entry.key.mt != 0 {
             return Err(CarriageError::malformed(format!(
                 "metadata map key has major type {}; metadata labels are unsigned integers",
-                key_head.mt
+                entry.key.mt
             )));
         }
-        let key = key_head.value_u64;
-        labels.push(key);
-        let value_start = skip_cbor_item(aux, pos)?;
-        let value_end = skip_cbor_item(aux, value_start)?;
-        if key == POE_LABEL {
-            label_309_value = Some(aux[value_start..value_end].to_vec());
+        labels.push(entry.key.value_u64);
+        if entry.has_key(POE_LABEL) {
+            label_309_value = Some(aux[entry.value].to_vec());
         }
-        pos = value_end;
     }
     labels.sort_unstable();
 
@@ -536,8 +703,12 @@ pub fn unwrap_auxiliary_data(aux: &[u8]) -> Result<UnwrappedAux, CarriageError> 
 ///   canonical decode of the empty body, not from this layer;
 /// - an element longer than 64 bytes is `CHUNK_TOO_LARGE`;
 /// - every other shape — a non-array value (bare map, bare byte string, …), a
-///   non-byte-string element, an indefinite-length array or element — is
-///   `MALFORMED_CBOR`.
+///   non-byte-string element, an indefinite-length array or element, bytes that
+///   are not one well-formed CBOR item — is `MALFORMED_CBOR`.
+///
+/// Elements are judged in order, so the first offending one decides the code. How
+/// a length is written is not judged: the canonical profile, shortest form
+/// included, binds the record body, not this wrapper.
 ///
 /// The input is the raw CBOR bytes of the label-309 value exactly as carried
 /// in the transaction's auxiliary data. The chunk-array form is required
@@ -548,6 +719,7 @@ pub fn unwrap_auxiliary_data(aux: &[u8]) -> Result<UnwrappedAux, CarriageError> 
 /// Returns a [`CarriageError`] carrying `CHUNK_TOO_LARGE` for an oversized
 /// element and `MALFORMED_CBOR` for every other non-conformant shape.
 pub fn reassemble_label_309_value(value: &[u8]) -> Result<Vec<u8>, CarriageError> {
+    ensure_single_item(value)?;
     let head = read_head(value, 0)?;
     if head.mt != 4 {
         return Err(CarriageError::malformed(format!(
@@ -556,37 +728,35 @@ pub fn reassemble_label_309_value(value: &[u8]) -> Result<Vec<u8>, CarriageError
             head.mt
         )));
     }
+    if head.is_indefinite() {
+        return Err(CarriageError::malformed(
+            "the label-309 chunk array has an indefinite length",
+        ));
+    }
 
     let mut body: Vec<u8> = Vec::new();
-    let mut pos = head.payload_start;
-    for i in 0..head.value_u64 {
-        let chunk_head = read_head(value, pos)?;
+    for (i, span) in item_spans(value, &head)?.into_iter().enumerate() {
+        let chunk_head = read_head(value, span.start)?;
         if chunk_head.mt != 2 {
             return Err(CarriageError::malformed(format!(
                 "chunk array element {i} has major type {}; expected a byte string",
                 chunk_head.mt
             )));
         }
-        let len = usize::try_from(chunk_head.value_u64)
-            .map_err(|_| CarriageError::malformed("chunk length out of range"))?;
-        if len > TRANSPORT_CHUNK_MAX_BYTES {
-            return Err(CarriageError::chunk_too_large(format!(
-                "chunk array element {i} is {len} bytes; the ledger caps metadata byte strings \
-                 at {TRANSPORT_CHUNK_MAX_BYTES}"
+        if chunk_head.is_indefinite() {
+            return Err(CarriageError::malformed(format!(
+                "chunk array element {i} has an indefinite length"
             )));
         }
-        let start = chunk_head.payload_start;
-        let end = start
-            .checked_add(len)
-            .filter(|e| *e <= value.len())
-            .ok_or_else(|| CarriageError::malformed("truncated chunk payload"))?;
-        body.extend_from_slice(&value[start..end]);
-        pos = end;
-    }
-    if pos != value.len() {
-        return Err(CarriageError::malformed(
-            "trailing bytes after the chunk array",
-        ));
+        let chunk = &value[chunk_head.payload_start..span.end];
+        if chunk.len() > TRANSPORT_CHUNK_MAX_BYTES {
+            return Err(CarriageError::chunk_too_large(format!(
+                "chunk array element {i} is {} bytes; the ledger caps metadata byte strings \
+                 at {TRANSPORT_CHUNK_MAX_BYTES}",
+                chunk.len()
+            )));
+        }
+        body.extend_from_slice(chunk);
     }
     Ok(body)
 }

@@ -14,20 +14,22 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use cardanowall::client::testing::{passphrase_seal_prepare_with_rng, seal_prepare_with_rng};
 use cardanowall::client::{
     encode_passphrase_sealed_record, parse_http_error, passphrase_seal_prepare,
-    passphrase_seal_prepare_with_rng, passphrase_sealed_record, seal_prepare_with_rng,
-    AccountBalance, ClientError, ClientResponse, ClientTransport, HttpErrorKind,
-    InvalidClientConfigError, Label309Client, Label309ClientConfig, Label309HttpError, MerkleLeaf,
-    ParseHttpErrorArgs, PassphraseSealPrepareInput, PreparedPassphraseSeal, PreparedSeal,
-    PublishBatchEntry, PublishBatchInput, PublishBatchResultEntry, PublishContentInput,
-    PublishInput, PublishMerkleInput, PublishPrehashedInput, PublishSealedInput, QuoteInput,
-    QuotePreparedPassphraseSealInput, RecordSignature, RecordsListInput, RequestBody,
-    ResponseHeaders, ResumableSource, ResumableUploadError, ResumableUploadInput, SealPrepareError,
-    SealPrepareInput, SealPrepareItem, SealedKemChoice, Signer, SignerError,
-    SubmitPassphraseSealedInput, SubmitSealedInput, SupportedHashAlg, UploadReceipt, UploadsInput,
+    passphrase_sealed_record, AccountBalance, ClientError, ClientResponse, ClientTransport, Clock,
+    HttpErrorKind, InvalidClientConfigError, Label309Client, Label309ClientConfig,
+    Label309HttpError, MerkleLeaf, ParseHttpErrorArgs, PassphraseSealPrepareInput,
+    PreparedPassphraseSeal, PreparedSeal, PublishBatchEntry, PublishBatchInput,
+    PublishBatchResultEntry, PublishContentInput, PublishInput, PublishMerkleInput,
+    PublishPrehashedInput, PublishSealedInput, QuoteInput, QuotePreparedPassphraseSealInput,
+    RecordsListInput, RequestBody, ResponseHeaders, ResumableSource, ResumableUploadError,
+    ResumableUploadErrorKind, ResumableUploadInput, SealPrepareError, SealPrepareInput,
+    SealPrepareItem, SealedKemChoice, Signer, SignerError, SubmitPassphraseSealedInput,
+    SubmitSealedInput, SupportedHashAlg, UploadEntry, UploadReceipt, UploadsInput,
 };
 use cardanowall::verifier::fetch::{HttpMethod, OutboundError};
 
@@ -42,6 +44,8 @@ struct Captured {
     method: HttpMethod,
     headers: Vec<(String, String)>,
     body: RequestBodySnapshot,
+    /// The time limit the client set for this request.
+    timeout: Duration,
 }
 
 /// A snapshot of one multipart field for assertions.
@@ -63,22 +67,22 @@ enum RequestBodySnapshot {
 }
 
 impl RequestBodySnapshot {
-    fn from(body: &RequestBody) -> Self {
-        match body {
+    fn from(body: &RequestBody<'_>) -> Self {
+        match *body {
             RequestBody::None => RequestBodySnapshot::None,
-            RequestBody::Json(s) => RequestBodySnapshot::Json(s.clone()),
+            RequestBody::Json(text) => RequestBodySnapshot::Json(text.to_string()),
             RequestBody::Multipart(fields) => RequestBodySnapshot::Multipart(
                 fields
                     .iter()
                     .map(|f| MultipartFieldSnapshot {
-                        name: f.name.clone(),
-                        filename: f.filename.clone(),
-                        content_type: f.content_type.clone(),
-                        value: f.value.clone(),
+                        name: f.name.to_string(),
+                        filename: f.filename.map(str::to_string),
+                        content_type: f.content_type.map(str::to_string),
+                        value: f.value.to_vec(),
                     })
                     .collect(),
             ),
-            RequestBody::Bytes(bytes) => RequestBodySnapshot::Bytes(bytes.clone()),
+            RequestBody::Bytes(bytes) => RequestBodySnapshot::Bytes(bytes.to_vec()),
         }
     }
 
@@ -97,9 +101,29 @@ impl RequestBodySnapshot {
     }
 }
 
-/// A stubbed response the mock returns for the next request.
+/// What the mock does with the next request: answer it, or fail the way a
+/// transport does when no answer arrives.
+#[derive(Clone)]
+enum Outcome {
+    Answer,
+    /// The connection failed before an answer arrived.
+    NetworkError,
+    /// The request's time limit was reached.
+    TimedOut,
+    /// Store the one file of a single-shot upload at this URI and say so,
+    /// naming the digest and size of the bytes that arrived, as a gateway
+    /// does, and what storing them was charged when the answer is to name
+    /// that.
+    StoredUpload {
+        uri: String,
+        charged_usd_micros: Option<u64>,
+    },
+}
+
+/// A stubbed outcome the mock returns for the next request.
 #[derive(Clone)]
 struct StubResponse {
+    outcome: Outcome,
     status: u16,
     body: Vec<u8>,
     headers: ResponseHeaders,
@@ -107,10 +131,50 @@ struct StubResponse {
 
 impl StubResponse {
     fn json(status: u16, value: serde_json::Value) -> Self {
+        Self::raw(status, serde_json::to_vec(&value).unwrap())
+    }
+
+    /// An answer whose body is these exact bytes, valid JSON or not.
+    fn raw(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self {
+            outcome: Outcome::Answer,
             status,
-            body: serde_json::to_vec(&value).unwrap(),
+            body: body.into(),
             headers: ResponseHeaders::default(),
+        }
+    }
+
+    /// No answer: the connection failed.
+    fn network_error() -> Self {
+        Self {
+            outcome: Outcome::NetworkError,
+            ..Self::raw(0, Vec::new())
+        }
+    }
+
+    /// No answer: the request ran into its time limit.
+    fn timed_out() -> Self {
+        Self {
+            outcome: Outcome::TimedOut,
+            ..Self::raw(0, Vec::new())
+        }
+    }
+
+    /// A single-shot upload stored at `uri`: the answer names the digest and
+    /// size of whatever file the request carried.
+    fn stored_upload(uri: &str) -> Self {
+        Self::stored_upload_charged(uri, None)
+    }
+
+    /// A single-shot upload stored at `uri` whose answer names this charge,
+    /// or none.
+    fn stored_upload_charged(uri: &str, charged_usd_micros: Option<u64>) -> Self {
+        Self {
+            outcome: Outcome::StoredUpload {
+                uri: uri.to_string(),
+                charged_usd_micros,
+            },
+            ..Self::raw(200, Vec::new())
         }
     }
 
@@ -125,10 +189,14 @@ impl StubResponse {
     }
 }
 
-/// A capturing transport: records every request and replays queued responses.
+/// A scripted gateway: records every request and replays the queued outcomes
+/// in order, repeating the last one. It also keeps the log of the waits the
+/// client took, because the client's clock is wired to it: no test waits for
+/// real, and the pauses between retries can be asserted.
 struct MockTransport {
     captured: Mutex<Vec<Captured>>,
     responses: Mutex<Vec<StubResponse>>,
+    waits: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl MockTransport {
@@ -136,6 +204,7 @@ impl MockTransport {
         Self {
             captured: Mutex::new(Vec::new()),
             responses: Mutex::new(responses),
+            waits: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -154,6 +223,30 @@ impl MockTransport {
     fn call_count(&self) -> usize {
         self.captured.lock().unwrap().len()
     }
+
+    /// Every request so far as `"METHOD path"`, the path relative to
+    /// `base_url`.
+    fn calls(&self, base_url: &str) -> Vec<String> {
+        self.captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let path = c.url.strip_prefix(base_url).unwrap_or(&c.url);
+                format!("{} {path}", c.method.as_str())
+            })
+            .collect()
+    }
+
+    /// The waits the client took, in milliseconds, in order.
+    fn waits_ms(&self) -> Vec<u128> {
+        self.waits
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Duration::as_millis)
+            .collect()
+    }
 }
 
 impl ClientTransport for MockTransport {
@@ -162,13 +255,15 @@ impl ClientTransport for MockTransport {
         url: &str,
         method: HttpMethod,
         headers: &[(String, String)],
-        body: &RequestBody,
+        body: &RequestBody<'_>,
+        timeout: Duration,
     ) -> Result<ClientResponse, OutboundError> {
         self.captured.lock().unwrap().push(Captured {
             url: url.to_string(),
             method,
             headers: headers.to_vec(),
             body: RequestBodySnapshot::from(body),
+            timeout,
         });
         let mut responses = self.responses.lock().unwrap();
         let stub = if responses.len() == 1 {
@@ -176,11 +271,58 @@ impl ClientTransport for MockTransport {
         } else {
             responses.remove(0)
         };
-        Ok(ClientResponse {
-            status: stub.status,
-            body: stub.body,
-            headers: stub.headers,
-        })
+        match stub.outcome {
+            Outcome::Answer => Ok(ClientResponse {
+                status: stub.status,
+                body: stub.body,
+                headers: stub.headers,
+            }),
+            Outcome::StoredUpload {
+                uri,
+                charged_usd_micros,
+            } => {
+                let RequestBody::Multipart(fields) = body else {
+                    panic!("a single-shot upload is a multipart request");
+                };
+                let file = fields
+                    .iter()
+                    .find(|field| field.name == "file_0")
+                    .expect("a single-shot upload carries file_0")
+                    .value;
+                let mut entry = serde_json::json!({
+                    "idx": 0,
+                    "ok": true,
+                    "uri": uri,
+                    "sha256": cardanowall::hex::encode(&cardanowall::hash::sha256(file)),
+                    "bytes": file.len(),
+                });
+                if let Some(charged) = charged_usd_micros {
+                    entry["charged_usd_micros"] = charged.into();
+                }
+                Ok(ClientResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({ "uploads": [entry] })).unwrap(),
+                    headers: stub.headers,
+                })
+            }
+            Outcome::NetworkError => Err(OutboundError::Transport {
+                url: url.to_string(),
+                message: "connection reset".to_string(),
+            }),
+            Outcome::TimedOut => Err(OutboundError::Timeout {
+                url: url.to_string(),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            }),
+        }
+    }
+}
+
+/// A clock that returns at once and logs how long it was asked to wait.
+struct RecordingClock(Arc<Mutex<Vec<Duration>>>);
+
+impl Clock for RecordingClock {
+    fn sleep(&self, duration: Duration) {
+        self.0.lock().unwrap().push(duration);
     }
 }
 
@@ -204,31 +346,27 @@ fn header(captured: &Captured, name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-/// Build a client over a mock transport with an explicit base URL.
+fn client_config(base_url: &str, api_key: Option<&str>) -> Label309ClientConfig {
+    Label309ClientConfig {
+        api_key: api_key.map(str::to_string),
+        base_url: Some(base_url.to_string()),
+        ..Label309ClientConfig::default()
+    }
+}
+
+/// Build a client over a mock transport with an explicit base URL. The mock is
+/// shared with the caller, which inspects the captured requests afterwards.
 fn client_with(
     base_url: &str,
     api_key: Option<&str>,
-    transport: Box<MockTransport>,
-) -> (Label309Client, *const MockTransport) {
-    let ptr: *const MockTransport = transport.as_ref();
-    let client = Label309Client::with_transport(
-        Label309ClientConfig {
-            api_key: api_key.map(str::to_string),
-            base_url: Some(base_url.to_string()),
-        },
-        transport,
-    )
-    .unwrap();
-    (client, ptr)
-}
-
-/// Re-borrow the mock through the raw pointer captured at construction.
-///
-/// The client owns the boxed transport; the pointer lets the test inspect the
-/// captured requests after the call without re-architecting ownership. Sound
-/// because the box outlives every borrow here and is never moved.
-fn mock<'a>(ptr: *const MockTransport) -> &'a MockTransport {
-    unsafe { &*ptr }
+    transport: MockTransport,
+) -> (Label309Client, Arc<MockTransport>) {
+    let mock = Arc::new(transport);
+    let client =
+        Label309Client::with_transport(client_config(base_url, api_key), Box::new(mock.clone()))
+            .unwrap()
+            .with_clock(Box::new(RecordingClock(mock.waits.clone())));
+    (client, mock)
 }
 
 fn problem_body(overrides: serde_json::Value) -> serde_json::Value {
@@ -291,6 +429,10 @@ include!("client_parts/request_parity.rs");
 include!("client_parts/error_mapping.rs");
 include!("client_parts/namespaces.rs");
 include!("client_parts/sealed_two_phase.rs");
+include!("client_parts/sealed_retry.rs");
 include!("client_parts/off_host_sign.rs");
 include!("client_parts/resumable.rs");
 include!("client_parts/events.rs");
+include!("client_parts/responses.rs");
+include!("client_parts/header_values.rs");
+include!("client_parts/loopback_proxy.rs");

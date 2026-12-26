@@ -1,711 +1,558 @@
-//! Content acquisition with attribution — the shared engine behind the three
-//! fetching consumers (plain-item digests, Merkle leaves-lists, sealed
-//! ciphertext).
+//! Obtaining the bytes of a claim: the one walk behind item content, Merkle
+//! leaves lists and sealed ciphertext.
 //!
-//! Multiple URIs are alternative sources for the same bytes, processed
-//! first-success-for-availability: sources are walked in order (caller-supplied
-//! out-of-band bytes first, then each URI against its scheme's gateway chain)
-//! and the consumer stops at the first source satisfying its claim. Every
-//! walked blob knows its ATTRIBUTION — whether the bytes are bound to the URI's
-//! content address (or were supplied out-of-band) — which decides whether a
-//! mismatch condemns the record or merely indicts the serving provider:
+//! The URIs of a claim are alternative sources for the same bytes. Each is
+//! asked at the gateways of its scheme, and every copy that arrives is handed
+//! to the claim's own judge. What a copy that fails the judge means depends
+//! on whose bytes it is:
 //!
-//! - out-of-band bytes → attributable;
-//! - `ipfs://` raw-codec CIDv1 → attributable iff the multihash recompute over
-//!   the fetched bytes verifies;
-//! - everything else fetched → unattributable (no binding check implemented
-//!   for `ar://` L1 / ANS-104 or DAG-form CIDs), so mismatches route through
-//!   `URI_PROVIDER_INTEGRITY_MISMATCH`.
+//! - attributable bytes (supplied by the caller, or fetched for a content
+//!   address they were verified against) are the record's own: the record is
+//!   condemned;
+//! - any other fetched bytes say something about the gateway only: a
+//!   warning, and the walk goes on.
 //!
-//! Per-attempt diagnostics land in the issue list (`URI_FETCH_FAILED`
-//! warnings, `URI_TARGET_FORBIDDEN` refusals, `SERVICE_INDEPENDENCE_VIOLATION`
-//! on a denied host), each at the claim's `uris[j]` path; the per-claim END
-//! state (`CONTENT_UNAVAILABLE` vs `CONTENT_FETCH_LIMIT_EXCEEDED` vs the
-//! claim-specific availability code) is the consumer's to emit, with the
-//! walk's `limit_exceeded` flag recording whether an attempt aborted at the
-//! `max_fetch_bytes` ceiling. A ceiling abort ENDS the claim: every URI of a
-//! claim addresses the same bytes, so any other honest source would abort at
-//! the same ceiling.
+//! The outcome must not depend on the order the record lists its URIs in,
+//! nor on the order of the gateways. So nothing a single source does ends the
+//! walk early except evidence about the record itself: a denied gateway is
+//! reported wherever it stands, and after the claim is satisfied the walk
+//! still visits the sources whose bytes can be attributed, because one of
+//! them could condemn the record.
+//!
+//! Two sources are passed over for reasons of this deployment alone: a fetch
+//! cut at the byte ceiling, and a URI the deployment declines. What they are
+//! worth is known only at the end. While the claim is open (nothing arrived,
+//! or nothing that could be judged), each is the reason a source that might
+//! have settled it was not used: an error about the run. Once the claim is
+//! settled they changed nothing, and an error would contradict a claim that
+//! was checked: the cut fetch is one more failed attempt, the declined URI
+//! is not mentioned.
+//!
+//! A limit of the whole run ends the walk and every later one, wherever it
+//! is reached: in a request, or while a copy is judged.
 
-use std::cell::Cell;
+use std::borrow::Borrow;
+use std::cell::RefCell;
 
-use subtle::ConstantTimeEq;
+use crate::poe_standard::{quote_for_message, ErrorCode, PathSegment};
+use crate::verifier::digests::Taking;
+use crate::verifier::fetch::{denied_host_of, Egress, OutboundError};
+use crate::verifier::input::Gateways;
+use crate::verifier::issues::{at, key, IssueSink};
+use crate::verifier::sources::{
+    ask_source, plan_sources, refuse_denied_requests, AskOptions, Source, SourceProgress,
+};
+use crate::verifier::types::{OnProgress, ProgressClaim, VerifyProgress, VerifyRunError};
 
-use crate::hash::{blake2b256, sha256};
-use crate::poe_standard::{ErrorCode, ItemEntry, PathSegment};
-
-use crate::verifier::egress::GatewayFetcher;
-use crate::verifier::fetch::{FetchOutboundOptions, HttpMethod, HttpPurpose, OutboundError};
-use crate::verifier::types::{ContentCheck, VerifierIssue};
-
-/// The default Arweave gateway rotation, tried in order.
-///
-/// IPFS has NO baked-in default: IPFS gateways are not the producer's storage
-/// provider, and a silent fallback would couple the verifier to an off-record
-/// gateway — a deployment that fetches `ipfs://` must configure its own chain,
-/// and one that does not is a deployment that declines IPFS
-/// (`URI_TARGET_FORBIDDEN` at fetch time).
-pub const ARWEAVE_GATEWAY_DEFAULTS: [&str; 3] = [
-    "https://turbo-gateway.com",
-    "https://arweave.net",
-    "https://permagate.io",
-];
-
-/// Gateway chains and fetch policy shared by every content consumer of a run.
-pub struct ContentFetchPolicy<'a> {
-    /// The Arweave gateway rotation (defaults applied by the caller).
-    pub arweave_gateways: &'a [String],
-    /// The IPFS gateway rotation; empty declines every `ipfs://` fetch.
-    pub ipfs_gateways: &'a [String],
-    /// The per-URI fetch ceiling in bytes (`None` → transport default).
-    pub max_fetch_bytes: Option<u64>,
+/// What the claims of one run share.
+pub struct ClaimContext<'r, 'a> {
+    /// The egress of the run.
+    pub egress: &'r Egress<'a>,
+    /// The gateways content is fetched from.
+    pub gateways: &'r Gateways,
+    /// Whether bytes that were not supplied may be fetched.
+    pub fetch_content: bool,
+    /// Hears of every piece of a content body the run reads.
+    pub on_progress: Option<&'a OnProgress<'a>>,
+    /// Where the walk reports what it finds about single sources.
+    pub issues: &'r IssueSink,
+    /// Set when a limit of the whole run was reached: what it says goes into
+    /// every later claim.
+    run_limit: RefCell<Option<String>>,
 }
 
-/// How a blob entered the run, for attribution and diagnostics.
-enum BlobBinding<'x> {
-    /// Caller-supplied bytes: attributable by definition.
-    OutOfBand,
-    /// Fetched from an `ipfs://` URI whose authority may bind the bytes.
-    IpfsCid {
-        /// The CID (the URI's authority component).
-        cid: &'x str,
-        /// Whether the URI carried a `/`-prefixed path component.
-        has_path: bool,
-    },
-    /// Fetched under a scheme with no implemented binding check.
-    Unsupported,
-}
-
-/// One candidate byte blob for a claim, with lazy content-address attribution.
-pub struct AcquiredBlob<'x> {
-    /// The blob bytes.
-    pub bytes: &'x [u8],
-    /// The source URI, absent for out-of-band bytes.
-    pub uri: Option<&'x str>,
-    /// The `uris[]` index of the source URI, absent for out-of-band bytes.
-    pub uri_index: Option<usize>,
-    binding: BlobBinding<'x>,
-    // The binding check is memoized and runs only when a consumer actually
-    // needs attribution (the mismatch path): bytes that satisfy the record's
-    // own commitment never need it — the record's commitment is at least as
-    // strong as the storage layer's.
-    attribution: Cell<Option<bool>>,
-}
-
-impl AcquiredBlob<'_> {
-    /// Whether the bytes are bound to their content address (or were supplied
-    /// out-of-band). Attributable bytes failing a commitment condemn the
-    /// record; unattributable ones indict only the serving provider.
+impl<'r, 'a> ClaimContext<'r, 'a> {
+    /// The context of a run that has reached no limit yet.
     #[must_use]
-    pub fn attributable(&self) -> bool {
-        if let Some(memo) = self.attribution.get() {
-            return memo;
-        }
-        let verified = match &self.binding {
-            BlobBinding::OutOfBand => true,
-            BlobBinding::Unsupported => false,
-            BlobBinding::IpfsCid { cid, has_path } => {
-                verify_ipfs_cid_binding(cid, *has_path, self.bytes) == CidBindingOutcome::Verified
-            }
-        };
-        self.attribution.set(Some(verified));
-        verified
-    }
-}
-
-/// A consumer's decision over one walked blob.
-pub enum SourceDecision<T> {
-    /// Terminal outcome for the claim; the remaining sources are skipped.
-    Accept(T),
-    /// This blob did not settle the claim (an unattributable mismatch indicts
-    /// the gateway, not the address); continue with the remaining sources.
-    NextSource,
-}
-
-/// The end state of an exhausted source walk.
-pub enum BlobWalkEnd<T> {
-    /// A source produced a terminal outcome.
-    Done(T),
-    /// Every source was consumed without a terminal outcome.
-    Exhausted {
-        /// Whether any fetch attempt aborted at the per-URI byte ceiling.
-        limit_exceeded: bool,
-    },
-}
-
-/// One parsed fetchable URI.
-enum FetchTarget<'x> {
-    Arweave {
-        txid: &'x str,
-    },
-    Ipfs {
-        /// The CID plus any `/`-prefixed path, exactly as published.
-        cid_and_path: &'x str,
-        /// The bare CID (the authority component).
-        cid: &'x str,
-        /// Whether the URI carries a path component.
-        has_path: bool,
-    },
-}
-
-/// Walk a claim's candidate blobs in source order — caller-supplied
-/// out-of-band bytes first, then (when `allow_fetch`) each URI in record order
-/// against its scheme's gateway chain — handing each to `consume` until a
-/// source is terminal.
-///
-/// Per-attempt diagnostics are recorded on `issues` at
-/// `base_path + ["uris", j]`: `URI_FETCH_FAILED` for a failed gateway attempt,
-/// `URI_TARGET_FORBIDDEN` for a refused target (a scheme outside the closed
-/// fetch set, or an `ipfs://` URI under a deployment with no IPFS chain), and
-/// `SERVICE_INDEPENDENCE_VIOLATION` for a call the egress hard-failed against
-/// the deny-host list. A fetch aborted at the byte ceiling ENDS the claim —
-/// every URI of a claim addresses the same bytes, so any other honest source
-/// would abort at the same ceiling — surfaced via [`BlobWalkEnd::Exhausted`]'s
-/// `limit_exceeded` so the consumer emits `CONTENT_FETCH_LIMIT_EXCEEDED` as
-/// its end state.
-#[allow(clippy::too_many_arguments)]
-pub fn walk_blob_sources<T>(
-    out_of_band: Option<&[u8]>,
-    uris: &[String],
-    allow_fetch: bool,
-    base_path: &[PathSegment],
-    policy: &ContentFetchPolicy<'_>,
-    fetcher: &mut GatewayFetcher<'_>,
-    issues: &mut Vec<VerifierIssue>,
-    mut consume: impl FnMut(&AcquiredBlob<'_>, &mut Vec<VerifierIssue>) -> SourceDecision<T>,
-) -> BlobWalkEnd<T> {
-    if let Some(bytes) = out_of_band {
-        let blob = AcquiredBlob {
-            bytes,
-            uri: None,
-            uri_index: None,
-            binding: BlobBinding::OutOfBand,
-            attribution: Cell::new(None),
-        };
-        if let SourceDecision::Accept(t) = consume(&blob, issues) {
-            return BlobWalkEnd::Done(t);
-        }
-    }
-    if !allow_fetch {
-        return BlobWalkEnd::Exhausted {
-            limit_exceeded: false,
-        };
-    }
-
-    for (uri_index, uri) in uris.iter().enumerate() {
-        let uri_path = || {
-            let mut p = base_path.to_vec();
-            p.push(PathSegment::Key("uris".to_string()));
-            p.push(PathSegment::Index(uri_index));
-            p
-        };
-
-        let Some(target) = parse_fetch_target(uri) else {
-            // Defence-in-depth: a target outside the closed fetch set can only
-            // reach here by bypassing structural validation.
-            issues.push(VerifierIssue::new(
-                ErrorCode::UriTargetForbidden,
-                uri_path(),
-                format!(
-                    "refusing to fetch {uri:?}: not a conformant ar:// or ipfs:// content address"
-                ),
-            ));
-            continue;
-        };
-
-        let (gateways, purpose): (&[String], HttpPurpose) = match &target {
-            FetchTarget::Arweave { .. } => (policy.arweave_gateways, HttpPurpose::Arweave),
-            FetchTarget::Ipfs { .. } => {
-                if policy.ipfs_gateways.is_empty() {
-                    // This deployment declines every IPFS fetch — a policy
-                    // statement about the verifier, never about the record.
-                    issues.push(VerifierIssue::new(
-                        ErrorCode::UriTargetForbidden,
-                        uri_path(),
-                        format!("refusing to fetch {uri:?}: no IPFS gateway chain is configured"),
-                    ));
-                    continue;
-                }
-                (policy.ipfs_gateways, HttpPurpose::Ipfs)
-            }
-        };
-
-        for gateway in gateways {
-            let url = match &target {
-                FetchTarget::Arweave { txid } => join_gateway(gateway, txid),
-                FetchTarget::Ipfs { cid_and_path, .. } => {
-                    join_gateway(gateway, &format!("ipfs/{cid_and_path}"))
-                }
-            };
-            let mut opts = FetchOutboundOptions::new(HttpMethod::Get, purpose);
-            opts.max_bytes = policy.max_fetch_bytes;
-
-            let bytes = match fetcher.fetch(&url, &opts) {
-                Ok(res) if res.status == 200 => res.bytes,
-                Ok(res) => {
-                    issues.push(VerifierIssue::new(
-                        ErrorCode::UriFetchFailed,
-                        uri_path(),
-                        format!(
-                            "fetch of {uri:?} via {gateway} returned HTTP {}",
-                            res.status
-                        ),
-                    ));
-                    continue;
-                }
-                Err(OutboundError::BodyTooLarge { .. }) => {
-                    // Aborted at the deployment's per-URI fetch ceiling. Every
-                    // URI of a claim addresses the same bytes, so any other
-                    // honest source would abort at the same ceiling: end the
-                    // claim. The consumer's end state surfaces
-                    // CONTENT_FETCH_LIMIT_EXCEEDED.
-                    return BlobWalkEnd::Exhausted {
-                        limit_exceeded: true,
-                    };
-                }
-                Err(e @ OutboundError::DenyHost { .. }) => {
-                    issues.push(VerifierIssue::new(
-                        ErrorCode::ServiceIndependenceViolation,
-                        uri_path(),
-                        format!("outbound call to {url} targets a denyHosts entry: {e}"),
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    issues.push(VerifierIssue::new(
-                        ErrorCode::UriFetchFailed,
-                        uri_path(),
-                        format!("fetch of {uri:?} via {gateway} failed: {e}"),
-                    ));
-                    continue;
-                }
-            };
-
-            let binding = match &target {
-                FetchTarget::Ipfs { cid, has_path, .. } => BlobBinding::IpfsCid {
-                    cid,
-                    has_path: *has_path,
-                },
-                FetchTarget::Arweave { .. } => BlobBinding::Unsupported,
-            };
-            let blob = AcquiredBlob {
-                bytes: &bytes,
-                uri: Some(uri),
-                uri_index: Some(uri_index),
-                binding,
-                attribution: Cell::new(None),
-            };
-            if let SourceDecision::Accept(t) = consume(&blob, issues) {
-                return BlobWalkEnd::Done(t);
-            }
+    pub fn new(
+        egress: &'r Egress<'a>,
+        gateways: &'r Gateways,
+        fetch_content: bool,
+        on_progress: Option<&'a OnProgress<'a>>,
+        issues: &'r IssueSink,
+    ) -> Self {
+        Self {
+            egress,
+            gateways,
+            fetch_content,
+            on_progress,
+            issues,
+            run_limit: RefCell::new(None),
         }
     }
 
-    BlobWalkEnd::Exhausted {
-        limit_exceeded: false,
-    }
-}
-
-/// Join a gateway base URL and a path suffix with exactly one separator.
-fn join_gateway(base: &str, suffix: &str) -> String {
-    if base.ends_with('/') {
-        format!("{base}{suffix}")
-    } else {
-        format!("{base}/{suffix}")
-    }
-}
-
-/// Parse a `uris[]` entry into its fetch target. The scheme is case-folded per
-/// RFC 3986 §3.1; the remainder is matched verbatim (content addresses are
-/// case-sensitive). Returns `None` for a scheme outside the closed fetch set
-/// or a shape the scheme cannot fetch.
-fn parse_fetch_target(uri: &str) -> Option<FetchTarget<'_>> {
-    let idx = uri.find("://")?;
-    let scheme = &uri[..idx];
-    if scheme.is_empty()
-        || !scheme
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic())
-    {
-        return None;
-    }
-    let rest = &uri[idx + 3..];
-    if scheme.eq_ignore_ascii_case("ar") {
-        if is_arweave_txid(rest) {
-            return Some(FetchTarget::Arweave { txid: rest });
-        }
-        return None;
-    }
-    if scheme.eq_ignore_ascii_case("ipfs") {
-        let (cid, has_path) = match rest.find('/') {
-            Some(slash) => (&rest[..slash], true),
-            None => (rest, false),
-        };
-        if cid.is_empty() {
-            return None;
-        }
-        return Some(FetchTarget::Ipfs {
-            cid_and_path: rest,
-            cid,
-            has_path,
-        });
-    }
-    None
-}
-
-fn is_arweave_txid(txid: &str) -> bool {
-    txid.len() == 43
-        && txid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-// ---------------------------------------------------------------------------
-// Item-hash recompute + the plain-item consumer
-// ---------------------------------------------------------------------------
-
-/// `true` iff every entry of an item's `hashes` map recomputes over `bytes`.
-///
-/// The structural validator guarantees registry membership of every key, so an
-/// unknown algorithm reaching here is a defensive no-certify, not a wire case.
-#[must_use]
-pub fn recompute_item_hashes(hashes: &[(String, Vec<u8>)], bytes: &[u8]) -> bool {
-    if hashes.is_empty() {
-        return false;
-    }
-    for (alg, claimed) in hashes {
-        let recomputed: Vec<u8> = match alg.as_str() {
-            "sha2-256" => sha256(bytes).to_vec(),
-            "blake2b-256" => blake2b256(bytes).to_vec(),
-            _ => return false,
-        };
-        if recomputed.len() != claimed.len() || recomputed.ct_eq(claimed).unwrap_u8() != 1 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Step-7 content check for one non-`enc` item: first-success across the URI
-/// list, every digest in `item.hashes` recomputed, the attribution rule
-/// applied to mismatching bytes.
-///
-/// - bytes satisfying every committed digest → `checked` (no binding check
-///   needed);
-/// - ATTRIBUTABLE bytes failing a digest → `URI_INTEGRITY_MISMATCH` (error,
-///   record-attributable) — one provably mismatching URI condemns the record
-///   even if a sibling URI matches, because the producer asserted at
-///   publication that every listed URI resolves to committed bytes;
-/// - UNATTRIBUTABLE bytes failing a digest → `URI_PROVIDER_INTEGRITY_MISMATCH`
-///   (warning) and the remaining sources are tried;
-/// - sources exhausted with nothing attributable → `CONTENT_UNAVAILABLE` (or
-///   `CONTENT_FETCH_LIMIT_EXCEEDED` when an attempt aborted at the ceiling).
-///
-/// A hash-only item (no URIs) has nothing to fetch: its claim is `not_checked`
-/// with no availability issue — nothing failed, nothing was expected to be
-/// fetched. Sealed (`enc`-bearing) items never enter this step.
-pub fn check_item_content(
-    item: &ItemEntry,
-    item_index: usize,
-    fetch_content: bool,
-    policy: &ContentFetchPolicy<'_>,
-    fetcher: &mut GatewayFetcher<'_>,
-    issues: &mut Vec<VerifierIssue>,
-) -> ContentCheck {
-    if !fetch_content {
-        return ContentCheck::NotChecked;
-    }
-    let uris = item.uris.as_deref().unwrap_or(&[]);
-    if uris.is_empty() {
-        return ContentCheck::NotChecked;
+    /// What the limit of the whole run that was reached says, when one was.
+    #[must_use]
+    pub fn run_limit(&self) -> Option<String> {
+        self.run_limit.borrow().clone()
     }
 
-    let base_path = vec![
-        PathSegment::Key("items".to_string()),
-        PathSegment::Index(item_index),
-    ];
-    let walk = walk_blob_sources(
-        None,
-        uris,
-        true,
-        &base_path,
-        policy,
-        fetcher,
-        issues,
-        |blob, issues| {
-            if recompute_item_hashes(&item.hashes, blob.bytes) {
-                return SourceDecision::Accept(ContentCheck::Checked);
-            }
-            if blob.attributable() {
-                issues.push(VerifierIssue::new(
-                    ErrorCode::UriIntegrityMismatch,
-                    base_path.clone(),
-                    format!(
-                        "attributable bytes fetched from {:?} do not satisfy the item's hashes commitment",
-                        blob.uri.unwrap_or("out-of-band input")
-                    ),
-                ));
-                return SourceDecision::Accept(ContentCheck::Mismatched);
-            }
-            issues.push(VerifierIssue::new(
-                ErrorCode::UriProviderIntegrityMismatch,
-                provider_mismatch_path(&base_path, blob),
-                format!(
-                    "bytes fetched from {:?} do not satisfy the item's hashes commitment and could not be attributed to the URI's content address; the serving provider is indicted, not the record",
-                    blob.uri.unwrap_or("unknown source")
-                ),
-            ));
-            SourceDecision::NextSource
-        },
-    );
+    fn reach_run_limit(&self, message: String) {
+        *self.run_limit.borrow_mut() = Some(message);
+    }
 
-    match walk {
-        BlobWalkEnd::Done(check) => check,
-        BlobWalkEnd::Exhausted { limit_exceeded } => {
-            if limit_exceeded {
-                issues.push(VerifierIssue::new(
-                    ErrorCode::ContentFetchLimitExceeded,
-                    base_path,
-                    "a fetch for this item was aborted at the deployment's max-fetch-bytes ceiling; the claim is unchecked",
-                ));
-            } else {
-                issues.push(VerifierIssue::new(
-                    ErrorCode::ContentUnavailable,
-                    base_path,
-                    "the URI list was exhausted with no attributable bytes satisfying the commitment; the claim is unchecked",
-                ));
-            }
-            ContentCheck::NotChecked
+    /// Whether the run may go on with work that takes time without a
+    /// request: a judge asks before it starts such work.
+    ///
+    /// # Errors
+    ///
+    /// The caller gave the run up, or the time of the run is over.
+    pub fn check_run(&self) -> Result<(), RunStopped> {
+        match self.egress.check_run() {
+            Ok(()) => Ok(()),
+            Err(OutboundError::Cancelled) => Err(RunStopped::Cancelled),
+            Err(limit) => Err(RunStopped::Limit(limit.message())),
         }
     }
 }
 
-/// The issue path for an unattributable provider mismatch: the source URI when
-/// the blob was fetched, the claim base path otherwise.
-pub fn provider_mismatch_path(
-    base_path: &[PathSegment],
-    blob: &AcquiredBlob<'_>,
-) -> Vec<PathSegment> {
-    match blob.uri_index {
-        Some(j) => {
-            let mut p = base_path.to_vec();
-            p.push(PathSegment::Key("uris".to_string()));
-            p.push(PathSegment::Index(j));
-            p
-        }
-        None => base_path.to_vec(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Offline CID decoding (the minimum content-address binding check)
-// ---------------------------------------------------------------------------
-
-const CID_CODEC_RAW: u64 = 0x55;
-const MULTIHASH_SHA2_256: u64 = 0x12;
-const MULTIHASH_BLAKE2B_256: u64 = 0xb220;
-
-/// A decoded CID: version, content codec, and the multihash fields.
+/// Why a judge could not finish its work.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCid {
-    /// The CID version (0 or 1).
-    pub version: u64,
-    /// The content multicodec (`0x55` = raw, `0x70` = dag-pb, …).
-    pub codec: u64,
-    /// The multihash function code (`0x12` = sha2-256, `0xb220` = blake2b-256).
-    pub multihash_code: u64,
-    /// The multihash digest bytes.
-    pub digest: Vec<u8>,
+pub enum RunStopped {
+    /// A limit of the whole run was reached; the text says which.
+    Limit(String),
+    /// The caller gave the run up.
+    Cancelled,
 }
 
-/// Decode the authority component of an `ipfs://` URI into its CID fields.
-///
-/// Returns `None` for anything outside the profile's multibase set or for
-/// undecodable input — callers treat that exactly like an unsupported binding.
-#[must_use]
-pub fn parse_cid(cid: &str) -> Option<ParsedCid> {
-    if cid.is_empty() {
-        return None;
+/// A claim of the record that is about bytes: `items[index]` or
+/// `merkle[index]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// The record field of the claim.
+    pub kind: ProgressClaim,
+    /// Its position in that field.
+    pub index: usize,
+}
+
+impl Claim {
+    /// The path of the claim in the record.
+    #[must_use]
+    pub fn path(&self) -> Vec<PathSegment> {
+        vec![key(self.kind.as_str()), at(self.index)]
     }
 
-    // CIDv0: the fixed base58btc "Qm…" shape — an implied dag-pb + sha2-256
-    // multihash.
-    if cid.starts_with("Qm") && cid.len() == 46 {
-        let decoded = decode_base58btc(cid)?;
-        if decoded.len() != 34 || decoded[0] != 0x12 || decoded[1] != 32 {
-            return None;
+    /// The path of one URI of the claim.
+    #[must_use]
+    pub fn uri_path(&self, uri_index: usize) -> Vec<PathSegment> {
+        vec![
+            key(self.kind.as_str()),
+            at(self.index),
+            key("uris"),
+            at(uri_index),
+        ]
+    }
+}
+
+/// What a claim makes of one copy of its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Judgement<A, F> {
+    /// The copy satisfies the claim.
+    Accept(A),
+    /// The copy does not satisfy the claim.
+    Reject {
+        /// The code of the failure.
+        code: ErrorCode,
+        /// What failed, for a person.
+        message: String,
+        /// Marks a failure that a wrong credential of the caller explains as
+        /// well as wrong bytes do: it counts against the bytes only once
+        /// another copy proved the credential right.
+        unsure: bool,
+    },
+    /// A finding that no other copy of the bytes could change.
+    Final(F),
+}
+
+/// What the walk of a claim came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome<A, F> {
+    /// A copy satisfied the claim.
+    Accepted(A),
+    /// Attributable bytes failed the claim.
+    Condemned {
+        /// The code of the failure.
+        code: ErrorCode,
+        /// What failed, for a person.
+        message: String,
+        /// Whether another source satisfied the claim.
+        accepted: bool,
+    },
+    /// A finding that no other copy of the bytes could change.
+    Final(F),
+    /// Bytes arrived and failed in a way the caller's credential may explain.
+    Undecided {
+        /// The code of the failure.
+        code: ErrorCode,
+        /// What failed, for a person.
+        message: String,
+    },
+    /// No copy settled the claim.
+    Unavailable {
+        /// Which limit of the whole run is the reason, when one is.
+        limit: Option<String>,
+    },
+    /// Nothing was supplied and nothing was to be fetched.
+    NotAttempted,
+}
+
+/// What one request of a source brought.
+enum Brought<T> {
+    Taken(T),
+    Status(u16),
+}
+
+/// A failure that a wrong credential may explain, kept until the walk knows
+/// whether the credential is right.
+struct Unsure<'s> {
+    source: &'s Source,
+    code: ErrorCode,
+    message: String,
+    bound: bool,
+}
+
+/// Decides on what was kept of one copy: accepted, rejected, or a finding no
+/// other copy could change. It ends with [`RunStopped`] when the run ended
+/// while it worked.
+pub type Judge<'w, S, A, F> = dyn FnMut(&S) -> Result<Judgement<A, F>, RunStopped> + 'w;
+
+/// The arguments of [`walk_claim`].
+pub struct ClaimWalk<'w, T: Taking, A, F> {
+    /// The claim whose bytes are obtained.
+    pub claim: Claim,
+    /// The URIs of the claim.
+    pub uris: &'w [String],
+    /// Bytes the caller supplied for this claim: they are used instead of
+    /// the URIs.
+    pub supplied: Option<&'w [u8]>,
+    /// What the bytes are, for messages: "content", "leaves list",
+    /// "ciphertext".
+    pub what: &'w str,
+    /// What is kept of a copy while it arrives.
+    pub taking: &'w T,
+    /// Decides on what was kept.
+    pub judge: &'w mut Judge<'w, T::Seen, A, F>,
+}
+
+/// Obtain the bytes of one claim and have them judged.
+///
+/// What the walk itself reports about a single source goes to the path of
+/// that URI inside the claim (`items[i].uris[j]`). The end state is returned
+/// for the caller to report. Supplied bytes are taken the same way as
+/// fetched ones.
+///
+/// # Errors
+///
+/// [`VerifyRunError::Cancelled`] when the caller gave the run up: a run that
+/// was given up has no outcome.
+pub fn walk_claim<T: Taking, A, F>(
+    ctx: &ClaimContext<'_, '_>,
+    walk: ClaimWalk<'_, T, A, F>,
+) -> Result<ClaimOutcome<A, F>, VerifyRunError> {
+    let ClaimWalk {
+        claim,
+        uris,
+        supplied,
+        what,
+        taking,
+        judge,
+    } = walk;
+    // The caller may have given up while an earlier claim was judged.
+    if ctx.egress.is_cancelled() {
+        return Err(VerifyRunError::Cancelled);
+    }
+
+    // A judge that works for its answer may find the time of the run up.
+    // That is the limit of the run like any other: `None`, and the walk is
+    // over.
+    let mut judged = |taken: &T::Seen| -> Result<Option<Judgement<A, F>>, VerifyRunError> {
+        match judge(taken) {
+            Ok(judgement) => Ok(Some(judgement)),
+            Err(RunStopped::Cancelled) => Err(VerifyRunError::Cancelled),
+            Err(RunStopped::Limit(message)) => {
+                ctx.reach_run_limit(message);
+                Ok(None)
+            }
         }
-        return Some(ParsedCid {
-            version: 0,
-            codec: 0x70,
-            multihash_code: MULTIHASH_SHA2_256,
-            digest: decoded[2..].to_vec(),
+    };
+
+    if let Some(supplied) = supplied {
+        let Some(held) = taking.take_held(supplied, &|| ctx.egress.is_cancelled()) else {
+            return Err(VerifyRunError::Cancelled);
+        };
+        return Ok(match judged(&held)? {
+            None => ClaimOutcome::Unavailable {
+                limit: ctx.run_limit(),
+            },
+            Some(Judgement::Accept(value)) => ClaimOutcome::Accepted(value),
+            Some(Judgement::Final(value)) => ClaimOutcome::Final(value),
+            Some(Judgement::Reject {
+                code,
+                message,
+                unsure: true,
+            }) => ClaimOutcome::Undecided { code, message },
+            Some(Judgement::Reject { code, message, .. }) => ClaimOutcome::Condemned {
+                code,
+                message,
+                accepted: false,
+            },
         });
     }
+    if !ctx.fetch_content {
+        return Ok(ClaimOutcome::NotAttempted);
+    }
 
-    let prefix = cid.as_bytes()[0];
-    let body = &cid[1..];
-    let decoded = match prefix {
-        b'b' => decode_base32_lower(body)?,
-        b'B' => decode_base32_lower(&body.to_ascii_lowercase())?,
-        b'f' => decode_base16_lower(body)?,
-        b'F' => decode_base16_lower(&body.to_ascii_lowercase())?,
-        b'z' => decode_base58btc(body)?,
-        _ => return None,
+    let plan = plan_sources(uris, ctx.gateways);
+    let deny_hosts = ctx.egress.deny_hosts();
+
+    let follow = |progress: SourceProgress<'_>| {
+        if let Some(on_progress) = ctx.on_progress {
+            on_progress(VerifyProgress {
+                claim: claim.kind,
+                index: claim.index,
+                received: progress.received,
+                total: progress.total,
+                gateway: progress.gateway,
+            });
+        }
     };
-
-    let (version, pos) = read_varint(&decoded, 0)?;
-    if version != 1 {
-        return None;
-    }
-    let (codec, pos) = read_varint(&decoded, pos)?;
-    let (multihash_code, pos) = read_varint(&decoded, pos)?;
-    let (digest_len, pos) = read_varint(&decoded, pos)?;
-    let digest = decoded.get(pos..)?;
-    if digest.len() as u64 != digest_len {
-        return None;
-    }
-    Some(ParsedCid {
-        version,
-        codec,
-        multihash_code,
-        digest: digest.to_vec(),
-    })
-}
-
-/// The outcome of the CID binding check over fetched bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CidBindingOutcome {
-    /// The multihash recompute over the fetched bytes matched the CID digest.
-    Verified,
-    /// The recompute ran and did not match.
-    Failed,
-    /// No binding check applies: CIDv0, a DAG codec, a path component (which
-    /// navigates a DAG the raw recompute cannot reproduce), or an
-    /// out-of-profile multihash. The bytes stay unattributed.
-    Unsupported,
-}
-
-/// The minimum binding check: for a raw-codec CIDv1 with no path component,
-/// recompute the multihash directly over the fetched bytes and compare it to
-/// the CID's digest.
-#[must_use]
-pub fn verify_ipfs_cid_binding(cid: &str, has_path: bool, bytes: &[u8]) -> CidBindingOutcome {
-    if has_path {
-        return CidBindingOutcome::Unsupported;
-    }
-    let Some(parsed) = parse_cid(cid) else {
-        return CidBindingOutcome::Unsupported;
-    };
-    if parsed.version != 1 || parsed.codec != CID_CODEC_RAW {
-        return CidBindingOutcome::Unsupported;
-    }
-    let computed: Vec<u8> = match parsed.multihash_code {
-        MULTIHASH_SHA2_256 => sha256(bytes).to_vec(),
-        MULTIHASH_BLAKE2B_256 => blake2b256(bytes).to_vec(),
-        _ => return CidBindingOutcome::Unsupported,
-    };
-    if computed.len() == parsed.digest.len() && computed.ct_eq(&parsed.digest).unwrap_u8() == 1 {
-        CidBindingOutcome::Verified
-    } else {
-        CidBindingOutcome::Failed
-    }
-}
-
-fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
-    let mut value: u64 = 0;
-    let mut shift = 0u32;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if shift > 28 {
-            return None;
-        }
-        value |= u64::from(b & 0x7f) << shift;
-        i += 1;
-        if b & 0x80 == 0 {
-            return Some((value, i));
-        }
-        shift += 7;
-    }
-    None
-}
-
-/// RFC 4648 base32 (lowercase alphabet, no padding). Residual bits must be
-/// zero padding only.
-fn decode_base32_lower(s: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut buffer: u64 = 0;
-    let mut bits = 0u32;
-    let mut out = Vec::with_capacity(s.len() * 5 / 8);
-    for ch in s.bytes() {
-        let value = ALPHABET.iter().position(|&a| a == ch)? as u64;
-        buffer = (buffer << 5) | value;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((buffer >> bits) & 0xff).ok()?);
-        }
-    }
-    if bits > 0 && (buffer & ((1 << bits) - 1)) != 0 {
-        return None;
-    }
-    Some(out)
-}
-
-/// Lowercase base16 (multibase `f`).
-fn decode_base16_lower(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = lower_hex_digit(bytes[i])?;
-        let lo = lower_hex_digit(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
-fn lower_hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn decode_base58btc(s: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    if s.is_empty() {
-        return None;
-    }
-    let mut out: Vec<u8> = Vec::new();
-    for ch in s.bytes() {
-        let value = ALPHABET.iter().position(|&a| a == ch)? as u32;
-        let mut carry = value;
-        for byte in &mut out {
-            let acc = u32::from(*byte) * 58 + carry;
-            *byte = (acc & 0xff) as u8;
-            carry = acc >> 8;
-        }
-        while carry > 0 {
-            out.push((carry & 0xff) as u8);
-            carry >>= 8;
-        }
-    }
-    // Leading '1' characters encode leading zero bytes.
-    for ch in s.bytes() {
-        if ch == b'1' {
-            out.push(0);
+    let follow: &dyn Fn(SourceProgress<'_>) = &follow;
+    let options = AskOptions {
+        from: None,
+        max_bytes: None,
+        on_progress: if ctx.on_progress.is_some() {
+            Some(follow)
         } else {
-            break;
+            None
+        },
+    };
+
+    // A gateway on the deny list is reported for every source that would use
+    // it, whether or not the walk gets that far.
+    let denied = match refuse_denied_requests(ctx.egress, &plan.sources) {
+        Ok(denied) => denied,
+        // Only a run that was given up ends this pass.
+        Err(_) => return Err(VerifyRunError::Cancelled),
+    };
+    for refused in denied {
+        ctx.issues.add(
+            ErrorCode::ServiceIndependenceViolation,
+            claim.uri_path(refused.source.uri_index),
+            format!(
+                "the {what} of {} would be fetched from {}, which is on the deny list",
+                quote_for_message(&refused.source.uri),
+                refused.host
+            ),
+        );
+    }
+
+    // Fetches that were cut at the byte ceiling, reported when the walk is
+    // over.
+    let mut cut: Vec<(usize, String)> = Vec::new();
+
+    let blames_provider = |source: &Source, code: ErrorCode| {
+        ctx.issues.add(
+            ErrorCode::UriProviderIntegrityMismatch,
+            claim.uri_path(source.uri_index),
+            format!(
+                "the {what} served for {} fails the record ({}) and cannot be shown to be what \
+                 the address names: this speaks against the gateway, not the record",
+                quote_for_message(&source.uri),
+                code.code()
+            ),
+        );
+    };
+
+    let mut visit = || -> Result<ClaimOutcome<A, F>, VerifyRunError> {
+        let mut accepted: Option<A> = None;
+        let mut unsure: Vec<Unsure<'_>> = Vec::new();
+
+        'walk: for source in &plan.sources {
+            for request in &source.requests {
+                if ctx.run_limit.borrow().is_some() {
+                    break 'walk;
+                }
+                // Once the claim is satisfied, only bytes that can be
+                // attributed to their address are still of interest.
+                if accepted.is_some() && source.address.is_none() {
+                    continue 'walk;
+                }
+                if denied_host_of(&request.url, deny_hosts).is_some() {
+                    continue;
+                }
+
+                let from = format!(
+                    "the fetch of {} from {}",
+                    quote_for_message(&source.uri),
+                    request.gateway
+                );
+                let failed = |why: String| {
+                    ctx.issues.add(
+                        ErrorCode::UriFetchFailed,
+                        claim.uri_path(source.uri_index),
+                        format!("{from} {why}"),
+                    );
+                };
+                // Only an answer of 200 has a body that could be the bytes.
+                let asked = ask_source(ctx.egress, source, request, &options, |answer| {
+                    Ok(if answer.status == 200 {
+                        Brought::Taken(taking.take(&mut answer.body)?)
+                    } else {
+                        Brought::Status(answer.status)
+                    })
+                });
+                let taken = match asked {
+                    Ok(Brought::Taken(taken)) => taken,
+                    Ok(Brought::Status(status)) => {
+                        failed(format!("answered HTTP {status}"));
+                        continue;
+                    }
+                    Err(error) => {
+                        // The caller gave up: the run has no outcome.
+                        if ctx.egress.is_cancelled() {
+                            return Err(VerifyRunError::Cancelled);
+                        }
+                        match error {
+                            OutboundError::Cancelled => return Err(VerifyRunError::Cancelled),
+                            OutboundError::RunLimit { .. } => {
+                                ctx.reach_run_limit(error.message());
+                                break 'walk;
+                            }
+                            OutboundError::BodyTooLarge { limit_bytes, .. } => {
+                                cut.push((
+                                    source.uri_index,
+                                    format!(
+                                        "{from} was aborted at the {limit_bytes}-byte ceiling \
+                                         (limits.max_fetch_bytes)"
+                                    ),
+                                ));
+                            }
+                            other => {
+                                failed(format!("failed: {}", quote_for_message(&other.message())))
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let seen: &T::Seen = taken.borrow();
+
+                let Some(judgement) = judged(seen)? else {
+                    break 'walk;
+                };
+                let (code, message, is_unsure) = match judgement {
+                    Judgement::Final(value) => return Ok(ClaimOutcome::Final(value)),
+                    Judgement::Accept(value) => {
+                        if accepted.is_none() {
+                            accepted = Some(value);
+                        }
+                        // The claim is satisfied. Whether the address
+                        // contradicts it is settled too, unless this gateway
+                        // served the right content for an address that names
+                        // other bytes: the next one may serve those.
+                        match &source.address {
+                            Some(address) if !taking.is_at(seen, address) => continue,
+                            _ => continue 'walk,
+                        }
+                    }
+                    Judgement::Reject {
+                        code,
+                        message,
+                        unsure,
+                    } => (code, message, unsure),
+                };
+                // A copy that fails the claim: its address decides whose
+                // fault it is.
+                let bound = source
+                    .address
+                    .as_ref()
+                    .is_some_and(|address| taking.is_at(seen, address));
+                if is_unsure {
+                    unsure.push(Unsure {
+                        source,
+                        code,
+                        message,
+                        bound,
+                    });
+                    // Bound bytes are the same at every gateway.
+                    if bound {
+                        continue 'walk;
+                    }
+                    continue;
+                }
+                if bound {
+                    return Ok(ClaimOutcome::Condemned {
+                        code,
+                        message,
+                        accepted: accepted.is_some(),
+                    });
+                }
+                blames_provider(source, code);
+            }
+        }
+
+        if let Some(value) = accepted {
+            // The credential is proven right, so a copy it could not open is
+            // wrong bytes: the record's own when they are bound to their
+            // address.
+            if let Some(position) = unsure.iter().position(|failure| failure.bound) {
+                let provable = unsure.swap_remove(position);
+                return Ok(ClaimOutcome::Condemned {
+                    code: provable.code,
+                    message: provable.message,
+                    accepted: true,
+                });
+            }
+            for failure in &unsure {
+                blames_provider(failure.source, failure.code);
+            }
+            return Ok(ClaimOutcome::Accepted(value));
+        }
+
+        Ok(match unsure.into_iter().next() {
+            Some(first) => ClaimOutcome::Undecided {
+                code: first.code,
+                message: first.message,
+            },
+            None => ClaimOutcome::Unavailable {
+                limit: ctx.run_limit(),
+            },
+        })
+    };
+
+    let outcome = visit()?;
+    let open = matches!(
+        outcome,
+        ClaimOutcome::Unavailable { .. } | ClaimOutcome::Undecided { .. }
+    );
+    for (uri_index, message) in cut {
+        ctx.issues.add(
+            if open {
+                ErrorCode::ContentFetchLimitExceeded
+            } else {
+                ErrorCode::UriFetchFailed
+            },
+            claim.uri_path(uri_index),
+            message,
+        );
+    }
+    if open {
+        for declined in &plan.declined {
+            ctx.issues.add(
+                ErrorCode::UriTargetForbidden,
+                claim.uri_path(declined.uri_index),
+                format!(
+                    "{} is not fetched: {}",
+                    quote_for_message(&declined.uri),
+                    declined.why
+                ),
+            );
         }
     }
-    out.reverse();
-    Some(out)
+    Ok(outcome)
+}
+
+/// The message of a claim that a limit left unchecked.
+#[must_use]
+pub fn limit_message(what: &str, limit: &str) -> String {
+    format!("the {what} was not obtained: {limit}")
 }

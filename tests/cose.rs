@@ -4,19 +4,22 @@
 //! vectors the TypeScript (`@cardanowall/sdk-ts`) and Python (`cardanowall-sdk`)
 //! SDKs assert on:
 //!
-//! - `sig/ed25519-kat.json`, `sig/ed25519-roundtrip.json` — Ed25519 sign/derive
+//! - `sig/ed25519-kat.json`, `sig/ed25519-roundtrip.json`: Ed25519 sign/derive
 //!   KATs (RFC 8032 §7.1 + project roundtrip vectors).
-//! - `sig/ed25519-zip215.json` — strict-verify (`zip215: false`) accept/reject.
-//! - `cose/sig-structure.json` — RFC 9052 §4.4 Sig_structure byte layout.
-//! - `cose/sign1-build.json` — full COSE_Sign1 build (RFC general form +
+//! - `sig/ed25519-zip215.json`: strict-verify (`zip215: false`) accept/reject.
+//! - `cose/sig-structure.json`: RFC 9052 §4.4 Sig_structure byte layout.
+//! - `cose/sign1-build.json`: full COSE_Sign1 build (RFC general form +
 //!   Label 309 record signatures) → exact bytes.
-//! - `cose/sign1-verify.json` — COSE_Sign1 verify accept/reject by error code.
-//! - `cose/sign1-strict-ed25519.json` — strict-Ed25519 rejection within COSE.
+//! - `cose/sign1-verify.json`: COSE_Sign1 verify accept/reject by error code.
+//! - `cose/sign1-strict-ed25519.json`: strict-Ed25519 rejection within COSE.
+//! - `cose/sign1-label309-modes.json`: record signatures over the to-sign
+//!   bytes and over their digest (`"hashed": true`), built and verified.
+//! - `cose/cose-key-ed25519.json`: the signer key an inline COSE_Key yields.
 //!
 //! Fixtures are path-referenced from the `crypto-core` tree (the source of
 //! truth), never copied. Where a behaviour is exercised only by an inline test in
-//! the reference (hashed mode, cose-key, empty-protected / detached forms), the
-//! case is reproduced here directly.
+//! the reference (empty-protected / detached forms), the case is reproduced
+//! here directly.
 
 mod common;
 
@@ -24,9 +27,9 @@ use cardanowall::cbor::{encode_canonical_cbor, CborValue};
 use cardanowall::cose::{
     build_label309_sig_structure, build_sig_structure, cose_sign1_label309_assemble,
     cose_sign1_label309_build, cose_sign1_label309_prepare, cose_sign1_label309_verify,
-    decode_cose_sign1, ed25519_public_key_from_seed, ed25519_sign, ed25519_verify,
-    encode_cose_sign1, parse_cose_key_ed25519, CoseHeader, CoseVerifyErrorCode, CoseVerifyResult,
-    Label309Signer, CARDANO_POE_SIG_DOMAIN_PREFIX,
+    decode_cose_sign1, detach_cose_sign1, ed25519_public_key_from_seed, ed25519_sign,
+    ed25519_verify, encode_cose_sign1, parse_cose_key_ed25519, CoseHeader, CoseVerifyErrorCode,
+    CoseVerifyResult, Label309Signer, CARDANO_POE_SIG_DOMAIN_PREFIX,
 };
 use cardanowall::hex;
 use serde_json::Value;
@@ -270,7 +273,7 @@ fn cose_sign1_label309_build_and_sig_structure_vectors() {
 
         // Sig_structure byte-pin.
         let protected_bytes = encode_canonical_cbor(&protected.to_cbor()).unwrap();
-        let sig_structure = build_label309_sig_structure(&protected_bytes, &body);
+        let sig_structure = build_label309_sig_structure(&protected_bytes, &body, false);
         assert_eq!(
             hex::encode(&sig_structure),
             s(&v["expected_sig_structure_hex"]),
@@ -416,7 +419,12 @@ fn label309_assemble_rejects_non_64_byte_signature() {
 // COSE_Sign1 verify
 // ---------------------------------------------------------------------------
 
-fn assert_verify_result(result: &CoseVerifyResult, expected: &Value, name: &str) {
+fn assert_verify_outcome(
+    result: &CoseVerifyResult,
+    expected: &Value,
+    name: &str,
+    code_of: fn(CoseVerifyErrorCode) -> &'static str,
+) {
     if expected["ok"].as_bool().unwrap() {
         match result {
             CoseVerifyResult::Ok { signer_key, alg } => {
@@ -435,7 +443,7 @@ fn assert_verify_result(result: &CoseVerifyResult, expected: &Value, name: &str)
         match result {
             CoseVerifyResult::Err(code) => {
                 assert_eq!(
-                    code.code(),
+                    code_of(*code),
                     s(&expected["error_code"]),
                     "{name}: error code"
                 );
@@ -443,6 +451,31 @@ fn assert_verify_result(result: &CoseVerifyResult, expected: &Value, name: &str)
             CoseVerifyResult::Ok { .. } => panic!("{name}: expected error, got ok"),
         }
     }
+}
+
+/// Compare against a vector that pins the COSE layer's own code.
+fn assert_verify_result(result: &CoseVerifyResult, expected: &Value, name: &str) {
+    assert_verify_outcome(result, expected, name, |code| code.code());
+}
+
+/// The `sign1-verify.json` vectors pin the code a verifier reports, taken from
+/// the error-code registry. The COSE layer sits one level below the verifier
+/// and names the same outcomes with its own codes, so those expectations are
+/// compared through this table.
+fn registry_code(code: CoseVerifyErrorCode) -> &'static str {
+    match code {
+        CoseVerifyErrorCode::MalformedSigCose | CoseVerifyErrorCode::MalformedSigCoseSign1 => {
+            "MALFORMED_SIG_COSE_SIGN1"
+        }
+        CoseVerifyErrorCode::UnsupportedSigAlg => "SIGNATURE_UNSUPPORTED",
+        CoseVerifyErrorCode::KidUnresolved => "SIGNER_KEY_UNRESOLVED",
+        CoseVerifyErrorCode::SignatureInvalid => "SIGNATURE_INVALID",
+    }
+}
+
+/// Compare against a vector that pins the registry code.
+fn assert_verify_result_by_registry_code(result: &CoseVerifyResult, expected: &Value, name: &str) {
+    assert_verify_outcome(result, expected, name, registry_code);
 }
 
 /// The `sign1-verify.json` general vectors carry an attached payload, so the
@@ -495,11 +528,56 @@ fn verify_general(v: &Value) -> CoseVerifyResult {
 fn cose_sign1_verify_general_rfc_corpus() {
     let corpus = load("cose/sign1-verify.json");
     let vs = vectors(&corpus, "vectors");
-    assert_eq!(vs.len(), 6, "general verify corpus size");
+    assert_eq!(vs.len(), 5, "general verify corpus size");
     for v in vs {
         let name = s(&v["name"]);
         let result = verify_general(v);
-        assert_verify_result(&result, &v["expected_result"], name);
+        assert_verify_result_by_registry_code(&result, &v["expected_result"], name);
+    }
+}
+
+/// Verify a vector that carries its own signer key, as a Label 309 verifier does.
+fn assert_label309_vector(v: &Value) {
+    let result = cose_sign1_label309_verify(
+        &h(s(&v["cose_sign1_hex"])),
+        &h(s(&v["record_body_cbor_hex"])),
+        None,
+    );
+    assert_verify_result(&result, &v["expected_result"], s(&v["name"]));
+}
+
+/// Which encodings and labels of the COSE header maps are read.
+#[test]
+fn cose_header_forms_corpus() {
+    let corpus = load("cose/header-forms.json");
+    for v in vectors(&corpus, "vectors") {
+        assert_label309_vector(v);
+    }
+}
+
+/// The signature covers the protected header exactly as published.
+#[test]
+fn cose_to_sign_verbatim_corpus() {
+    let corpus = load("cose/to-sign-verbatim.json");
+    for v in vectors(&corpus, "vectors") {
+        let name = s(&v["name"]);
+        let decoded = decode_cose_sign1(&h(s(&v["cose_sign1_hex"]))).expect("decodes");
+        assert_eq!(
+            hex::encode(&decoded.protected_bytes),
+            s(&v["published_protected_bytes_hex"]),
+            "{name}"
+        );
+        let sig_structure = build_label309_sig_structure(
+            &decoded.protected_bytes,
+            &h(s(&v["record_body_cbor_hex"])),
+            false,
+        );
+        assert_eq!(
+            hex::encode(&sig_structure),
+            s(&v["expected_sig_structure_hex"]),
+            "{name}"
+        );
+        assert_label309_vector(v);
     }
 }
 
@@ -507,7 +585,7 @@ fn cose_sign1_verify_general_rfc_corpus() {
 fn cose_sign1_label309_verify_corpus() {
     let corpus = load("cose/sign1-verify.json");
     let vs = vectors(&corpus, "cardano_poe_vectors");
-    assert_eq!(vs.len(), 4, "cardano_poe verify corpus size");
+    assert_eq!(vs.len(), 5, "cardano_poe verify corpus size");
     for v in vs {
         let name = s(&v["name"]);
         let expected_signer_key = v
@@ -519,7 +597,7 @@ fn cose_sign1_label309_verify_corpus() {
             &h(s(&v["detached_record_body_cbor_hex"])),
             expected_signer_key.as_deref(),
         );
-        assert_verify_result(&result, &v["expected_result"], name);
+        assert_verify_result_by_registry_code(&result, &v["expected_result"], name);
     }
 }
 
@@ -632,93 +710,165 @@ fn detached_round_trips_and_decode_is_byte_stable() {
 }
 
 #[test]
+fn detaching_a_wallet_result_gives_a_record_signature() {
+    let v = load("cose/attached-detached-transform.json");
+    let detached = h(s(&v["detached_cose_sign1_hex"]));
+    assert_eq!(
+        detach_cose_sign1(&h(s(&v["attached_cose_sign1_hex"]))).unwrap(),
+        detached
+    );
+    assert_eq!(detach_cose_sign1(&detached).unwrap(), detached);
+    assert!(matches!(
+        cose_sign1_label309_verify(&detached, &h(s(&v["record_body_cbor_hex"])), None),
+        CoseVerifyResult::Ok { .. }
+    ));
+}
+
+#[test]
+fn detaching_keeps_a_protected_header_a_canonical_encoder_would_write_differently() {
+    // {1: -8} with the label in two bytes, which the signature covers as it is.
+    let attached = h(&format!("8444a1180127a041ff5840{}", "00".repeat(64)));
+    let detached = decode_cose_sign1(&detach_cose_sign1(&attached).unwrap()).unwrap();
+    assert_eq!(hex::encode(&detached.protected_bytes), "a1180127");
+    assert_eq!(detached.payload, None);
+}
+
+#[test]
+fn a_header_with_no_encoding_is_an_error_about_the_header() {
+    let marked = CoseHeader::new().with_text("\u{feff}x", CborValue::int(0));
+    let build = |protected: &CoseHeader, unprotected: &CoseHeader| {
+        cose_sign1_label309_build(
+            protected,
+            unprotected,
+            &[0xa0],
+            Label309Signer::Seed(&[7; 32]),
+        )
+        .unwrap_err()
+        .code()
+    };
+    assert_eq!(build(&marked, &CoseHeader::new()), "MALFORMED_CBOR");
+    assert_eq!(build(&CoseHeader::new(), &marked), "MALFORMED_CBOR");
+}
+
+#[test]
 fn decode_rejects_non_four_element_array() {
     // 0x82 0x01 0x02 = [1, 2] — the reference's malformed-wire vector.
     assert!(decode_cose_sign1(&h("820102")).is_err());
 }
 
 // ---------------------------------------------------------------------------
-// CIP-8 hashed mode (reproduced from the reference inline test)
+// Record signatures in the plain and the hashed form
 // ---------------------------------------------------------------------------
 
-/// Build a hashed-mode COSE_Sign1: `Sig_structure[3] = BLAKE2b-224(to_sign)`,
-/// unprotected header `{"hashed": true}`, detached payload.
-fn build_hashed_mode_cose(pubkey: &[u8], seed: &[u8; 32], record_body_cbor: &[u8]) -> Vec<u8> {
-    let protected = protected_header_with_kid(pubkey);
-    let protected_bytes = encode_canonical_cbor(&protected.to_cbor()).unwrap();
-    let mut to_sign = CARDANO_POE_SIG_DOMAIN_PREFIX.as_bytes().to_vec();
-    to_sign.extend_from_slice(record_body_cbor);
-    let digest = blake2b224_test(&to_sign);
-    let sig_structure = build_sig_structure(&protected_bytes, &[], &digest);
-    let signature = ed25519_sign(seed, &sig_structure);
-    let unprotected = CoseHeader::new().with_text("hashed", CborValue::Bool(true));
-    encode_cose_sign1(&protected, &unprotected, None, &signature).unwrap()
+/// The headers of a `sign1-label309-modes.json` build vector.
+fn modes_headers(v: &Value) -> (CoseHeader, CoseHeader) {
+    let mut protected = CoseHeader::new();
+    for pair in vectors(v, "protected_header_int_int_pairs") {
+        let value = CborValue::int(pair[1].as_i64().expect("integer header value"));
+        protected = protected.with_int(pair[0].as_i64().expect("integer label"), value);
+    }
+    for pair in vectors(v, "protected_header_int_bytes_pairs") {
+        let value = CborValue::bytes(h(s(&pair[1])));
+        protected = protected.with_int(pair[0].as_i64().expect("integer label"), value);
+    }
+    let mut unprotected = CoseHeader::new();
+    for pair in vectors(v, "unprotected_header_text_bool_pairs") {
+        let value = CborValue::Bool(pair[1].as_bool().expect("boolean header value"));
+        unprotected = unprotected.with_text(s(&pair[0]), value);
+    }
+    (protected, unprotected)
 }
 
-/// Local 28-byte parameterized BLAKE2b for the test oracle (matches Python's
-/// `hashlib.blake2b(..., digest_size=28)`).
-fn blake2b224_test(input: &[u8]) -> [u8; 28] {
-    use blake2::digest::consts::U28;
-    use blake2::digest::Digest;
-    use blake2::Blake2b;
-    Blake2b::<U28>::digest(input).into()
-}
-
+/// What a builder signs is what the verifier checks, with and without
+/// `"hashed": true` in the unprotected header: the seed path, an injected
+/// signer and the off-host split all work on the structure of the same form.
 #[test]
-fn hashed_mode_accept_and_negatives() {
-    let corpus = load("cose/sign1-build.json");
-    for v in vectors(&corpus, "cardano_poe_vectors") {
+fn label309_modes_build_vectors() {
+    let corpus = load("cose/sign1-label309-modes.json");
+    let build = vectors(&corpus, "build_vectors");
+    assert!(!build.is_empty(), "build vectors must not be empty");
+    for v in build {
         let name = s(&v["name"]);
-        let pubkey = h(s(&v["signer_public_key_hex"]));
-        let seed = seed32(s(&v["signer_secret_key_hex"]));
+        let (protected, unprotected) = modes_headers(v);
         let body = h(s(&v["record_body_cbor_hex"]));
+        let seed = seed32(s(&v["signer_secret_key_hex"]));
+        let expected_structure = s(&v["expected_sig_structure_hex"]);
 
-        // Accept a valid hashed-mode COSE_Sign1.
-        let hashed_cose = build_hashed_mode_cose(&pubkey, &seed, &body);
-        let ok = cose_sign1_label309_verify(&hashed_cose, &body, None);
-        assert!(ok.is_ok(), "{name}: valid hashed-mode accepted");
+        let hashed = vectors(v, "unprotected_header_text_bool_pairs")
+            .iter()
+            .any(|pair| pair[0] == "hashed" && pair[1] == true);
+        let structure =
+            build_label309_sig_structure(&protected.encode_protected().unwrap(), &body, hashed);
+        assert_eq!(hex::encode(&structure), expected_structure, "{name}");
 
-        // Reject when the "hashed" flag is stripped (verifier then expects the
-        // un-hashed to_sign, so the signature no longer matches).
-        let mut to_sign = CARDANO_POE_SIG_DOMAIN_PREFIX.as_bytes().to_vec();
-        to_sign.extend_from_slice(&body);
-        let digest = blake2b224_test(&to_sign);
-        let protected = protected_header_with_kid(&pubkey);
-        let protected_bytes = encode_canonical_cbor(&protected.to_cbor()).unwrap();
-        let sig_structure = build_sig_structure(&protected_bytes, &[], &digest);
-        let signature = ed25519_sign(&seed, &sig_structure);
-        let stripped = encode_cose_sign1(&protected, &CoseHeader::new(), None, &signature).unwrap();
-        let res = cose_sign1_label309_verify(&stripped, &body, None);
-        match res {
-            CoseVerifyResult::Err(code) => {
-                assert_eq!(code.code(), "SIGNATURE_INVALID", "{name}: flag stripped");
-            }
-            CoseVerifyResult::Ok { .. } => panic!("{name}: stripped flag must reject"),
-        }
-
-        // Reject a bogus signature under the hashed flag.
-        let bogus = encode_cose_sign1(
-            &protected,
-            &CoseHeader::new().with_text("hashed", CborValue::Bool(true)),
-            None,
-            &[0xab; 64],
-        )
-        .unwrap();
-        let res = cose_sign1_label309_verify(&bogus, &body, None);
-        assert!(!res.is_ok(), "{name}: bogus hashed signature rejected");
-
-        // Non-hashed path remains accepted unchanged.
-        let plain = cose_sign1_label309_build(
-            &protected,
-            &CoseHeader::new(),
-            &body,
-            Label309Signer::Seed(&seed),
-        )
-        .unwrap();
-        assert!(
-            cose_sign1_label309_verify(&plain, &body, None).is_ok(),
-            "{name}: non-hashed path unchanged"
+        let cose =
+            cose_sign1_label309_build(&protected, &unprotected, &body, Label309Signer::Seed(&seed))
+                .unwrap();
+        assert_eq!(
+            hex::encode(&cose),
+            s(&v["expected_cose_sign1_hex"]),
+            "{name}"
         );
+        assert_eq!(
+            hex::encode(&decode_cose_sign1(&cose).unwrap().signature),
+            s(&v["expected_signature_hex"]),
+            "{name}"
+        );
+        assert!(
+            cose_sign1_label309_verify(&cose, &body, None).is_ok(),
+            "{name}: what the helper signs, the helper verifies"
+        );
+
+        // An injected signer is handed the structure of the same form.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let signature = h(s(&v["expected_signature_hex"]));
+        let injected = |structure: &[u8]| {
+            *seen.borrow_mut() = structure.to_vec();
+            signature.clone()
+        };
+        let through_closure = cose_sign1_label309_build(
+            &protected,
+            &unprotected,
+            &body,
+            Label309Signer::Closure(&injected),
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(seen.borrow().as_slice()),
+            expected_structure,
+            "{name}"
+        );
+        assert_eq!(through_closure, cose, "{name}");
+
+        // So is a signer that works away from this host.
+        let prepared = cose_sign1_label309_prepare(&protected, &unprotected, &body).unwrap();
+        assert_eq!(
+            hex::encode(&prepared.sig_structure),
+            expected_structure,
+            "{name}"
+        );
+        assert_eq!(
+            cose_sign1_label309_assemble(&prepared, &signature).unwrap(),
+            cose,
+            "{name}"
+        );
+    }
+}
+
+/// The flag is unprotected, so anyone can add or remove it: the signature
+/// then covers another structure and does not verify.
+#[test]
+fn label309_modes_verify_vectors() {
+    let corpus = load("cose/sign1-label309-modes.json");
+    let verify = vectors(&corpus, "verify_vectors");
+    assert!(!verify.is_empty(), "verify vectors must not be empty");
+    for v in verify {
+        let result = cose_sign1_label309_verify(
+            &h(s(&v["message_hex"])),
+            &h(s(&v["detached_record_body_cbor_hex"])),
+            None,
+        );
+        assert_verify_result(&result, &v["expected_result"], s(&v["name"]));
     }
 }
 
@@ -788,7 +938,7 @@ fn integer_header_label_beyond_i64_range_verifies_like_the_reference() {
 
         // Sign the Label 309 Sig_structure over the verbatim protected bytes, then
         // assemble the detached-payload COSE_Sign1 the same way the reference does.
-        let sig_structure = build_label309_sig_structure(&protected_bytes, &body);
+        let sig_structure = build_label309_sig_structure(&protected_bytes, &body, false);
         let signature = ed25519_sign(&seed, &sig_structure);
         let cose = CborValue::Array(vec![
             CborValue::bytes(protected_bytes.clone()),
@@ -824,93 +974,23 @@ fn integer_header_label_beyond_i64_range_verifies_like_the_reference() {
 }
 
 // ---------------------------------------------------------------------------
-// COSE_Key decoder (reproduced from the reference inline test)
+// COSE_Key decoder
 // ---------------------------------------------------------------------------
 
-fn build_cose_key(entries: &[(i64, CborValue)]) -> Vec<u8> {
-    let map = CborValue::Map(
-        entries
-            .iter()
-            .map(|(k, v)| (CborValue::int(*k), v.clone()))
-            .collect(),
-    );
-    encode_canonical_cbor(&map).unwrap()
-}
-
+/// The signer key an inline `COSE_Key` yields, or none: key type, curve, key
+/// length, the optional algorithm and the canonical encoding of the map.
 #[test]
-fn parse_cose_key_ed25519_cases() {
-    let pub_key = vec![0xab; 32];
-
-    // Canonical OKP/Ed25519 with explicit alg.
-    let blob = build_cose_key(&[
-        (1, CborValue::int(1)),                  // kty: OKP
-        (3, CborValue::int(-8)),                 // alg: EdDSA
-        (-1, CborValue::int(6)),                 // crv: Ed25519
-        (-2, CborValue::bytes(pub_key.clone())), // x
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), Some([0xab; 32]));
-
-    // alg omitted is accepted.
-    let blob = build_cose_key(&[
-        (1, CborValue::int(1)),
-        (-1, CborValue::int(6)),
-        (-2, CborValue::bytes(pub_key.clone())),
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), Some([0xab; 32]));
-
-    // Wrong kty (EC2=2).
-    let blob = build_cose_key(&[
-        (1, CborValue::int(2)),
-        (3, CborValue::int(-8)),
-        (-1, CborValue::int(6)),
-        (-2, CborValue::bytes(pub_key.clone())),
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), None);
-
-    // Wrong crv (X25519=4).
-    let blob = build_cose_key(&[
-        (1, CborValue::int(1)),
-        (3, CborValue::int(-8)),
-        (-1, CborValue::int(4)),
-        (-2, CborValue::bytes(pub_key.clone())),
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), None);
-
-    // Wrong alg when present (ES256=-7).
-    let blob = build_cose_key(&[
-        (1, CborValue::int(1)),
-        (3, CborValue::int(-7)),
-        (-1, CborValue::int(6)),
-        (-2, CborValue::bytes(pub_key.clone())),
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), None);
-
-    // Missing x.
-    let blob = build_cose_key(&[
-        (1, CborValue::int(1)),
-        (3, CborValue::int(-8)),
-        (-1, CborValue::int(6)),
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), None);
-
-    // Wrong x length (31 bytes).
-    let blob = build_cose_key(&[
-        (1, CborValue::int(1)),
-        (3, CborValue::int(-8)),
-        (-1, CborValue::int(6)),
-        (-2, CborValue::bytes(vec![0xab; 31])),
-    ]);
-    assert_eq!(parse_cose_key_ed25519(&blob), None);
-
-    // Garbage CBOR.
-    assert_eq!(parse_cose_key_ed25519(&[0xff, 0xff, 0xff]), None);
-
-    // Non-map (array).
-    let blob = encode_canonical_cbor(&CborValue::Array(vec![
-        CborValue::int(1),
-        CborValue::int(2),
-        CborValue::int(3),
-    ]))
-    .unwrap();
-    assert_eq!(parse_cose_key_ed25519(&blob), None);
+fn cose_key_ed25519_vectors() {
+    let corpus = load("cose/cose-key-ed25519.json");
+    let all = vectors(&corpus, "vectors");
+    assert!(!all.is_empty(), "vectors must not be empty");
+    for v in all {
+        let key = parse_cose_key_ed25519(&h(s(&v["cose_key_hex"])));
+        assert_eq!(
+            key.map(|key| hex::encode(&key)),
+            v["expected_public_key_hex"].as_str().map(str::to_string),
+            "{}",
+            s(&v["name"])
+        );
+    }
 }

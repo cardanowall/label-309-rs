@@ -1,81 +1,49 @@
-# wallet-cose fixtures
+# wallet-cose shape vectors
 
-Per-wallet `COSE_Sign1` verification fixtures driving the TS KAT test at
-`tests/wallet-cose/verify-fixtures.kat.test.ts` and its Python parity
-counterpart in the Python SDK. Six wallets (Eternl, Lace, Nami, Typhon, Yoroi,
-NuFi) × four variants (`positive`, `tampered-address`, `missing-address`,
-`wrong-network-header`) = **24 byte-pinned JSON fixtures** per tree.
+Per-wallet `COSE_Sign1` verification vectors, read by
+`tests/wallet-cose/verify-fixtures.kat.test.ts`. Six wallet families (Eternl,
+Lace, Nami, Typhon, Yoroi, NuFi) × four variants (`positive`,
+`tampered-address`, `missing-address`, `wrong-network-header`) = 24 JSON files.
 
-## Layout
+The files are copies of the `wallet-cose/` area of the Label 309 conformance
+corpus, which owns them. The Python SDK carries the same copies.
 
-| File                                      | Purpose                                                                                                                                                                         |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<wallet>-cose.json`                      | Real-capture positive fixture from the wallet's `signData`. Byte-faithful — never re-canonicalised.                                                                             |
-| `<wallet>-cose-tampered-address.json`     | Synthetic tamper: COSE_Sign1 signed by `seed_signer` whose address claim binds to a DIFFERENT pubkey. Verifier MUST emit `WALLET_ADDRESS_MISMATCH`.                             |
-| `<wallet>-cose-missing-address.json`      | Synthetic tamper: COSE_Sign1 protected-header omits the `"address"` field entirely. Verifier MUST emit `WALLET_ADDRESS_MISMATCH`.                                               |
-| `<wallet>-cose-wrong-network-header.json` | Synthetic tamper: address claim binds to the correct signer pubkey but carries a `0xe0` (testnet) network byte instead of `0xe1`. Verifier MUST emit `WALLET_ADDRESS_MISMATCH`. |
-| `_build-tampered-fixtures.test.ts`        | Regenerator script (vitest-runnable); writes the 18 tamper variants to this TS canonical tree. The Python mirror is synced separately (see below).                                                |
-| `README.md`                               | This file.                                                                                                                                                                      |
+## What the vectors are
 
-The Python SDK keeps a byte-identical mirror of this directory. The regenerator
-writes only this TS tree; after regenerating, copy the changed JSON files across
-to the Python SDK's matching directory. `pnpm check:vendored-fixtures` enforces
-byte-equality between the two trees.
+They are **synthetic shape vectors**. Each one models the CIP-30 `signData`
+wire form of the inline-`cose_key` signing path, and every key in it is derived
+from a pinned label. No wallet build produced any of these bytes, so the files
+carry no capture date, wallet version or browser string. What they pin is the
+byte shape a verifier must accept or reject, not the behaviour of a particular
+wallet release.
 
-## Capture protocol (positive fixtures)
+| File                                      | Purpose                                                                                                                                                       |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<wallet>-cose.json`                      | Positive: the protected-header `address` is the signer's own stake address. The verifier MUST accept.                                                         |
+| `<wallet>-cose-tampered-address.json`     | Negative: the `address` is built from a different key than the one that signs. The verifier MUST report `WALLET_ADDRESS_MISMATCH`.                            |
+| `<wallet>-cose-missing-address.json`      | Negative: the protected header has no `address` entry. The verifier MUST report `WALLET_ADDRESS_MISMATCH`.                                                    |
+| `<wallet>-cose-wrong-network-header.json` | Negative: the `address` holds the signer's own key hash under the testnet header byte `0xe0`, not `0xe1`. The verifier MUST report `WALLET_ADDRESS_MISMATCH`. |
+| `_build-shape-vectors.test.ts`            | The recipe: rebuilds all 24 vectors from the pinned inputs and compares them with the files.                                                                  |
 
-Positive fixtures are real wallet captures. To (re-)capture:
+All 24 vectors sign the same record body,
+`{v: 1, items: [{hashes: {'sha2-256': <32 × 0x00>}}]}`, so they share
+`record_body_cbor_hex` and `to_sign_bytes_hex`.
 
-1. Start the dev server with the capture-page flag set:
-   ```bash
-   CARDANOWALL_ENABLE_WALLET_FIXTURE_CAPTURE=true pnpm --filter @cardanowall/web dev
-   ```
-2. In a mainnet-configured browser with the relevant wallet extension
-   installed and connected to a real Cardano mainnet stake account, navigate
-   to `/en/dev/wallet-capture`.
-3. Pick the wallet → enter the wallet's human-readable version (read from
-   the extension UI; CIP-30 does not expose it) → click **Capture**.
-4. Confirm the wallet-extension prompt. The page renders a JSON preview and
-   green/red sanity-invariant badges (the five capture sanity invariants).
-   All five badges MUST read green; if any badge is red the wallet has a bug —
-   re-capture from a fresh wallet session, do NOT mutate the JSON to satisfy
-   the invariant.
-5. Click **Copy to clipboard** and paste the JSON into this directory as
-   `<wallet>-cose.json`.
-6. Copy the same file to the matching path in the Python SDK's fixtures tree.
-7. Re-run the regenerator (default mode, read-only) to confirm the
-   downstream tamper variants still match:
-   ```bash
-   pnpm vitest run tests/fixtures/wallet-cose/_build-tampered-fixtures.test.ts
-   ```
-8. Run `pnpm check:vendored-fixtures` to confirm the TS and Python trees are
-   byte-identical.
-
-The dev-capture page pins a **deterministic record body**
-(`{v: 1, items: [{hashes: {'sha2-256': <32 × 0x00>}}]}`) so all six positive
-fixtures share `record_body_cbor_hex` and `to_sign_bytes_hex`; only
-`cose_sign1_bytes_hex`, `cose_key_bytes_hex`, `stake_addr_hex`, and
-`expected_signer_pubkey_hex` vary across the six wallets.
-
-## Fixture JSON schema
-
-Canonical schema briefly:
+## Vector JSON
 
 ```jsonc
 {
-  "wallet": "eternl", // one of the six supported lowercase wallet names
-  "captured_at": "<ISO-8601>",
-  "wallet_version": "<human-readable>",
-  "wallet_api_version": "<CIP-30 apiVersion>",
-  "browser_user_agent": "<navigator.userAgent>",
-  "cardano_network": "mainnet", // mainnet only — there is no testnet path
+  "wallet": "eternl", // one of the six lowercase wallet names
+  "kind": "shape-vector",
+  "cardano_network": "mainnet",
+  "note": "<what the vector pins>",
   "record_body_cbor_hex": "<lowercase hex>",
   "to_sign_bytes_hex": "<lowercase hex; first 25 bytes = utf8('cardano-poe-record-sig-v1')>",
   "stake_addr_hex": "<29 bytes; first byte 0xe1>",
   "stake_addr_bech32": "stake1...",
-  "cose_sign1_bytes_hex": "<wallet-returned bytes, byte-faithful>",
-  "cose_key_bytes_hex": "<wallet-returned bytes, byte-faithful>",
-  "expected_signer_pubkey_hex": "<32 bytes; output of parseCoseKeyEd25519(cose_key)>",
+  "cose_sign1_bytes_hex": "<COSE_Sign1 bytes>",
+  "cose_key_bytes_hex": "<COSE_Key bytes>",
+  "expected_signer_pubkey_hex": "<32 bytes; the key inside cose_key>",
   "expected_normalized_verdict": {
     "index": 0,
     "signer_pub_hex": "<same as expected_signer_pubkey_hex>",
@@ -86,87 +54,46 @@ Canonical schema briefly:
 }
 ```
 
-Tamper-variant fixtures use a similar schema with `tamper_variant`,
-`captured_from_positive_fixture`, `tamper_signer_pubkey_hex`, and an
-`expected_normalized_verdict` carrying `ok: false`, `reason: "WALLET_ADDRESS_MISMATCH"`.
+A negative vector adds `tamper_variant` and `derived_from` (the positive file of
+the same wallet), names its signer in `tamper_signer_pubkey_hex`, and expects
+`ok: false` with `reason: "WALLET_ADDRESS_MISMATCH"`.
 
-## Synthetic-tamper construction rules
+## How the bytes are derived
 
-The tamper variants are NOT byte-mutations of real captures (that would
-trigger `SIGNATURE_INVALID` because the Ed25519 signature was computed over
-the original `Sig_structure`, see `_build-tampered-fixtures.test.ts` for the
-byte-level rationale). Instead they are deterministically synthesised from
-HKDF-derived seeds:
+A negative is not a byte mutation of a positive: flipping a byte of a signed
+message yields `SIGNATURE_INVALID`, which is a different outcome. Each vector is
+signed correctly by its own key, and only the address claim is wrong.
 
 ```text
 seed = HKDF-SHA-256(
   ikm  = utf8("cardanowall-wallet-cose-tamper-v1"),
-  salt = utf8(wallet),                  // e.g. utf8("eternl")
-  info = utf8(<variant info string>),   // see table below
+  salt = utf8(wallet),            // e.g. utf8("eternl")
+  info = utf8(<info string>),     // see the table below
   length = 32,
 )
-pub  = Ed25519.getPublicKey(seed)
+pub  = Ed25519 public key of seed
 ```
 
-| Variant                            | info strings used                                                         |
-| ---------------------------------- | ------------------------------------------------------------------------- |
-| `tampered-address`                 | `tamper-signer` (signs), `tamper-address` (Blake2b-224 → claimed address) |
-| `missing-address`                  | `missing-signer` (only — no address claim)                                |
-| `wrong-network-header`             | `wrong-network-signer` (signs + Blake2b-224 with `0xe0` prefix)           |
-| (bootstrap-only) `positive-signer` | autonomous-mode synthetic positive fixture                                |
+| Variant                | Info strings                                                           |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `positive`             | `positive-signer` (signs; its Blake2b-224 hash forms the address)      |
+| `tampered-address`     | `tamper-signer` (signs), `tamper-address` (its hash forms the address) |
+| `missing-address`      | `missing-signer` (signs; no address)                                   |
+| `wrong-network-header` | `wrong-network-signer` (signs; its hash under header byte `0xe0`)      |
 
-### Freeze rule
+These inputs are frozen together with the corpus. Changing the IKM, a salt or
+an info string changes every vector.
 
-Once the fixtures land on `dev`, the HKDF IKM string, the per-wallet salts,
-and the per-variant info strings are **frozen**. Changing any of them
-changes every committed tamper-fixture byte and breaks the cross-language
-parity check. A
-deliberate rotation requires re-running `UPDATE=1 ... _build-tampered-fixtures.test.ts`
-and re-committing all 36 mirrored files in one commit.
-
-## Regenerator (`_build-tampered-fixtures.test.ts`)
-
-Two-mode vitest-runnable script.
+## The recipe (`_build-shape-vectors.test.ts`)
 
 ```bash
-# Default — read-only validation. Recomputes tamper bytes, asserts byte-equality
-# against the on-disk fixtures in both trees. Runs in CI on every push.
-pnpm vitest run tests/fixtures/wallet-cose/_build-tampered-fixtures.test.ts
+# Default: rebuild every vector and compare it with the file on disk.
+pnpm vitest run tests/fixtures/wallet-cose/_build-shape-vectors.test.ts
 
-# UPDATE=1 — writes the 18 tamper-variant JSON files byte-identically to this
-# package's fixtures directory AND the Python SDK's mirror. Run locally after
-# a freeze rotation; commit all 36 files atomically.
-UPDATE=1 pnpm vitest run tests/fixtures/wallet-cose/_build-tampered-fixtures.test.ts
-
-# BOOTSTRAP_POSITIVE=1 — one-time autonomous-mode bootstrap that ALSO writes
-# the 6 positive fixtures synthetically. NEVER run after real wallet
-# captures land; doing so overwrites real-capture bytes with synthetic
-# placeholders. The autonomous-mode placeholders ship with
-# `captured_at: "1970-01-01T00:00:00Z"` and `wallet_version: "synthetic-placeholder"`
-# as a grep flag.
-BOOTSTRAP_POSITIVE=1 UPDATE=1 pnpm vitest run \
-  tests/fixtures/wallet-cose/_build-tampered-fixtures.test.ts
+# UPDATE=1: write the 24 files instead of comparing.
+UPDATE=1 pnpm vitest run tests/fixtures/wallet-cose/_build-shape-vectors.test.ts
 ```
 
-The cross-language parity check skips the `_build-tampered-fixtures.test.ts`
-file via its existing `*.test.ts` skip rule, so the regenerator can live
-inside the parity-gated tree without breaking the byte-equality check.
-
-## Re-capture workflow on wallet update
-
-When a wallet ships a new version that changes its `COSE_Sign1` canonical
-encoding (label sort order, indefinite-length CBOR, non-shortest integer
-form, etc.), the KAT test surfaces the regression as
-`MALFORMED_SIG_COSE_SIGN1` and CI fails — asserted by the strictness of
-`decodeCoseSign1` / `parseCoseKeyEd25519`.
-
-The reviewer either:
-
-1. Pushes the wallet vendor to fix and rolls back the wallet version; OR
-2. Amends Label 309 to accommodate the new encoding (a normative spec
-   change); OR
-3. Re-captures the positive fixture from the new wallet build using the
-   protocol above, and re-runs `UPDATE=1` to regenerate the tamper variants
-   (the tamper bytes depend on `record_body_cbor_hex`, which is pinned, so
-   tamper variants do NOT change on a wallet update unless the pinned
-   record body itself rotates).
+The default mode runs with the test suite. `UPDATE=1` is only the second half of
+a change to the conformance corpus: the corpus owns the bytes, and a copy that
+differs from it is wrong.

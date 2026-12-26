@@ -9,21 +9,25 @@
 //! cases construct their envelopes in-test: the per-slot acceptance fold
 //! (forged shadow slot), CEK-conflict rejection, honest recipient
 //! duplication, low-order epk handling, bundle dispatch, the shuffle, and the
-//! constant-time-across-slots loop accounting. Every assertion pins bytes,
+//! constant-time-across-slots loop accounting. The fixed-secret seals go
+//! through `sealed_poe::testing`, the only place that takes them. Every assertion pins bytes,
 //! plaintext, verdicts, or loop counts — never log strings.
 
 mod common;
 
 use std::collections::BTreeMap;
 
+use cardanowall::hash::sha256;
 use cardanowall::hex;
+use cardanowall::sealed_poe::testing::{
+    ecies_sealed_poe_wrap_deterministic, ecies_sealed_poe_wrap_with_rng, FixedSealSecrets,
+};
 use cardanowall::sealed_poe::{
     compute_slots_hash, ecies_sealed_poe_trial_decrypt, ecies_sealed_poe_unwrap,
-    ecies_sealed_poe_wrap_with_rng, item_hashes_hash, slots_payload_key, stream_seal,
-    Mlkem768X25519Slot, RecipientKeyBundle, SealedEnvelope, SealedKem, SealedPoeOutput,
-    SealedSlots, TrialDecryptKeys, TrialDecryptResult, UnwrapFailureReason, UnwrapKeys,
-    UnwrapProbe, UnwrapResult, WrapArgs, X25519Slot, AEAD_CHACHA20_POLY1305_STREAM64K,
-    CARDANO_POE_HKDF_INFO_SLOTS_MAC, KEM_X25519,
+    ecies_sealed_poe_wrap, item_hashes_hash, slots_payload_key, stream_seal, Mlkem768X25519Slot,
+    RecipientKeyBundle, RecipientSecretKeys, SealedEnvelope, SealedKem, SealedOpenFailureReason,
+    SealedPoeOutput, SealedSlots, TrialDecryptResult, UnwrapProbe, UnwrapResult, WrapArgs,
+    X25519Slot, AEAD_CHACHA20_POLY1305_STREAM64K, CARDANO_POE_HKDF_INFO_SLOTS_MAC, KEM_X25519,
 };
 use cardanowall::seed_derive::xwing_keygen;
 use common::{crypto_core_fixtures, read_fixture_json};
@@ -72,17 +76,20 @@ fn hashes_from(v: &Value) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// A deterministic in-test hashes map for behavioural cases.
+/// A well-formed hashes map for the cases that end before any content is
+/// read: it names no content in particular.
 fn test_hashes() -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     map.insert("sha2-256".to_string(), vec![0x5au8; 32]);
     map
 }
 
-/// A random source that refuses to be called — used everywhere a wrap is fully
-/// deterministic (every secret supplied + `skip_shuffle`).
-fn no_rng() -> impl FnMut(&mut [u8]) {
-    |_: &mut [u8]| panic!("deterministic wrap must not draw randomness")
+/// The hashes map that names `content`. Sealing refuses any other, and
+/// opening reports any other as a content mismatch.
+fn hashes_of(content: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    map.insert("sha2-256".to_string(), sha256(content).to_vec());
+    map
 }
 
 /// A simple counter-based pseudo-random fill for the property/shuffle tests,
@@ -183,19 +190,18 @@ fn check_wrap_positive(filename: &str) {
     let plaintext = b(v, "plaintext_hex");
     let hashes = hashes_from(v);
 
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: &plaintext,
-            recipient_public_keys: &recipient_publics,
             hashes: &hashes,
-            kem: Some(SealedKem::X25519),
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: Some(&ephemeral_secrets),
-            eseeds: None,
-            skip_shuffle: true,
+            recipient_public_keys: &recipient_publics,
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &cek,
+            nonce: &nonce,
+            ephemeral_secrets: &ephemeral_secrets,
+        },
     )
     .unwrap_or_else(|e| panic!("{filename}: wrap failed: {e}"));
 
@@ -255,111 +261,128 @@ fn wrap_n32() {
     check_wrap_positive("wrap-n32.json");
 }
 
-// Wrap-input validation errors are construction-only codes whose calling
-// conventions differ per SDK, so they are pinned with direct cases here rather
-// than a shared byte corpus. Each case supplies an otherwise-valid input set
-// and breaks exactly one argument. Cases that omit the cek/nonce override draw
-// them from the rng before reaching the failing validation, so the rng is live.
+// What sealing refuses, one broken argument at a time. The fixed secrets exist
+// only on the function that reproduces vectors, so their checks are driven
+// through it.
 #[test]
-fn wrap_input_validation_codes() {
-    let hashes = test_hashes();
+fn wrap_refuses_one_broken_argument_at_a_time() {
+    let plaintext = b"wrap validation";
+    let hashes = hashes_of(plaintext);
+    let empty_hashes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let other_hashes = hashes_of(&[0u8]);
     let valid_pub = fill(0x42, 32);
 
-    struct Case {
+    struct Case<'a> {
         name: &'static str,
+        hashes: &'a BTreeMap<String, Vec<u8>>,
         recipients: Vec<Vec<u8>>,
-        cek: Option<Vec<u8>>,
-        nonce: Option<Vec<u8>>,
-        ephemeral_secrets: Option<Vec<Vec<u8>>>,
-        eseeds: Option<Vec<Vec<u8>>>,
-        empty_hashes: bool,
+        cek: Vec<u8>,
+        nonce: Vec<u8>,
+        ephemeral_secrets: Vec<Vec<u8>>,
         expected: &'static str,
+        index: Option<usize>,
     }
-    let base = || Case {
+    let valid = || Case {
         name: "",
+        hashes: &hashes,
         recipients: vec![valid_pub.clone()],
-        cek: None,
-        nonce: None,
-        ephemeral_secrets: None,
-        eseeds: None,
-        empty_hashes: false,
+        cek: fill(0x01, 32),
+        nonce: fill(0x02, 24),
+        ephemeral_secrets: vec![fill(0x03, 32)],
         expected: "",
+        index: None,
     };
 
     let cases = [
         Case {
             name: "zero recipients",
             recipients: vec![],
+            ephemeral_secrets: vec![],
             expected: "ENC_SLOTS_EMPTY",
-            ..base()
+            ..valid()
         },
         Case {
-            name: "31-byte recipient public key",
-            recipients: vec![fill(0x42, 31)],
-            expected: "KEM_EPK_LENGTH_MISMATCH",
-            ..base()
+            name: "a 31-byte recipient public key, second in the list",
+            recipients: vec![valid_pub.clone(), fill(0x42, 31)],
+            ephemeral_secrets: vec![fill(0x03, 32), fill(0x04, 32)],
+            expected: "INVALID_RECIPIENT_KEY",
+            index: Some(1),
+            ..valid()
         },
         Case {
-            name: "31-byte cek",
-            cek: Some(fill(0x01, 31)),
+            name: "a small-order recipient public key",
+            recipients: vec![fill(0x00, 32)],
+            expected: "INVALID_RECIPIENT_KEY",
+            index: Some(0),
+            ..valid()
+        },
+        Case {
+            name: "a 31-byte cek",
+            cek: fill(0x01, 31),
             expected: "INVALID_CEK_LENGTH",
-            ..base()
+            ..valid()
         },
         Case {
-            name: "23-byte nonce",
-            nonce: Some(fill(0x01, 23)),
+            name: "a 23-byte nonce",
+            nonce: fill(0x01, 23),
             expected: "NONCE_LENGTH_MISMATCH",
-            ..base()
+            ..valid()
         },
         Case {
-            name: "31-byte ephemeral secret",
-            ephemeral_secrets: Some(vec![fill(0x01, 31)]),
+            name: "a 31-byte ephemeral secret",
+            ephemeral_secrets: vec![fill(0x01, 31)],
             expected: "INVALID_EPHEMERAL_SECRET_LENGTH",
-            ..base()
+            ..valid()
         },
         Case {
-            name: "ephemeral-secret count mismatch",
-            ephemeral_secrets: Some(vec![fill(0x01, 32), fill(0x02, 32)]),
+            name: "more ephemeral secrets than recipients",
+            ephemeral_secrets: vec![fill(0x01, 32), fill(0x02, 32)],
             expected: "EPHEMERAL_SECRETS_COUNT_MISMATCH",
-            ..base()
+            ..valid()
         },
         Case {
-            name: "eseeds supplied for the x25519 path",
-            eseeds: Some(vec![fill(0x01, 64)]),
-            expected: "EPHEMERAL_SECRETS_COUNT_MISMATCH",
-            ..base()
-        },
-        Case {
-            name: "empty hashes map",
-            empty_hashes: true,
+            name: "an empty hashes map",
+            hashes: &empty_hashes,
             expected: "ENC_REQUIRES_CONTENT_HASH",
-            ..base()
+            ..valid()
+        },
+        Case {
+            name: "hashes of other content",
+            hashes: &other_hashes,
+            expected: "CONTENT_HASH_MISMATCH",
+            ..valid()
         },
     ];
 
-    let empty_hashes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for case in &cases {
-        let err = ecies_sealed_poe_wrap_with_rng(
+        let err = ecies_sealed_poe_wrap_deterministic(
             WrapArgs {
-                plaintext: b"wrap validation",
+                plaintext,
+                hashes: case.hashes,
                 recipient_public_keys: &case.recipients,
-                hashes: if case.empty_hashes {
-                    &empty_hashes
-                } else {
-                    &hashes
-                },
-                kem: Some(SealedKem::X25519),
-                cek: case.cek.as_deref(),
-                nonce: case.nonce.as_deref(),
-                ephemeral_secrets: case.ephemeral_secrets.as_deref(),
-                eseeds: case.eseeds.as_deref(),
-                skip_shuffle: true,
+                kem: SealedKem::X25519,
             },
-            &mut counter_rng(0x2222_3333),
+            FixedSealSecrets {
+                cek: &case.cek,
+                nonce: &case.nonce,
+                ephemeral_secrets: &case.ephemeral_secrets,
+            },
         )
         .expect_err(case.name);
-        assert_eq!(err.code(), case.expected, "negative case {}", case.name);
+        assert_eq!(err.code(), case.expected, "{}", case.name);
+        assert_eq!(err.index, case.index, "{}", case.name);
     }
+
+    // The public function refuses the same recipient keys, with the index.
+    let err = ecies_sealed_poe_wrap(WrapArgs {
+        plaintext,
+        hashes: &hashes,
+        recipient_public_keys: &[valid_pub.clone(), valid_pub.clone(), fill(0x42, 33)],
+        kem: SealedKem::X25519,
+    })
+    .expect_err("a 33-byte key, third in the list");
+    assert_eq!(err.code(), "INVALID_RECIPIENT_KEY");
+    assert_eq!(err.index, Some(2));
 }
 
 // --------------------------------------------------------------------------
@@ -376,19 +399,18 @@ fn check_hybrid_positive(filename: &str) {
     let plaintext = b(v, "plaintext_hex");
     let hashes = hashes_from(v);
 
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: &plaintext,
-            recipient_public_keys: &recipient_publics,
             hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: None,
-            eseeds: Some(&eseeds),
-            skip_shuffle: true,
+            recipient_public_keys: &recipient_publics,
+            kem: SealedKem::Mlkem768X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &cek,
+            nonce: &nonce,
+            ephemeral_secrets: &eseeds,
+        },
     )
     .unwrap_or_else(|e| panic!("{filename}: hybrid wrap failed: {e}"));
 
@@ -440,7 +462,7 @@ fn check_hybrid_positive(filename: &str) {
             &out.envelope,
             &out.ciphertext,
             &hashes,
-            UnwrapKeys::Single(&seed),
+            RecipientSecretKeys::Single(&seed),
             None,
         )
         .expect("unwrap should not error");
@@ -478,21 +500,20 @@ fn hybrid_unwrap_of_degenerate_kem_ct_is_a_clean_non_match_not_a_panic() {
     let recipient_public = xwing_keygen(&recipient_seed).to_vec();
     let recipients = vec![recipient_public];
     let eseeds = vec![fill(0x07, 64)];
-    let hashes = test_hashes();
+    let hashes = hashes_of(b"degenerate-kem-ct regression");
 
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"degenerate-kem-ct regression",
-            recipient_public_keys: &recipients,
             hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            cek: Some(&fill(0x11, 32)),
-            nonce: Some(&fill(0x22, 24)),
-            ephemeral_secrets: None,
-            eseeds: Some(&eseeds),
-            skip_shuffle: true,
+            recipient_public_keys: &recipients,
+            kem: SealedKem::Mlkem768X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0x11, 32),
+            nonce: &fill(0x22, 24),
+            ephemeral_secrets: &eseeds,
+        },
     )
     .expect("hybrid wrap");
 
@@ -501,7 +522,7 @@ fn hybrid_unwrap_of_degenerate_kem_ct_is_a_clean_non_match_not_a_panic() {
         &out.envelope,
         &out.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&recipient_seed),
+        RecipientSecretKeys::Single(&recipient_seed),
         None,
     )
     .expect("clean unwrap");
@@ -528,14 +549,14 @@ fn hybrid_unwrap_of_degenerate_kem_ct_is_a_clean_non_match_not_a_panic() {
         &tampered,
         &out.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&recipient_seed),
+        RecipientSecretKeys::Single(&recipient_seed),
         None,
     )
     .expect("degenerate kem_ct must be a structured non-match, not an error");
     let UnwrapResult::NotMatched { reason } = result else {
         panic!("degenerate kem_ct must NOT match");
     };
-    assert_eq!(reason, UnwrapFailureReason::WrongRecipientKey);
+    assert_eq!(reason, SealedOpenFailureReason::WrongRecipientKey);
 }
 
 // --------------------------------------------------------------------------
@@ -556,7 +577,7 @@ fn check_unwrap_positive(filename: &str) {
             &envelope,
             &ciphertext,
             &hashes,
-            UnwrapKeys::Single(priv_key),
+            RecipientSecretKeys::Single(priv_key),
             None,
         )
         .unwrap_or_else(|e| panic!("{filename}: unwrap errored: {e}"));
@@ -609,9 +630,13 @@ fn unwrap_shadow_slot_pinned_vector() {
     let expected_slot = v["expected_matched_slot_idx"]
         .as_u64()
         .expect("expected_matched_slot_idx") as usize;
-    let trial =
-        ecies_sealed_poe_trial_decrypt(&envelope, &hashes, TrialDecryptKeys::Multi(&privs), None)
-            .expect("trial decrypt");
+    let trial = ecies_sealed_poe_trial_decrypt(
+        &envelope,
+        &hashes,
+        RecipientSecretKeys::Multi(&privs),
+        None,
+    )
+    .expect("trial decrypt");
     let TrialDecryptResult::Match { slot_idx, cek } = trial else {
         panic!("shadow-slot vector must match");
     };
@@ -639,7 +664,7 @@ fn unwrap_negative_matched_false_single_priv() {
             &envelope,
             &ciphertext,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None,
         )
         .unwrap_or_else(|e| panic!("{name}: should be a structured non-match, not error: {e}"));
@@ -668,7 +693,7 @@ fn unwrap_negative_raise_single_priv() {
             &envelope,
             &ciphertext,
             vector_hashes.as_ref().unwrap_or(&hashes),
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None,
         )
         .expect_err(name);
@@ -693,14 +718,14 @@ fn unwrap_negative_multipriv_mac_fail() {
         &envelope,
         &ciphertext,
         &hashes,
-        UnwrapKeys::Multi(&privs),
+        RecipientSecretKeys::Multi(&privs),
         None,
     )
     .expect("structured non-match");
     assert_eq!(
         result,
         UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::TamperedHeader
+            reason: SealedOpenFailureReason::TamperedHeader
         }
     );
 }
@@ -725,7 +750,7 @@ fn unwrap_negative_multipriv_input_validation() {
         &envelope,
         &ciphertext,
         &hashes,
-        UnwrapKeys::Multi(&privs),
+        RecipientSecretKeys::Multi(&privs),
         None,
     )
     .expect_err("wrong-length element");
@@ -740,7 +765,7 @@ fn unwrap_negative_multipriv_input_validation() {
         &envelope,
         &ciphertext,
         &hashes,
-        UnwrapKeys::Multi(&empty),
+        RecipientSecretKeys::Multi(&empty),
         None,
     )
     .expect_err("empty flat list");
@@ -765,20 +790,19 @@ fn one_slot_for(recipient_priv: &[u8], cek: &[u8], nonce: &[u8], eph: u8) -> X25
     let pub_keys = vec![cardanowall::sealed_poe::x25519_public_key(recipient_priv)
         .expect("derive recipient public key")
         .to_vec()];
-    let hashes = test_hashes();
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(b"x");
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"x",
-            recipient_public_keys: &pub_keys,
             hashes: &hashes,
-            kem: None,
-            cek: Some(cek),
-            nonce: Some(nonce),
-            ephemeral_secrets: Some(&[fill(eph, 32)]),
-            eseeds: None,
-            skip_shuffle: true,
+            recipient_public_keys: &pub_keys,
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek,
+            nonce,
+            ephemeral_secrets: &[fill(eph, 32)],
+        },
     )
     .expect("wrap one slot");
     single_x25519_slot(&out)
@@ -830,8 +854,8 @@ fn forged_shadow_slot_before_the_honest_slot_still_decrypts_under_the_honest_cek
     let honest_cek = fill(0xAA, 32);
     let attacker_cek = fill(0xBB, 32);
     let nonce: Vec<u8> = (0..24u16).map(|i| (0xE0u16 + i) as u8).collect();
-    let hashes = test_hashes();
     let plaintext = b"shadow-slot probe";
+    let hashes = hashes_of(plaintext);
 
     let forged = one_slot_for(&recipient_priv, &attacker_cek, &nonce, 0x01);
     let honest = one_slot_for(&recipient_priv, &honest_cek, &nonce, 0x02);
@@ -847,7 +871,7 @@ fn forged_shadow_slot_before_the_honest_slot_still_decrypts_under_the_honest_cek
         &envelope,
         &ciphertext,
         &hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        RecipientSecretKeys::Single(&recipient_priv),
         Some(&mut probe),
     )
     .expect("structured result");
@@ -865,7 +889,7 @@ fn forged_shadow_slot_before_the_honest_slot_still_decrypts_under_the_honest_cek
     let trial = ecies_sealed_poe_trial_decrypt(
         &envelope,
         &hashes,
-        TrialDecryptKeys::Multi(std::slice::from_ref(&recipient_priv)),
+        RecipientSecretKeys::Multi(std::slice::from_ref(&recipient_priv)),
         None,
     )
     .expect("trial decrypt");
@@ -894,7 +918,8 @@ fn two_cek_splice_decrypts_under_the_mac_keyed_cek() {
     let cek_a = fill(0xAA, 32);
     let cek_b = fill(0xBB, 32);
     let nonce: Vec<u8> = (0..24u16).map(|i| (0xE0u16 + i) as u8).collect();
-    let hashes = test_hashes();
+    let hashes = hashes_of(b"conflict-probe");
+    let dup_hashes = hashes_of(b"dup-recipient");
 
     let slot0 = one_slot_for(&recipient_priv, &cek_a, &nonce, 0x01);
     let slot1 = one_slot_for(&recipient_priv, &cek_b, &nonce, 0x02);
@@ -914,7 +939,7 @@ fn two_cek_splice_decrypts_under_the_mac_keyed_cek() {
         &envelope,
         &ciphertext,
         &hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        RecipientSecretKeys::Single(&recipient_priv),
         None,
     )
     .expect("structured result");
@@ -934,12 +959,12 @@ fn two_cek_splice_decrypts_under_the_mac_keyed_cek() {
         envelope.nonce.clone(),
         &cek_a,
         b"dup-recipient",
-        &hashes,
+        &dup_hashes,
     );
     let trial = ecies_sealed_poe_trial_decrypt(
         &dup_env,
-        &hashes,
-        TrialDecryptKeys::Multi(std::slice::from_ref(&recipient_priv)),
+        &dup_hashes,
+        RecipientSecretKeys::Multi(std::slice::from_ref(&recipient_priv)),
         None,
     )
     .expect("trial decrypt");
@@ -954,8 +979,8 @@ fn two_cek_splice_decrypts_under_the_mac_keyed_cek() {
     let dup_unwrap = ecies_sealed_poe_unwrap(
         &dup_env,
         &dup_ct,
-        &hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        &dup_hashes,
+        RecipientSecretKeys::Single(&recipient_priv),
         None,
     )
     .expect("structured result");
@@ -975,19 +1000,19 @@ fn wrap_opened_but_no_acceptance_is_tampered_header() {
     // WRONG_RECIPIENT_KEY.
     let recipient_priv = fill(0x7a, 32);
     let recipient_pub = cardanowall::sealed_poe::x25519_public_key(&recipient_priv).unwrap();
-    let hashes = test_hashes();
-    let mut wrapped = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(&fill(0xab, 16));
+    let mut wrapped = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: &fill(0xab, 16),
-            recipient_public_keys: &[recipient_pub.to_vec()],
             hashes: &hashes,
-            cek: Some(&fill(0x33, 32)),
-            nonce: Some(&fill(0x44, 24)),
-            ephemeral_secrets: Some(&[fill(0x55, 32)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[recipient_pub.to_vec()],
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0x33, 32),
+            nonce: &fill(0x44, 24),
+            ephemeral_secrets: &[fill(0x55, 32)],
+        },
     )
     .expect("wrap");
     wrapped.envelope.slots_mac[0] ^= 0xff;
@@ -996,14 +1021,14 @@ fn wrap_opened_but_no_acceptance_is_tampered_header() {
         &wrapped.envelope,
         &wrapped.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        RecipientSecretKeys::Single(&recipient_priv),
         None,
     )
     .expect("structured result");
     assert_eq!(
         result,
         UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::TamperedHeader
+            reason: SealedOpenFailureReason::TamperedHeader
         }
     );
 
@@ -1011,7 +1036,7 @@ fn wrap_opened_but_no_acceptance_is_tampered_header() {
     let trial = ecies_sealed_poe_trial_decrypt(
         &wrapped.envelope,
         &hashes,
-        TrialDecryptKeys::Multi(&[recipient_priv]),
+        RecipientSecretKeys::Multi(&[recipient_priv]),
         None,
     )
     .expect("trial decrypt");
@@ -1027,19 +1052,19 @@ fn hashes_splice_is_rejected_on_chain_side() {
     // tampered-header class.
     let recipient_priv = fill(0x7a, 32);
     let recipient_pub = cardanowall::sealed_poe::x25519_public_key(&recipient_priv).unwrap();
-    let sealed_hashes = test_hashes();
-    let wrapped = ecies_sealed_poe_wrap_with_rng(
+    let sealed_hashes = hashes_of(b"hashes-splice probe");
+    let wrapped = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"hashes-splice probe",
-            recipient_public_keys: &[recipient_pub.to_vec()],
             hashes: &sealed_hashes,
-            cek: Some(&fill(0x33, 32)),
-            nonce: Some(&fill(0x44, 24)),
-            ephemeral_secrets: Some(&[fill(0x55, 32)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[recipient_pub.to_vec()],
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0x33, 32),
+            nonce: &fill(0x44, 24),
+            ephemeral_secrets: &[fill(0x55, 32)],
+        },
     )
     .expect("wrap");
 
@@ -1048,7 +1073,7 @@ fn hashes_splice_is_rejected_on_chain_side() {
         &wrapped.envelope,
         &wrapped.ciphertext,
         &sealed_hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        RecipientSecretKeys::Single(&recipient_priv),
         None,
     )
     .expect("structured result");
@@ -1061,21 +1086,21 @@ fn hashes_splice_is_rejected_on_chain_side() {
         &wrapped.envelope,
         &wrapped.ciphertext,
         &spliced_hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        RecipientSecretKeys::Single(&recipient_priv),
         None,
     )
     .expect("structured result");
     assert_eq!(
         spliced,
         UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::TamperedHeader
+            reason: SealedOpenFailureReason::TamperedHeader
         }
     );
 
     let trial = ecies_sealed_poe_trial_decrypt(
         &wrapped.envelope,
         &spliced_hashes,
-        TrialDecryptKeys::Multi(&[recipient_priv]),
+        RecipientSecretKeys::Multi(&[recipient_priv]),
         None,
     )
     .expect("trial decrypt");
@@ -1087,19 +1112,19 @@ fn tampered_stream_ciphertext_is_tampered_ciphertext() {
     // CEK accepted, MAC verified, but the STREAM blob fails: TAMPERED_CIPHERTEXT.
     let recipient_priv = fill(0x7a, 32);
     let recipient_pub = cardanowall::sealed_poe::x25519_public_key(&recipient_priv).unwrap();
-    let hashes = test_hashes();
-    let wrapped = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(b"stream-tamper probe");
+    let wrapped = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"stream-tamper probe",
-            recipient_public_keys: &[recipient_pub.to_vec()],
             hashes: &hashes,
-            cek: Some(&fill(0x33, 32)),
-            nonce: Some(&fill(0x44, 24)),
-            ephemeral_secrets: Some(&[fill(0x55, 32)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[recipient_pub.to_vec()],
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0x33, 32),
+            nonce: &fill(0x44, 24),
+            ephemeral_secrets: &[fill(0x55, 32)],
+        },
     )
     .expect("wrap");
 
@@ -1119,14 +1144,14 @@ fn tampered_stream_ciphertext_is_tampered_ciphertext() {
             &wrapped.envelope,
             ct,
             &hashes,
-            UnwrapKeys::Single(&recipient_priv),
+            RecipientSecretKeys::Single(&recipient_priv),
             None,
         )
         .expect("structured result");
         assert_eq!(
             result,
             UnwrapResult::NotMatched {
-                reason: UnwrapFailureReason::TamperedCiphertext
+                reason: SealedOpenFailureReason::TamperedCiphertext
             },
             "{label}"
         );
@@ -1139,20 +1164,20 @@ fn large_payload_crosses_chunk_boundaries_end_to_end() {
     // wrap/unwrap path.
     let recipient_priv = fill(0x7a, 32);
     let recipient_pub = cardanowall::sealed_poe::x25519_public_key(&recipient_priv).unwrap();
-    let hashes = test_hashes();
     let plaintext: Vec<u8> = (0..(2 * 65536 + 12345)).map(|i| (i % 253) as u8).collect();
-    let wrapped = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(&plaintext);
+    let wrapped = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: &plaintext,
-            recipient_public_keys: &[recipient_pub.to_vec()],
             hashes: &hashes,
-            cek: Some(&fill(0x33, 32)),
-            nonce: Some(&fill(0x44, 24)),
-            ephemeral_secrets: Some(&[fill(0x55, 32)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[recipient_pub.to_vec()],
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0x33, 32),
+            nonce: &fill(0x44, 24),
+            ephemeral_secrets: &[fill(0x55, 32)],
+        },
     )
     .expect("wrap");
     // 3 chunks → 3 tags.
@@ -1161,7 +1186,7 @@ fn large_payload_crosses_chunk_boundaries_end_to_end() {
         &wrapped.envelope,
         &wrapped.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&recipient_priv),
+        RecipientSecretKeys::Single(&recipient_priv),
         None,
     )
     .expect("structured result");
@@ -1200,7 +1225,7 @@ fn unwrap_multipriv_current_match() {
         &c.envelope,
         &c.ciphertext,
         &c.hashes,
-        UnwrapKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("unwrap");
@@ -1228,7 +1253,7 @@ fn unwrap_multipriv_archived_match() {
         &c.envelope,
         &c.ciphertext,
         &c.hashes,
-        UnwrapKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("unwrap");
@@ -1256,14 +1281,14 @@ fn unwrap_multipriv_no_match() {
         &c.envelope,
         &c.ciphertext,
         &c.hashes,
-        UnwrapKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("unwrap");
     assert_eq!(
         result,
         UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::WrongRecipientKey
+            reason: SealedOpenFailureReason::WrongRecipientKey
         }
     );
     assert_eq!(
@@ -1284,7 +1309,7 @@ fn unwrap_multipriv_n32_k10_worst_case() {
         &c.envelope,
         &c.ciphertext,
         &c.hashes,
-        UnwrapKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("unwrap");
@@ -1316,7 +1341,7 @@ fn unwrap_multipriv_constant_time_across_slots_matrix() {
             &c.envelope,
             &c.ciphertext,
             &c.hashes,
-            UnwrapKeys::Multi(&c.privs),
+            RecipientSecretKeys::Multi(&c.privs),
             Some(&mut probe),
         )
         .expect("unwrap");
@@ -1332,7 +1357,7 @@ fn unwrap_multipriv_constant_time_across_slots_matrix() {
             assert_eq!(
                 result,
                 UnwrapResult::NotMatched {
-                    reason: UnwrapFailureReason::WrongRecipientKey
+                    reason: SealedOpenFailureReason::WrongRecipientKey
                 },
                 "{filename}"
             );
@@ -1358,7 +1383,7 @@ fn trial_decrypt_current_match_reports_slot_index() {
     let res = ecies_sealed_poe_trial_decrypt(
         &c.envelope,
         &c.hashes,
-        TrialDecryptKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("trial decrypt");
@@ -1388,7 +1413,7 @@ fn trial_decrypt_archived_match_constant_time_inner() {
     let res = ecies_sealed_poe_trial_decrypt(
         &c.envelope,
         &c.hashes,
-        TrialDecryptKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("trial decrypt");
@@ -1410,7 +1435,7 @@ fn trial_decrypt_no_match_exhausts_all_privs() {
     let res = ecies_sealed_poe_trial_decrypt(
         &c.envelope,
         &c.hashes,
-        TrialDecryptKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("trial decrypt");
@@ -1428,7 +1453,7 @@ fn trial_decrypt_n32_k10_enters_320_slots() {
     let res = ecies_sealed_poe_trial_decrypt(
         &c.envelope,
         &c.hashes,
-        TrialDecryptKeys::Multi(&c.privs),
+        RecipientSecretKeys::Multi(&c.privs),
         Some(&mut probe),
     )
     .expect("trial decrypt");
@@ -1446,7 +1471,7 @@ fn trial_decrypt_rejects_empty_flat_list() {
     let err = ecies_sealed_poe_trial_decrypt(
         &c.envelope,
         &c.hashes,
-        TrialDecryptKeys::Multi(&empty),
+        RecipientSecretKeys::Multi(&empty),
         None,
     )
     .expect_err("empty flat list");
@@ -1459,7 +1484,7 @@ fn trial_decrypt_partitioning_oracle_nonce_check() {
     let mut bad = c.envelope.clone();
     bad.nonce = vec![0u8; 20];
     let err =
-        ecies_sealed_poe_trial_decrypt(&bad, &c.hashes, TrialDecryptKeys::Multi(&c.privs), None)
+        ecies_sealed_poe_trial_decrypt(&bad, &c.hashes, RecipientSecretKeys::Multi(&c.privs), None)
             .expect_err("bad nonce");
     assert_eq!(err.code(), "NONCE_LENGTH_MISMATCH");
 }
@@ -1498,7 +1523,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1520,7 +1545,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1542,7 +1567,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1564,7 +1589,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1586,7 +1611,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1609,7 +1634,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1623,7 +1648,7 @@ fn partitioning_oracle_pre_check_order() {
             &env,
             &valid_ct,
             &hashes,
-            UnwrapKeys::Single(&priv_key),
+            RecipientSecretKeys::Single(&priv_key),
             None
         )
         .unwrap_err()
@@ -1633,11 +1658,11 @@ fn partitioning_oracle_pre_check_order() {
 }
 
 // --------------------------------------------------------------------------
-// Single-priv guard: multi-priv outer counter stays untouched (in-test)
+// A single key walks every slot (in-test)
 // --------------------------------------------------------------------------
 
 #[test]
-fn single_priv_does_not_enter_the_multi_priv_outer_loop() {
+fn a_single_key_tries_every_slot() {
     let privs: Vec<Vec<u8>> = (0..4u8).map(|i| make_priv(0x10 + i * 0x20)).collect();
     let pubs: Vec<Vec<u8>> = privs
         .iter()
@@ -1647,14 +1672,13 @@ fn single_priv_does_not_enter_the_multi_priv_outer_loop() {
                 .to_vec()
         })
         .collect();
-    let hashes = test_hashes();
+    let hashes = hashes_of(b"single-priv probe");
     let out = ecies_sealed_poe_wrap_with_rng(
         WrapArgs {
             plaintext: b"single-priv probe",
-            recipient_public_keys: &pubs,
             hashes: &hashes,
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &pubs,
+            kem: SealedKem::X25519,
         },
         &mut counter_rng(0x5151_2323),
     )
@@ -1665,7 +1689,7 @@ fn single_priv_does_not_enter_the_multi_priv_outer_loop() {
         &out.envelope,
         &out.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&privs[0]),
+        RecipientSecretKeys::Single(&privs[0]),
         Some(&mut probe),
     )
     .expect("unwrap");
@@ -1677,8 +1701,6 @@ fn single_priv_does_not_enter_the_multi_priv_outer_loop() {
     );
     // Constant-time across slots: every slot entered.
     assert_eq!(probe.inner.count, 4);
-    // The single-priv path must NOT enter the multi-priv outer loop.
-    assert_eq!(probe.outer.count, 0);
 }
 
 // --------------------------------------------------------------------------
@@ -1703,22 +1725,27 @@ fn wrap_two_recipients(plaintext: &[u8], hashes: &BTreeMap<String, Vec<u8>>) -> 
             .unwrap()
             .to_vec(),
     ];
-    ecies_sealed_poe_wrap_with_rng(
+    // Fixed secrets keep the slots in the order of the recipients, which the
+    // caller relies on.
+    ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext,
-            recipient_public_keys: &pubs,
             hashes,
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &pubs,
+            kem: SealedKem::X25519,
         },
-        &mut counter_rng(0xabcd_ef01),
+        FixedSealSecrets {
+            cek: &fill(0x33, 32),
+            nonce: &fill(0x44, 24),
+            ephemeral_secrets: &[fill(0x61, 32), fill(0x62, 32)],
+        },
     )
     .expect("wrap")
 }
 
 #[test]
 fn low_order_epk_is_a_non_match_never_a_throw() {
-    let hashes = test_hashes();
+    let hashes = hashes_of(b"all-low-order");
     for epk_hex in LOW_ORDER_EPKS {
         let low_order = hex::decode(epk_hex).unwrap();
         // Per-slot KEK uniqueness forbids two slots sharing the same epk, so the
@@ -1745,10 +1772,9 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
         let out = ecies_sealed_poe_wrap_with_rng(
             WrapArgs {
                 plaintext: b"all-low-order",
-                recipient_public_keys: &pubs,
                 hashes: &hashes,
-                skip_shuffle: true,
-                ..Default::default()
+                recipient_public_keys: &pubs,
+                kem: SealedKem::X25519,
             },
             &mut counter_rng(0x1234_5678),
         )
@@ -1777,7 +1803,7 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
             &env,
             &out.ciphertext,
             &hashes,
-            UnwrapKeys::Single(&stranger),
+            RecipientSecretKeys::Single(&stranger),
             None,
         )
         .expect("must not error");
@@ -1788,7 +1814,7 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
             &env,
             &out.ciphertext,
             &hashes,
-            UnwrapKeys::Multi(&[make_priv(0x99), make_priv(0xcd)]),
+            RecipientSecretKeys::Multi(&[make_priv(0x99), make_priv(0xcd)]),
             None,
         )
         .expect("must not error");
@@ -1798,7 +1824,7 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
         let res = ecies_sealed_poe_trial_decrypt(
             &env,
             &hashes,
-            TrialDecryptKeys::Multi(&[make_priv(0x99)]),
+            RecipientSecretKeys::Multi(&[make_priv(0x99)]),
             None,
         )
         .expect("must not error");
@@ -1807,6 +1833,7 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
         // Legitimate slot 0 + low-order slot 1: slot 0 still wrap-opens, but
         // the clobbered slot set breaks the transcript so nothing is accepted
         // → TAMPERED_HEADER (not a crash, not WRONG_RECIPIENT_KEY).
+        let hashes = hashes_of(b"low-order-epk-regression");
         let out = wrap_two_recipients(b"low-order-epk-regression", &hashes);
         let SealedSlots::X25519(slots) = &out.envelope.slots else {
             unreachable!()
@@ -1834,14 +1861,14 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
             &env,
             &out.ciphertext,
             &hashes,
-            UnwrapKeys::Single(&make_priv(0x20)),
+            RecipientSecretKeys::Single(&make_priv(0x20)),
             Some(&mut probe),
         )
         .expect("must not error");
         assert_eq!(
             res,
             UnwrapResult::NotMatched {
-                reason: UnwrapFailureReason::TamperedHeader
+                reason: SealedOpenFailureReason::TamperedHeader
             },
             "{epk_hex}: clobbered sibling slot"
         );
@@ -1858,19 +1885,19 @@ fn low_order_epk_is_a_non_match_never_a_throw() {
 fn bundle_dispatch_classical_envelope() {
     let recipient_priv = fill(0x21, 32);
     let recipient_pub = cardanowall::sealed_poe::x25519_public_key(&recipient_priv).unwrap();
-    let hashes = test_hashes();
-    let sealed = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(b"bundle-dispatch-roundtrip");
+    let sealed = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"bundle-dispatch-roundtrip",
-            recipient_public_keys: &[recipient_pub.to_vec()],
             hashes: &hashes,
-            cek: Some(&fill(0x33, 32)),
-            nonce: Some(&fill(0x44, 24)),
-            ephemeral_secrets: Some(&[fill(0x55, 32)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[recipient_pub.to_vec()],
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0x33, 32),
+            nonce: &fill(0x44, 24),
+            ephemeral_secrets: &[fill(0x55, 32)],
+        },
     )
     .expect("wrap");
 
@@ -1879,7 +1906,7 @@ fn bundle_dispatch_classical_envelope() {
         &sealed.envelope,
         &sealed.ciphertext,
         &hashes,
-        UnwrapKeys::Bundle(&RecipientKeyBundle {
+        RecipientSecretKeys::Bundle(&RecipientKeyBundle {
             x25519_private_keys: vec![recipient_priv.clone()],
             mlkem768x25519_secret_seeds: vec![fill(0xfe, 32)],
         }),
@@ -1897,14 +1924,14 @@ fn bundle_dispatch_classical_envelope() {
     let flat = ecies_sealed_poe_trial_decrypt(
         &sealed.envelope,
         &hashes,
-        TrialDecryptKeys::Multi(std::slice::from_ref(&recipient_priv)),
+        RecipientSecretKeys::Multi(std::slice::from_ref(&recipient_priv)),
         None,
     )
     .expect("trial");
     let bundled = ecies_sealed_poe_trial_decrypt(
         &sealed.envelope,
         &hashes,
-        TrialDecryptKeys::Bundle(&RecipientKeyBundle {
+        RecipientSecretKeys::Bundle(&RecipientKeyBundle {
             x25519_private_keys: vec![recipient_priv.clone()],
             mlkem768x25519_secret_seeds: vec![],
         }),
@@ -1919,7 +1946,7 @@ fn bundle_dispatch_classical_envelope() {
         &sealed.envelope,
         &sealed.ciphertext,
         &hashes,
-        UnwrapKeys::Bundle(&RecipientKeyBundle {
+        RecipientSecretKeys::Bundle(&RecipientKeyBundle {
             x25519_private_keys: vec![],
             mlkem768x25519_secret_seeds: vec![fill(0x01, 32)],
         }),
@@ -1929,13 +1956,13 @@ fn bundle_dispatch_classical_envelope() {
     assert_eq!(
         res,
         UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::WrongRecipientKey
+            reason: SealedOpenFailureReason::WrongRecipientKey
         }
     );
     let trial = ecies_sealed_poe_trial_decrypt(
         &sealed.envelope,
         &hashes,
-        TrialDecryptKeys::Bundle(&RecipientKeyBundle::default()),
+        RecipientSecretKeys::Bundle(&RecipientKeyBundle::default()),
         None,
     )
     .expect("trial");
@@ -1947,20 +1974,19 @@ fn bundle_dispatch_hybrid_envelope() {
     let seed = fill(0x11, 32);
     let seed_arr: [u8; 32] = seed.clone().try_into().unwrap();
     let public_key = xwing_keygen(&seed_arr);
-    let hashes = test_hashes();
-    let sealed = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(b"bundle-dispatch-roundtrip");
+    let sealed = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"bundle-dispatch-roundtrip",
-            recipient_public_keys: &[public_key.to_vec()],
             hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            cek: Some(&fill(0xab, 32)),
-            nonce: Some(&fill(0xcd, 24)),
-            eseeds: Some(&[fill(0xe0, 64)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[public_key.to_vec()],
+            kem: SealedKem::Mlkem768X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0xab, 32),
+            nonce: &fill(0xcd, 24),
+            ephemeral_secrets: &[fill(0xe0, 64)],
+        },
     )
     .expect("wrap");
 
@@ -1969,7 +1995,7 @@ fn bundle_dispatch_hybrid_envelope() {
         &sealed.envelope,
         &sealed.ciphertext,
         &hashes,
-        UnwrapKeys::Bundle(&RecipientKeyBundle {
+        RecipientSecretKeys::Bundle(&RecipientKeyBundle {
             x25519_private_keys: vec![fill(0x99, 32)],
             mlkem768x25519_secret_seeds: vec![seed.clone()],
         }),
@@ -1987,7 +2013,7 @@ fn bundle_dispatch_hybrid_envelope() {
     let trial = ecies_sealed_poe_trial_decrypt(
         &sealed.envelope,
         &hashes,
-        TrialDecryptKeys::Bundle(&RecipientKeyBundle {
+        RecipientSecretKeys::Bundle(&RecipientKeyBundle {
             x25519_private_keys: vec![fill(0x21, 32)],
             mlkem768x25519_secret_seeds: vec![],
         }),
@@ -2007,21 +2033,20 @@ fn hybrid_slots_mac_covers_kem_ct() {
     let seed_b = fill(0x22, 32);
     let pub_a = xwing_keygen(&seed_a.clone().try_into().unwrap());
     let pub_b = xwing_keygen(&seed_b.clone().try_into().unwrap());
-    let hashes = test_hashes();
+    let hashes = hashes_of(b"hybrid-slots-mac-kem-ct-coverage");
 
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"hybrid-slots-mac-kem-ct-coverage",
-            recipient_public_keys: &[pub_a.to_vec(), pub_b.to_vec()],
             hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            cek: Some(&fill(0xab, 32)),
-            nonce: Some(&fill(0xcd, 24)),
-            eseeds: Some(&[fill(0xe1, 64), fill(0xe2, 64)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[pub_a.to_vec(), pub_b.to_vec()],
+            kem: SealedKem::Mlkem768X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0xab, 32),
+            nonce: &fill(0xcd, 24),
+            ephemeral_secrets: &[fill(0xe1, 64), fill(0xe2, 64)],
+        },
     )
     .expect("wrap");
 
@@ -2030,7 +2055,7 @@ fn hybrid_slots_mac_covers_kem_ct() {
         &out.envelope,
         &out.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&seed_a),
+        RecipientSecretKeys::Single(&seed_a),
         None,
     )
     .expect("unwrap");
@@ -2058,14 +2083,14 @@ fn hybrid_slots_mac_covers_kem_ct() {
         &tampered,
         &out.ciphertext,
         &hashes,
-        UnwrapKeys::Single(&seed_a),
+        RecipientSecretKeys::Single(&seed_a),
         None,
     )
     .expect("unwrap");
     assert_eq!(
         res,
         UnwrapResult::NotMatched {
-            reason: UnwrapFailureReason::TamperedHeader
+            reason: SealedOpenFailureReason::TamperedHeader
         }
     );
 }
@@ -2074,20 +2099,19 @@ fn hybrid_slots_mac_covers_kem_ct() {
 fn hybrid_kem_ct_length_mismatch_is_rejected_before_decap() {
     let seed = fill(0x31, 32);
     let public_key = xwing_keygen(&seed.clone().try_into().unwrap());
-    let hashes = test_hashes();
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let hashes = hashes_of(b"");
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: b"",
-            recipient_public_keys: &[public_key.to_vec()],
             hashes: &hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            cek: Some(&fill(0xab, 32)),
-            nonce: Some(&fill(0xcd, 24)),
-            eseeds: Some(&[fill(0xe0, 64)]),
-            skip_shuffle: true,
-            ..Default::default()
+            recipient_public_keys: &[public_key.to_vec()],
+            kem: SealedKem::Mlkem768X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &fill(0xab, 32),
+            nonce: &fill(0xcd, 24),
+            ephemeral_secrets: &[fill(0xe0, 64)],
+        },
     )
     .expect("wrap");
 
@@ -2117,7 +2141,7 @@ fn hybrid_kem_ct_length_mismatch_is_rejected_before_decap() {
             &tampered,
             &out.ciphertext,
             &hashes,
-            UnwrapKeys::Single(&seed),
+            RecipientSecretKeys::Single(&seed),
             None,
         )
         .expect_err("kem_ct length mismatch");
@@ -2140,14 +2164,14 @@ fn production_roundtrip_every_recipient_with_shuffle() {
                 .to_vec()
         })
         .collect();
-    let hashes = test_hashes();
     let plaintext = b"shuffle production path roundtrip";
+    let hashes = hashes_of(plaintext);
     let out = ecies_sealed_poe_wrap_with_rng(
         WrapArgs {
             plaintext,
-            recipient_public_keys: &pubs,
             hashes: &hashes,
-            ..Default::default()
+            recipient_public_keys: &pubs,
+            kem: SealedKem::X25519,
         },
         &mut counter_rng(0x9999_1234),
     )
@@ -2157,7 +2181,7 @@ fn production_roundtrip_every_recipient_with_shuffle() {
             &out.envelope,
             &out.ciphertext,
             &hashes,
-            UnwrapKeys::Single(priv_key),
+            RecipientSecretKeys::Single(priv_key),
             None,
         )
         .expect("unwrap");
@@ -2181,16 +2205,16 @@ fn shuffle_permutes_recipient_positions_across_runs() {
                 .to_vec()
         })
         .collect();
-    let hashes = test_hashes();
+    let hashes = hashes_of(b"shuffle-by-recipient-position");
     let mut rng = counter_rng(0xfeed_face_dead_beef);
     let mut orderings = std::collections::HashSet::new();
     for _ in 0..1000 {
         let out = ecies_sealed_poe_wrap_with_rng(
             WrapArgs {
                 plaintext: b"shuffle-by-recipient-position",
-                recipient_public_keys: &pubs,
                 hashes: &hashes,
-                ..Default::default()
+                recipient_public_keys: &pubs,
+                kem: SealedKem::X25519,
             },
             &mut rng,
         )
@@ -2218,7 +2242,7 @@ fn recipient_positions(
             let res = ecies_sealed_poe_trial_decrypt(
                 &out.envelope,
                 hashes,
-                TrialDecryptKeys::Multi(std::slice::from_ref(priv_key)),
+                RecipientSecretKeys::Multi(std::slice::from_ref(priv_key)),
                 None,
             )
             .expect("trial");

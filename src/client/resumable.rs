@@ -1,57 +1,85 @@
 //! The resumable / chunked upload helper.
 //!
-//! [`upload_resumable`] is the additive, threshold-gated counterpart to the
-//! single-shot [`uploads`](crate::client::PoeNamespace::uploads). It exists for
-//! one reason: a single request body is commonly capped at ~100 MB by a CDN or
-//! reverse proxy, so a file larger than that cannot ride the single-shot
-//! multipart `POST`. The helper splits a large file into chunks the gateway
-//! reassembles, and resumes a dropped transfer instead of restarting it.
+//! [`upload_resumable`] uploads one blob and returns its storage URI. It
+//! exists for one reason: a single request body is commonly capped at ~100 MB
+//! by a CDN or reverse proxy, so a larger file cannot ride one multipart
+//! `POST`. The helper splits a large file into chunks the gateway reassembles,
+//! and continues a dropped transfer instead of starting it again.
 //!
 //! Path selection is by size:
 //!
 //! - A source at or below the threshold (default
-//!   [`DEFAULT_RESUMABLE_THRESHOLD_BYTES`]) rides the existing single-shot
-//!   `uploads` path unchanged — the resumable helper adds nothing and changes
-//!   nothing for small files.
+//!   [`DEFAULT_RESUMABLE_THRESHOLD_BYTES`]) goes out as one single-shot
+//!   `POST /poe/uploads`.
 //! - A larger source runs the content-addressed session flow: declare the
-//!   whole-file SHA-256 + size up front (which unlocks dedup and affordability
-//!   before any bytes flow), `PUT` each chunk under its own integrity digest, then
-//!   `complete` to assemble + hand the file into the gateway's normal storage
-//!   pipeline.
+//!   whole-file SHA-256 and size up front (which lets the gateway recognise
+//!   content it already holds and check the balance before any byte flows),
+//!   `PUT` each chunk under its own integrity digest, then `complete` to have
+//!   the gateway assemble the file and store it.
+//!
+//! ## Repeating a request is safe
+//!
+//! The gateway stores content under its hash: the same bytes for the same
+//! account are stored and charged once, and an upload of bytes that are
+//! already on their way attaches to the one in flight. So every request of an
+//! upload except the session create can be sent again, and is, under the
+//! client's one retry policy (see [`DEFAULT_MAX_RETRIES`]). No idempotency key
+//! is involved; the helper sends one only when the caller supplies it.
+//!
+//! ## What happens to the session when an upload stops
+//!
+//! A session holds the chunks sent so far, which is work a caller does not
+//! want to repeat. It is deleted only when it cannot be useful any more: the
+//! caller cancelled, the gateway said that the session itself is over (it
+//! expired, it is unknown, or its bytes did not match the digest it was
+//! opened for), or the gateway gave up on storing its bytes. In every other
+//! case it stays, the error names it
+//! ([`ResumableUploadError::resumable_session`]), and passing that id as
+//! [`ResumableUploadInput::resume_session_id`] sends only what is missing:
+//!
+//! - The retries ran out, the source could not be read, or an answer was not
+//!   usable: the error is [`ResumableUploadErrorKind::Interrupted`], whichever
+//!   request it happened on, and its cause says what failed.
+//! - The gateway refused a request for a reason of its own: a wrong key, an
+//!   empty balance, a missing permission, an idempotency key that was used
+//!   before. That is no verdict on the session, so the typed HTTP error is
+//!   returned at once and the session is left for the caller to continue once
+//!   the request is put right.
 //!
 //! ## Whole-file hashing is streamed
 //!
-//! The declared digest is computed in one bounded-memory pass over the source so
-//! a multi-GB file is never held in memory. A path source is read in fixed-size
-//! reads; an in-memory source hashes its slice directly.
+//! The declared digest is computed in one bounded-memory pass over the source,
+//! so a multi-GB file is never held in memory. A chunk is read into one buffer
+//! that is reused for the next.
 //!
 //! ## Chunks are sent sequentially
 //!
-//! The gateway's positional-write protocol permits chunks to arrive out of order
-//! and in parallel, and a browser is expected to run a few parallel `PUT`s to
-//! saturate its uplink. This SDK is deliberately blocking and routes every
-//! request through one shared, non-`Send`/`Sync` egress (the same single
-//! outbound path the verifier uses, so the deny-host / SSRF / protocol guards
-//! apply uniformly). Spawning chunk uploads across threads would force a
-//! `Send + Sync` bound onto the transport trait, a breaking change rippling
-//! through every namespace and the test stubs, for a throughput win the blocking
-//! posture does not target. So chunks are sent **one at a time**, each retried on
-//! a transient failure. The resilience the protocol promises — never re-sending a
-//! received chunk, resuming a dropped transfer from the `missing` set — is fully
-//! preserved; only the within-session parallelism is dropped, which a caller that
-//! needs it can recover by driving the wire protocol directly.
+//! The protocol lets chunks arrive out of order and in parallel. This client
+//! is blocking and sends them one at a time: a caller that needs parallel
+//! lanes can drive the wire protocol directly.
 
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::client::errors::Label309HttpError;
 use crate::client::http::{
-    decode, into_http_error, json_headers, send, send_raw, ClientError, NamespaceConfig,
+    decode, encode_path_segment, ensure_ok, http_error, is_header_value, Answer, ClientError,
+    MalformedResponseError, NamespaceConfig, Request,
 };
-use crate::client::transport::{MultipartField, RequestBody};
+use crate::client::retry::{Attempt, Retry, Stopped, DEFAULT_MAX_RETRIES};
+use crate::client::transport::{ClientResponse, MultipartField, RequestBody};
 use crate::client::types::{
     ResumableSource, ResumableUploadInput, ResumableUploadResult, UploadAttemptStatus, UploadEntry,
     UploadError, UploadProgress, UploadSessionChunkAck, UploadSessionCreated,
     UploadSessionDeduplicated, UploadSessionStatus, UploadsResponse,
 };
+use crate::poe_standard::is_arweave_tx_uri;
 use crate::verifier::fetch::HttpMethod;
-use sha2::{Digest, Sha256};
 
 /// The default switch-to-chunked threshold: 48 MiB.
 ///
@@ -67,515 +95,369 @@ pub const DEFAULT_RESUMABLE_THRESHOLD_BYTES: u64 = 50_331_648;
 /// request, never an override of the server ceiling.
 pub const DEFAULT_RESUMABLE_CHUNK_BYTES: u64 = 50_331_648;
 
-/// The number of times a single chunk `PUT` is retried on a transient failure
-/// before the upload gives up. A re-`PUT` of the same bytes is idempotent on the
-/// server, so a retry is always safe.
-const CHUNK_RETRY_ATTEMPTS: u32 = 3;
+/// The wait between two reads of an upload attempt that is still being
+/// stored. A real storage commit takes seconds, so the reads are paced rather
+/// than spun.
+const ATTEMPT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The interval between attempt-status polls.
-///
-/// A real Turbo/Arweave commit stays `reserved` for seconds, so the helper must
-/// pause between polls rather than spin: a tight loop would burn the entire
-/// budget in milliseconds and reject a valid upload that simply has not committed
-/// yet. The blocking egress serialises the requests, so a plain thread-sleep is
-/// the right pacing primitive here.
-const ATTEMPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
+/// How many times an upload attempt is read before the helper stops waiting
+/// (ten minutes at the interval above). The attempt is not lost when this runs
+/// out: it keeps going on the gateway and the error names it.
+const ATTEMPT_POLLS: u32 = 600;
 
-/// The total wall-clock budget for polling an accepted attempt to a terminal
-/// state. Only after this genuinely elapses without reaching `committed` or
-/// `released` does the helper give up. At [`ATTEMPT_POLL_INTERVAL`] this allows
-/// ~600 polls, matching the long-running-commit window the storage backend can
-/// take to durably persist a large data item.
-const ATTEMPT_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How many times a `complete` that the gateway answers with
+/// `409 incomplete-upload` is followed by sending the chunks it reports
+/// missing and completing again. The bound keeps a gateway that never stops
+/// reporting gaps from holding the caller forever.
+const COMPLETE_RESEND_ROUNDS: u32 = 2;
 
-/// The number of times `complete` is re-attempted after a `409 incomplete-upload`.
-/// Each retry re-reads the session, re-sends the reported missing chunks, then
-/// completes again. A bounded budget avoids an unbounded resend loop against a
-/// gateway that keeps reporting an incomplete upload despite resends.
-const COMPLETE_RETRY_ATTEMPTS: u32 = 2;
+/// The per-file error code a gateway uses for "the storage backend cannot take
+/// this file right now".
+const UPLOAD_CODE_SERVICE_UNAVAILABLE: &str = "service-unavailable";
 
-/// The granularity at which the attempt-poll wait re-checks the cancel
-/// predicate. The full poll interval is slept in slices of this size so a cancel
-/// mid-wait is honoured promptly rather than after a whole interval, without
-/// busy-spinning.
-const CANCEL_POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const UPLOADS_ENDPOINT: &str = "/poe/uploads";
+const SESSIONS_ENDPOINT: &str = "/poe/uploads/sessions";
+const ATTEMPTS_ENDPOINT: &str = "/poe/uploads/attempts";
+const OCTET_STREAM: &str = "application/octet-stream";
 
-/// The error a resumable upload returns.
+/// The storage backend the publish helpers upload to.
+const STORAGE_TARGET_ARWEAVE: &str = "arweave";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// The error a resumable upload returns: what went wrong, and where the upload
+/// stood when it did.
+#[derive(Debug)]
+pub struct ResumableUploadError {
+    /// What went wrong.
+    pub kind: ResumableUploadErrorKind,
+    /// The session the upload ran in, when it got as far as having one.
+    ///
+    /// Whether it can still be continued is what
+    /// [`resumable_session`](Self::resumable_session) answers. After a cancel,
+    /// an answer that ended the session or a failed storage attempt the
+    /// client deleted it, unless [`abandon_error`](Self::abandon_error) says
+    /// that failed.
+    pub session_id: Option<String>,
+    /// The upload attempt the gateway opened for the bytes, when one is known.
+    /// Uploading the same bytes again attaches to it while it is in flight.
+    pub attempt_id: Option<String>,
+    /// Set when the client tried to delete the session and could not. The
+    /// session then stays on the gateway until it expires;
+    /// [`abandon_upload_session`](crate::client::PoeNamespace::abandon_upload_session)
+    /// sends the delete again. The failure is reported here, next to `kind`,
+    /// so it never stands in for the reason the upload stopped.
+    pub abandon_error: Option<Box<ClientError>>,
+}
+
+impl ResumableUploadError {
+    /// The session to pass as [`ResumableUploadInput::resume_session_id`] to
+    /// continue this upload, when it stopped in a way that left one worth
+    /// continuing: it holds every chunk sent so far.
+    #[must_use]
+    pub fn resumable_session(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Interrupted(_) | Kind::AttemptPollTimeout => self.session_id.as_deref(),
+            Kind::Http(ClientError::Http(error))
+                if !ends_session(error, self.attempt_id.as_deref()) =>
+            {
+                self.session_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The problem codes with which a gateway says that a session is over: its
+/// bytes did not match the digest it was opened for, the storage provider will
+/// not have them, it expired, or it is not there.
+const SESSION_OVER_CODES: [&str; 4] = [
+    "sha256-mismatch",
+    "storage-rejected",
+    "session-expired",
+    "not-found",
+];
+
+/// Whether an HTTP refusal says that the session is over. Any other refusal
+/// is about the request it answered (the key, the balance, a reused
+/// idempotency key, a malformed chunk) and leaves the session as it was. The
+/// HTTP status cannot tell the two apart: a 409 is a reused idempotency key as
+/// well as a chunk that conflicts. A refusal met while following a storage
+/// attempt is about the attempt, whatever its code.
+fn ends_session(error: &Label309HttpError, attempt_id: Option<&str>) -> bool {
+    attempt_id.is_none() && SESSION_OVER_CODES.contains(&error.code())
+}
+
+impl std::fmt::Display for ResumableUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)?;
+        if let Some(session_id) = &self.session_id {
+            write!(f, " (session {session_id})")?;
+        }
+        if let Some(attempt_id) = &self.attempt_id {
+            write!(f, " (attempt {attempt_id})")?;
+        }
+        if let Some(error) = &self.abandon_error {
+            write!(f, "; the session could not be deleted: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ResumableUploadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.kind)
+    }
+}
+
+impl From<ResumableUploadErrorKind> for ResumableUploadError {
+    fn from(kind: ResumableUploadErrorKind) -> Self {
+        Self {
+            kind,
+            session_id: None,
+            attempt_id: None,
+            abandon_error: None,
+        }
+    }
+}
+
+/// What went wrong in a resumable upload.
 #[derive(Debug, thiserror::Error)]
-pub enum ResumableUploadError {
-    /// An HTTP/transport error from the gateway.
+pub enum ResumableUploadErrorKind {
+    /// A request failed and the upload cannot go on from it: the gateway
+    /// refused it for good (a typed RFC 7807 error), or a request that is
+    /// never repeated (the session create) did not get through.
+    ///
+    /// A refusal leaves the session, and
+    /// [`ResumableUploadError::resumable_session`] names it, unless its
+    /// problem code says that the session itself is over (`sha256-mismatch`,
+    /// `storage-rejected`, `session-expired`, `not-found`): then the session
+    /// is deleted.
     #[error(transparent)]
     Http(#[from] ClientError),
     /// The source could not be read (a missing path, a permissions failure, a
-    /// truncated read).
+    /// file that ended early).
     #[error("upload source could not be read: {0}")]
     Source(String),
-    /// The source is shorter than the server-declared chunk grid: a chunk read
-    /// fell at or past the end of the local bytes. This happens on a resume whose
-    /// in-memory source no longer covers the originally declared `total_bytes`
-    /// (e.g. a truncated buffer). It is recoverable for the caller to handle, not
-    /// a reason to panic the process.
-    #[error("upload source is shorter than the declared grid: chunk {index} at offset {offset} is past the {source_len}-byte source")]
-    SourceTruncated {
-        /// The chunk index that could not be read.
-        index: u32,
-        /// The byte offset the chunk grid placed this index at.
-        offset: u64,
-        /// The actual length of the local source.
-        source_len: u64,
-    },
     /// The account cannot fund the chargeable bytes (the create-time `402`). The
     /// verbatim gateway problem document is carried for the caller to surface.
     #[error("insufficient funds for the upload: {0}")]
-    InsufficientFunds(Box<crate::client::errors::Label309HttpError>),
-    /// The upload reached a terminal failure (the gateway released the attempt
-    /// without committing the bytes).
+    InsufficientFunds(Box<Label309HttpError>),
+    /// The upload reached a terminal failure: the gateway gave up on storing
+    /// the bytes, or the session being resumed had failed or expired.
     #[error("the upload failed: {0}")]
     Failed(String),
-    /// The single-shot path returned a per-file rejection. The verbatim per-file
-    /// `code` + `detail` are carried so the publish helpers can re-surface the
-    /// exact diagnostic the single-shot `/uploads` route emitted, rather than a
-    /// flattened synthetic one.
+    /// The gateway refused the file of a single-shot upload. The per-file
+    /// `code` and `detail` are carried as the gateway sent them.
     #[error("the upload was rejected: {}: {}", .0.code, .0.detail)]
     UploadRejected(UploadError),
-    /// A response body could not be parsed into its expected shape.
-    #[error("failed to parse a gateway response: {0}")]
-    Decode(String),
-    /// The protocol reached a state the helper cannot make progress from (e.g.
-    /// `complete` returned neither a URI nor an attempt to poll).
-    #[error("the upload protocol reached an unexpected state: {0}")]
-    Protocol(String),
-    /// The caller's `cancel` predicate requested cancellation. When a session had
-    /// already been created the helper attempted to abandon it before returning
-    /// this; a failure of that abandon surfaces as [`Self::AbandonFailed`]
-    /// instead, so a plain `Cancelled` means no session was left dangling (or no
-    /// session existed yet).
+    /// The caller's `cancel` predicate requested cancellation.
     #[error("the upload was cancelled by the caller")]
     Cancelled,
-    /// The caller cancelled, but the best-effort abandon of the live session
-    /// failed. The `session_id` is carried so the caller can retry the abandon
-    /// (`DELETE /poe/uploads/sessions/{session_id}`) rather than leak the
-    /// session.
-    #[error("the upload was cancelled but abandoning session {session_id} failed: {source}")]
-    AbandonFailed {
-        /// The id of the session that could not be abandoned.
-        session_id: String,
-        /// The underlying abandon failure.
-        source: Box<ClientError>,
-    },
+    /// The upload stopped before its end for a reason that says nothing
+    /// against the upload itself (the retries ran out, the source could not be
+    /// read, an answer was not usable), and what it reached is still on the
+    /// gateway. With a [`ResumableUploadError::session_id`], resume it by
+    /// passing that id as [`ResumableUploadInput::resume_session_id`]. With
+    /// only an [`attempt_id`](ResumableUploadError::attempt_id), upload the
+    /// same bytes again: the gateway attaches them to the attempt in flight.
+    /// The cause is what stopped it.
+    #[error("the upload stopped before its end and can be continued: {0}")]
+    Interrupted(#[source] Box<ResumableUploadErrorKind>),
+    /// The source is not the one the caller named. Its digest is not the one
+    /// the caller gave ([`ResumableUploadInput::expected_sha256`]), on a fresh
+    /// upload as on a resume; or it is passed to a resume and its size or the
+    /// digest the caller gave is not that of the session. Nothing was sent:
+    /// no bytes, no session was opened, and a session being resumed is
+    /// untouched. The text says which of these it was.
+    #[error("the source is not the one the caller named, and nothing was sent: {0}")]
+    SourceMismatch(String),
+    /// The gateway says the file is stored, but names other content, another
+    /// length or no address of the storage it was sent to. The file may be
+    /// stored and charged; what the answer names is not it. The text says
+    /// which of these it was.
+    #[error("the gateway answered with something that is no receipt for the upload: {0}")]
+    InvalidReceipt(String),
+    /// The gateway was still storing the bytes when the helper stopped
+    /// waiting. The attempt goes on; [`ResumableUploadError::attempt_id`]
+    /// names it, and a session it belongs to is left in place.
+    #[error("the gateway was still storing the upload when the client stopped waiting")]
+    AttemptPollTimeout,
+    /// The caller could not record the upload session
+    /// ([`SubmitSealedInput::on_upload_session`](crate::client::SubmitSealedInput::on_upload_session)),
+    /// so nothing was sent into it. The error is what the callback returned.
+    #[error("the callback that records the upload session failed: {0}")]
+    SessionCallback(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
+
+use ResumableUploadErrorKind as Kind;
+
+/// Where an upload stands, for the error it may raise.
+#[derive(Clone, Copy, Default)]
+struct Place<'a> {
+    session_id: Option<&'a str>,
+    attempt_id: Option<&'a str>,
+}
+
+/// An error at `place` that leaves the session as it is and reports `kind`
+/// unchanged.
+fn error_at(kind: Kind, place: Place<'_>) -> ResumableUploadError {
+    ResumableUploadError {
+        kind,
+        session_id: place.session_id.map(str::to_string),
+        attempt_id: place.attempt_id.map(str::to_string),
+        abandon_error: None,
+    }
+}
+
+/// An error at `place` for a failure that leaves the upload's state on the
+/// gateway intact. With a session or an attempt the upload can be continued,
+/// which is what `Interrupted` tells the caller; with neither there is nothing
+/// to continue and the cause stands alone.
+fn interrupted_at(cause: Kind, place: Place<'_>) -> ResumableUploadError {
+    let kind = if place.session_id.is_some() || place.attempt_id.is_some() {
+        Kind::Interrupted(Box::new(cause))
+    } else {
+        cause
+    };
+    error_at(kind, place)
+}
+
+/// The error for a 2xx on `endpoint` whose body parsed but cannot be right.
+fn unusable(http_status: u16, endpoint: &str) -> Kind {
+    Kind::Http(ClientError::Malformed(MalformedResponseError {
+        http_status,
+        endpoint: endpoint.to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
 
 /// Drive an upload, choosing the single-shot or chunked path by size.
 ///
 /// # Errors
 ///
-/// Returns [`ResumableUploadError`] on a read failure, a funding rejection, a
-/// terminal upload failure, a malformed response, or an HTTP/transport error.
+/// Returns [`ResumableUploadError`]; see [`ResumableUploadErrorKind`] for the
+/// cases and the module docs for what each means for the session.
 pub fn upload_resumable(
     config: &NamespaceConfig<'_>,
     input: &ResumableUploadInput,
 ) -> Result<ResumableUploadResult, ResumableUploadError> {
-    let threshold = input
-        .threshold_bytes
-        .unwrap_or(DEFAULT_RESUMABLE_THRESHOLD_BYTES);
-
-    // A resume is always a chunked operation regardless of size: the session
-    // already exists, so honour it.
-    if input.resume_session_id.is_none() {
-        let total_bytes = source_len(&input.source)?;
-        if total_bytes <= threshold {
-            return single_shot(config, input);
+    // The key rides the last request of a chunked upload. One that can never
+    // be sent is turned down before the first, not once every chunk is
+    // stored.
+    if let Some(key) = input.idempotency_key.as_deref() {
+        if !is_header_value(key) {
+            return Err(Kind::Http(config.unsendable("idempotency_key", UPLOADS_ENDPOINT)).into());
         }
     }
-
-    chunked(config, input)
-}
-
-/// Whether the caller's cancel predicate is currently requesting cancellation.
-fn is_cancelled(input: &ResumableUploadInput) -> bool {
-    input.cancel.as_ref().is_some_and(|c| c())
-}
-
-/// Fire the progress callback, if any, with the supplied snapshot.
-fn report_progress(input: &ResumableUploadInput, progress: UploadProgress) {
-    if let Some(cb) = &input.on_progress {
-        cb(progress);
-    }
-}
-
-/// The single-shot path: the same multipart `POST /uploads` the small-file
-/// callers already use, projected onto the resumable result.
-fn single_shot(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-) -> Result<ResumableUploadResult, ResumableUploadError> {
-    // The single-shot POST is one atomic request; honour a cancel requested
-    // before it is sent. (There is no session to abandon on this path.)
-    if is_cancelled(input) {
-        return Err(ResumableUploadError::Cancelled);
-    }
-    let bytes = read_source(&input.source)?;
-    let total_bytes = bytes.len() as u64;
-    let mut fields = vec![MultipartField {
-        name: "target".to_string(),
-        filename: None,
-        content_type: None,
-        value: input.target.as_bytes().to_vec(),
-    }];
-    fields.push(MultipartField {
-        name: "file_0".to_string(),
-        filename: Some("file_0.bin".to_string()),
-        content_type: Some(
-            input
-                .content_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
-        ),
-        value: bytes,
+    let on_session_created = input.on_session_created.as_deref().map(|callback| {
+        move |session_id: &str| {
+            callback(session_id);
+            Ok(())
+        }
     });
-    let url = format!("{}/poe/uploads", config.base_url);
-    let headers = crate::client::http::multipart_headers(
-        config.api_key.as_deref(),
-        input.idempotency_key.as_deref(),
-    );
-    let response = send(
-        config.transport,
-        &url,
-        HttpMethod::Post,
-        &headers,
-        &RequestBody::Multipart(fields),
-    )?;
-    let parsed: UploadsResponse = decode(&response.body)?;
-    let entry = parsed.uploads.into_iter().next().ok_or_else(|| {
-        ResumableUploadError::Protocol("the single-shot upload returned no entry".into())
-    })?;
-    match entry {
-        UploadEntry::Success {
-            uri, sha256, bytes, ..
-        } => {
-            // The single-shot path is one request: report a single 100% progress
-            // tick on success so a progress sink converges the same way the
-            // chunked path does.
-            report_progress(
-                input,
-                UploadProgress {
-                    bytes_sent: total_bytes,
-                    total_bytes,
-                    chunk_index: 0,
-                    chunks_total: 1,
-                },
-            );
-            Ok(ResumableUploadResult {
-                uri,
-                sha256: Some(sha256),
-                bytes: Some(bytes),
-                charged_usd_micros: None,
-                deduplicated: false,
-                session_id: None,
-            })
-        }
-        // Carry the per-file error verbatim so the publish helpers can re-surface
-        // the original code + detail (not a flattened string).
-        UploadEntry::Failure { error, .. } => Err(ResumableUploadError::UploadRejected(error)),
-    }
-}
-
-/// The chunked path: create (or resume) a session, send the missing chunks, then
-/// complete.
-fn chunked(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-) -> Result<ResumableUploadResult, ResumableUploadError> {
-    let chunk_request = input.chunk_bytes.unwrap_or(DEFAULT_RESUMABLE_CHUNK_BYTES);
-
-    // Resolve the session: an explicit id is fetched and resumed; otherwise a
-    // fresh session is created (which may short-circuit to a dedup hit and flow
-    // no bytes).
-    let session = match &input.resume_session_id {
-        Some(sid) => {
-            // Honour a cancel before touching the session on resume.
-            if is_cancelled(input) {
-                return Err(ResumableUploadError::Cancelled);
-            }
-            let status = get_status(config, sid)?;
-            // A resumed session that already reached a terminal state needs no
-            // further chunks: return its recorded outcome directly. A cancel while
-            // bridging an assembling session to its attempt poll abandons it.
-            match terminal_from_status(config, input, &status) {
-                Ok(Some(done)) => return Ok(done),
-                Ok(None) => {}
-                Err(err) => return Err(abandon_on_cancel(config, input, sid, err)),
-            }
-            SessionGrid {
-                session_id: status.session_id,
-                chunk_bytes: status.chunk_bytes,
-                chunk_count: status.chunk_count,
-                // The server's declared total bounds every chunk read so the
-                // final slice is exactly the remainder.
-                total_bytes: status.total_bytes,
-                // Adopt the server's declared digest on resume; never re-hash the
-                // local source. It seeds the default completion idempotency key.
-                declared_sha256_hex: status.sha256,
-                missing: status.missing,
+    let driver = Driver {
+        config,
+        job: Job {
+            target: &input.target,
+            content_type: input.content_type.as_deref(),
+            threshold_bytes: input.threshold_bytes,
+            chunk_bytes: input.chunk_bytes,
+            idempotency_key: input.idempotency_key.as_deref(),
+            on_progress: input.on_progress.as_deref(),
+            on_session_created: on_session_created
+                .as_ref()
+                .map(|callback| callback as &SessionCallback<'_>),
+        },
+        retry: Retry {
+            max_retries: input.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+            clock: config.clock,
+            cancel: input.cancel.as_deref(),
+        },
+    };
+    match &input.resume_session_id {
+        Some(session_id) => {
+            let place = Place {
+                session_id: Some(session_id),
+                attempt_id: None,
+            };
+            let source = Source::open(&input.source)
+                .map_err(|detail| interrupted_at(Kind::Source(detail), place))?;
+            match driver.resume(source, session_id, input.expected_sha256.as_deref())? {
+                Resumed::Finished(result) => Ok(result),
+                Resumed::SessionLost(error) => Err(error),
             }
         }
         None => {
-            // Honour a cancel requested before any session exists: there is
-            // nothing to abandon yet.
-            if is_cancelled(input) {
-                return Err(ResumableUploadError::Cancelled);
-            }
-            let total_bytes = source_len(&input.source)?;
-            let whole_sha256 = stream_sha256(&input.source)?;
-            match create_session(config, input, &whole_sha256, total_bytes, chunk_request)? {
-                CreateOutcome::Deduplicated(dedup) => {
-                    return Ok(ResumableUploadResult {
-                        uri: dedup.uri,
-                        sha256: Some(dedup.sha256),
-                        bytes: Some(dedup.bytes),
-                        charged_usd_micros: Some(0),
-                        deduplicated: true,
-                        session_id: None,
-                    });
-                }
-                CreateOutcome::Created(created) => {
-                    // Surface the session id the instant it exists — before any
-                    // chunk PUT — so a host can persist it and resume even if the
-                    // process dies before this helper returns.
-                    if let Some(cb) = &input.on_session_created {
-                        cb(&created.session_id);
-                    }
-                    SessionGrid {
-                        session_id: created.session_id,
-                        chunk_bytes: created.chunk_bytes,
-                        chunk_count: created.chunk_count,
-                        // The declared total (the bytes that were hashed at create
-                        // time) is authoritative for the slice math: a file that
-                        // grew afterwards must not push extra bytes into the final
-                        // chunk.
-                        total_bytes,
-                        // The digest just declared at create time; seeds the
-                        // default completion idempotency key.
-                        declared_sha256_hex: hex::encode(whole_sha256),
-                        // A fresh create reports the empty received set; everything
-                        // is missing.
-                        missing: (0..created.chunk_count)
-                            .filter(|i| !created.received.contains(i))
-                            .collect(),
-                    }
-                }
-            }
+            let source = Source::open(&input.source).map_err(Kind::Source)?;
+            driver.upload(source, input.expected_sha256.as_deref())
         }
-    };
-
-    // From here a session exists: any cancellation must abandon it before
-    // returning, so a cancelled chunked upload never leaks a half-written
-    // session. Cumulative progress is seeded from the chunks the server already
-    // holds (everything not in `missing`) so a resume's first tick reflects the
-    // true cumulative total; the first tick is only emitted once a chunk lands,
-    // not at the start.
-    let mut bytes_acked = acked_bytes(&session);
-
-    // Send every outstanding chunk, honouring the server's authoritative
-    // chunk_bytes for the slice math.
-    if let Err(err) =
-        send_missing_chunks(config, input, &session, &session.missing, &mut bytes_acked)
-    {
-        return Err(abandon_on_cancel(config, input, &session.session_id, err));
-    }
-
-    match complete_session(
-        config,
-        input,
-        &session,
-        input.idempotency_key.as_deref(),
-        &mut bytes_acked,
-    ) {
-        Ok(result) => Ok(result),
-        Err(err) => Err(abandon_on_cancel(config, input, &session.session_id, err)),
     }
 }
 
-/// The number of bytes the server already holds for `session` (every chunk not
-/// in the missing set), the seed for cumulative progress on a fresh upload or a
-/// resume.
-fn acked_bytes(session: &SessionGrid) -> u64 {
-    let received = session
-        .chunk_count
-        .saturating_sub(session.missing.len() as u32);
-    chunk_span_bytes(session, received)
+/// How a publish helper uploads one blob it holds in memory.
+pub(crate) struct BlobUpload<'a> {
+    /// The bytes to store.
+    pub bytes: &'a [u8],
+    /// The intended chunk size, when the caller set one.
+    pub chunk_bytes: Option<u64>,
+    /// A session a previous try left behind for these bytes, to continue from.
+    pub resume_session_id: Option<&'a str>,
+    /// The SHA-256 the bytes must have (hex, either case). Bytes with another
+    /// digest are not sent, and a session to continue from must have been
+    /// opened for it.
+    pub expected_sha256: Option<&'a str>,
+    /// Told the id of a session this upload opens, before the first chunk.
+    pub on_session_created: Option<&'a SessionCallback<'a>>,
 }
 
-/// The cumulative byte count after `chunks_done` whole chunks of `session`'s
-/// grid, clamped to the declared total so the final (short) chunk is counted
-/// exactly.
-fn chunk_span_bytes(session: &SessionGrid, chunks_done: u32) -> u64 {
-    (u64::from(chunks_done) * session.chunk_bytes).min(session.total_bytes)
-}
-
-/// On a [`ResumableUploadError::Cancelled`], abandon the live session
-/// (best-effort, `DELETE …/sessions/{sid}`; 404/410 are success) and convert to
-/// the terminal cancel error. Any other error passes through unchanged.
-fn abandon_on_cancel(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    session_id: &str,
-    err: ResumableUploadError,
-) -> ResumableUploadError {
-    if !matches!(err, ResumableUploadError::Cancelled) {
-        return err;
-    }
-    let _ = input; // the cancel predicate already fired; nothing more to read.
-    match abandon_session(config, session_id) {
-        Ok(()) => ResumableUploadError::Cancelled,
-        Err(source) => ResumableUploadError::AbandonFailed {
-            session_id: session_id.to_string(),
-            source: Box::new(source),
-        },
-    }
-}
-
-/// Send a set of outstanding chunk indices, bounding every read to the declared
-/// total so the final chunk is exactly the remainder.
+/// Upload one in-memory blob to Arweave for a publish helper.
 ///
-/// Cancellation is checked at the top of the loop (before the next chunk is read
-/// or sent) and inside the per-chunk retry; `bytes_acked` accumulates the
-/// durably-sent bytes so a progress tick fires after each chunk lands.
-fn send_missing_chunks(
+/// A blob at or under the resumable threshold goes out as one single-shot
+/// upload; a larger one (a multi-GB sealed ciphertext) goes in chunks.
+/// `chunk_bytes` tunes the intended chunk size; the gateway's own limit
+/// always clamps it down when tighter.
+///
+/// A session passed to continue from that the gateway no longer has, or that
+/// reached an end other than success, is not a failure here: the bytes are
+/// then uploaded afresh, since the session was only ever a shortcut. A
+/// session that is there but was opened for another file is a failure: it is
+/// left untouched and nothing is uploaded. Bytes whose digest is not the
+/// expected one are not uploaded either way.
+pub(crate) fn upload_blob(
     config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    session: &SessionGrid,
-    missing: &[u32],
-    bytes_acked: &mut u64,
-) -> Result<(), ResumableUploadError> {
-    for index in missing {
-        if is_cancelled(input) {
-            return Err(ResumableUploadError::Cancelled);
+    blob: &BlobUpload<'_>,
+) -> Result<ResumableUploadResult, ResumableUploadError> {
+    let driver = Driver {
+        config,
+        job: Job {
+            target: STORAGE_TARGET_ARWEAVE,
+            content_type: Some(OCTET_STREAM),
+            threshold_bytes: None,
+            chunk_bytes: blob.chunk_bytes,
+            idempotency_key: None,
+            on_progress: None,
+            on_session_created: blob.on_session_created,
+        },
+        retry: Retry {
+            max_retries: DEFAULT_MAX_RETRIES,
+            clock: config.clock,
+            cancel: None,
+        },
+    };
+    if let Some(session_id) = blob.resume_session_id {
+        let resumed =
+            driver.resume(Source::Memory(blob.bytes), session_id, blob.expected_sha256)?;
+        if let Resumed::Finished(result) = resumed {
+            return Ok(result);
         }
-        let chunk = read_chunk(
-            &input.source,
-            *index,
-            session.chunk_bytes,
-            session.total_bytes,
-        )?;
-        put_chunk_with_retry(config, input, &session.session_id, *index, &chunk)?;
-        // The chunk is durably acknowledged: advance cumulative progress to the
-        // end offset of this chunk (clamped to the declared total for the short
-        // final chunk) and report it.
-        *bytes_acked = chunk_span_bytes(session, index.saturating_add(1)).max(*bytes_acked);
-        report_progress(
-            input,
-            UploadProgress {
-                bytes_sent: *bytes_acked,
-                total_bytes: session.total_bytes,
-                chunk_index: *index,
-                chunks_total: session.chunk_count,
-            },
-        );
     }
-    Ok(())
-}
-
-/// The chunk grid resolved from a create or a resumed status.
-struct SessionGrid {
-    session_id: String,
-    chunk_bytes: u64,
-    #[allow(dead_code)]
-    chunk_count: u32,
-    /// The declared whole-file size in bytes; bounds every chunk read so a file
-    /// that grew after create/hash cannot over-read the final chunk.
-    total_bytes: u64,
-    /// The declared whole-file SHA-256 (lowercase hex) the session is
-    /// content-addressed by. Computed once on a fresh create; adopted from the
-    /// server status on resume (never recomputed). It seeds the default
-    /// completion idempotency key.
-    declared_sha256_hex: String,
-    missing: Vec<u32>,
-}
-
-/// The disposition of a session create.
-enum CreateOutcome {
-    /// The declared bytes were already stored; no session, no upload.
-    Deduplicated(UploadSessionDeduplicated),
-    /// A live session was created with its authoritative chunk grid.
-    Created(UploadSessionCreated),
-}
-
-/// `POST /poe/uploads/sessions` — create a session or short-circuit.
-fn create_session(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    whole_sha256: &[u8; 32],
-    total_bytes: u64,
-    chunk_request: u64,
-) -> Result<CreateOutcome, ResumableUploadError> {
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "target".to_string(),
-        serde_json::Value::String(input.target.clone()),
-    );
-    body.insert(
-        "sha256".to_string(),
-        serde_json::Value::String(hex::encode(whole_sha256)),
-    );
-    body.insert("total_bytes".to_string(), total_bytes.into());
-    body.insert("chunk_bytes".to_string(), chunk_request.into());
-    if let Some(ct) = &input.content_type {
-        body.insert(
-            "content_type".to_string(),
-            serde_json::Value::String(ct.clone()),
-        );
-    }
-    let url = format!("{}/poe/uploads/sessions", config.base_url);
-    let headers = json_headers(config.api_key.as_deref(), None);
-    let response = send_raw(
-        config.transport,
-        &url,
-        HttpMethod::Post,
-        &headers,
-        &RequestBody::Json(
-            serde_json::to_string(&serde_json::Value::Object(body)).map_err(|e| {
-                ResumableUploadError::Protocol(format!("create body did not serialise: {e}"))
-            })?,
-        ),
-    )?;
-
-    // 402: the account cannot fund the chargeable bytes. Surface the verbatim
-    // problem so the caller can route the user to top up.
-    if response.status == 402 {
-        return Err(funding_error(response));
-    }
-    // A create dedup short-circuit is a 200 carrying `deduplicated: true`; a fresh
-    // session is a 201. Any other non-2xx is a terminal error mapped the usual
-    // way.
-    let response = into_http_error(response)?;
-    if response.status == 200 {
-        let dedup: UploadSessionDeduplicated = parse(&response.body)?;
-        return Ok(CreateOutcome::Deduplicated(dedup));
-    }
-    let created: UploadSessionCreated = parse(&response.body)?;
-    Ok(CreateOutcome::Created(created))
-}
-
-/// `GET /poe/uploads/sessions/{sid}` — the resume contract.
-fn get_status(
-    config: &NamespaceConfig<'_>,
-    session_id: &str,
-) -> Result<UploadSessionStatus, ResumableUploadError> {
-    let url = format!(
-        "{}/poe/uploads/sessions/{}",
-        config.base_url,
-        encode_path_segment(session_id)
-    );
-    let headers = json_headers(config.api_key.as_deref(), None);
-    let response = send(
-        config.transport,
-        &url,
-        HttpMethod::Get,
-        &headers,
-        &RequestBody::None,
-    )?;
-    parse(&response.body)
+    driver.upload(Source::Memory(blob.bytes), blob.expected_sha256)
 }
 
 /// `DELETE /poe/uploads/sessions/{sid}` — abandon a resumable-upload session.
@@ -586,509 +468,1162 @@ fn get_status(
 /// non-2xx is a typed [`ClientError`].
 ///
 /// Exposed publicly (via [`PoeNamespace::abandon_upload_session`](crate::client::PoeNamespace::abandon_upload_session))
-/// so a host that cancels an upload can discard the server-side session cleanly,
-/// and so a [`ResumableUploadError::AbandonFailed`] can be retried.
+/// so a host can discard a session it will not resume, and send the delete
+/// again when [`ResumableUploadError::abandon_error`] reports that the
+/// helper's own delete failed.
 ///
 /// # Errors
 ///
 /// Returns a typed [`ClientError`] on any non-2xx response other than
 /// `404`/`410`.
 pub fn abandon_session(config: &NamespaceConfig<'_>, session_id: &str) -> Result<(), ClientError> {
-    let url = format!(
-        "{}/poe/uploads/sessions/{}",
-        config.base_url,
-        encode_path_segment(session_id)
-    );
-    let headers = json_headers(config.api_key.as_deref(), None);
-    // `send_raw`: a gone/expired session is a 404/410 the caller treats as success,
-    // so the raw status must be inspected rather than collapsed into an error.
-    let response = send_raw(
-        config.transport,
-        &url,
-        HttpMethod::Delete,
-        &headers,
-        &RequestBody::None,
-    )?;
-    // A gone/expired session is already in the desired end state.
+    let endpoint = session_endpoint(session_id);
+    // A gone or expired session answers 404/410, which is the end state the
+    // caller asked for, so the status is read before it can become an error.
+    let response = config.send_raw(&Request {
+        method: HttpMethod::Delete,
+        endpoint: &endpoint,
+        query: "",
+        idempotency_key: None,
+        headers: &[],
+        body: RequestBody::None,
+        timeout: config.timeouts.request,
+    })?;
     if response.status == 404 || response.status == 410 {
         return Ok(());
     }
-    into_http_error(response)?;
+    ensure_ok(response)?;
     Ok(())
 }
 
-/// `PUT /poe/uploads/sessions/{sid}/chunks/{index}` with per-chunk retry.
-///
-/// A re-`PUT` of the same bytes is an idempotent `200` on the server, so a
-/// transient failure is always safe to retry. A digest conflict (`409`) means
-/// the caller is contradicting an already-received chunk and is NOT retried — it
-/// surfaces as a terminal error.
-fn put_chunk_with_retry(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    session_id: &str,
-    index: u32,
-    chunk: &[u8],
-) -> Result<UploadSessionChunkAck, ResumableUploadError> {
-    let url = format!(
-        "{}/poe/uploads/sessions/{}/chunks/{}",
-        config.base_url,
-        encode_path_segment(session_id),
-        index
-    );
-    let digest = format!("sha-256={}", base64_standard(&sha256_bytes(chunk)));
-
-    let mut last_err: Option<ResumableUploadError> = None;
-    for _ in 0..CHUNK_RETRY_ATTEMPTS {
-        // Cancellation is honoured before each attempt, so a retry never starts
-        // (and a long retry sequence cannot ignore) a cancel between attempts.
-        if is_cancelled(input) {
-            return Err(ResumableUploadError::Cancelled);
-        }
-        let mut headers = json_headers(config.api_key.as_deref(), None);
-        // The chunk body is raw octet-stream, not JSON; replace the JSON
-        // content-type with the digest and let the transport set the binary
-        // content-type.
-        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-        headers.push(("content-length".to_string(), chunk.len().to_string()));
-        headers.push(("digest".to_string(), digest.clone()));
-
-        let response = send_raw(
-            config.transport,
-            &url,
-            HttpMethod::Put,
-            &headers,
-            &RequestBody::Bytes(chunk.to_vec()),
-        )?;
-        if (200..300).contains(&response.status) {
-            return parse(&response.body);
-        }
-        // A 4xx that is the client's fault (a conflicting digest, a size
-        // mismatch, an expired or vanished session) is terminal — retrying the
-        // same bytes cannot fix it. A 5xx / transport hiccup is transient.
-        let err: ResumableUploadError = into_http_error(response).unwrap_err().into();
-        if is_terminal_chunk_error(&err) {
-            return Err(err);
-        }
-        last_err = Some(err);
-    }
-    Err(last_err.unwrap_or_else(|| {
-        ResumableUploadError::Protocol(format!("chunk {index} exhausted its retries"))
-    }))
+/// One file of a single-shot upload.
+pub(crate) struct UploadFile<'a> {
+    pub bytes: &'a [u8],
+    pub content_type: &'a str,
 }
 
-/// `POST /poe/uploads/sessions/{sid}/complete` — finalise the session.
-///
-/// On `409 incomplete-upload` (a chunk that was acknowledged client-side but did
-/// not durably persist on the server) the helper re-reads the session status,
-/// re-sends the reported missing chunks, and retries complete, up to
-/// [`COMPLETE_RETRY_ATTEMPTS`] times. This is the resume the protocol intends: an
-/// incomplete upload is a transient gap to close, not a terminal error. On
-/// `accepted` it polls the attempt endpoint to the terminal outcome.
-fn complete_session(
+/// `POST /poe/uploads`: one multipart request carrying every file. Returns the
+/// 2xx response for the caller to read, because the raw call and the helpers
+/// expect different things of it.
+pub(crate) fn post_uploads(
     config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    session: &SessionGrid,
+    target: &str,
+    files: &[UploadFile<'_>],
     idempotency_key: Option<&str>,
-    bytes_acked: &mut u64,
-) -> Result<ResumableUploadResult, ResumableUploadError> {
-    let url = format!(
-        "{}/poe/uploads/sessions/{}/complete",
-        config.base_url,
-        encode_path_segment(&session.session_id)
-    );
-    // The completion key is the caller's promise of sameness; default it to the
-    // session's declared digest so a re-invocation replays the recorded terminal
-    // result. The format string MUST match the TypeScript SDK exactly, so a TS and
-    // a Rust client completing the same content derive the same key.
-    let default_key = default_idempotency_key(&session.declared_sha256_hex);
-    let effective_key = idempotency_key.unwrap_or(&default_key);
-    let headers = json_headers(config.api_key.as_deref(), Some(effective_key));
-
-    for _ in 0..=COMPLETE_RETRY_ATTEMPTS {
-        // `complete` (and its 409-driven resend) is a cancellable phase: honour a
-        // cancel before issuing the request.
-        if is_cancelled(input) {
-            return Err(ResumableUploadError::Cancelled);
-        }
-        let response = send_raw(
-            config.transport,
-            &url,
-            HttpMethod::Post,
-            &headers,
-            &RequestBody::Json("{}".to_string()),
-        )?;
-
-        if (200..300).contains(&response.status) {
-            return complete_body_to_result(config, input, &session.session_id, &response.body);
-        }
-
-        let err: ResumableUploadError = into_http_error(response).unwrap_err().into();
-        // A 409 incomplete-upload is the protocol's resume cue: re-read the
-        // session, re-send the gaps the server still reports, then complete again.
-        // Any other error is terminal here. The final iteration does not resume
-        // (the budget is spent), so an upload the server keeps reporting as
-        // incomplete surfaces the 409 rather than looping forever.
-        if !is_incomplete_upload_error(&err) {
-            return Err(err);
-        }
-        let status = get_status(config, &session.session_id)?;
-        if status.missing.is_empty() {
-            // The server has every chunk but is still racing assembly; retry
-            // complete without re-sending anything.
-            continue;
-        }
-        // Re-send only the still-missing indices, bounded by the declared total
-        // exactly as the first pass was.
-        send_missing_chunks(config, input, session, &status.missing, bytes_acked)?;
+) -> Result<ClientResponse, ClientError> {
+    let names: Vec<(String, String)> = (0..files.len())
+        .map(|idx| (format!("file_{idx}"), format!("file_{idx}.bin")))
+        .collect();
+    let mut fields = Vec::with_capacity(files.len() + 1);
+    fields.push(MultipartField {
+        name: "target",
+        filename: None,
+        content_type: None,
+        value: target.as_bytes(),
+    });
+    for (file, (name, filename)) in files.iter().zip(&names) {
+        fields.push(MultipartField {
+            name,
+            filename: Some(filename),
+            content_type: Some(file.content_type),
+            value: file.bytes,
+        });
     }
-
-    // The grid is known and we re-sent every reported gap, yet the gateway kept
-    // reporting an incomplete upload: surface it as a terminal failure rather than
-    // an opaque retry exhaustion.
-    Err(ResumableUploadError::Failed(format!(
-        "session {} could not be completed after re-sending the missing chunks",
-        session.session_id
-    )))
+    let file_bytes = files.iter().fold(0u64, |sum, file| {
+        sum.saturating_add(file.bytes.len() as u64)
+    });
+    config.send(&Request {
+        method: HttpMethod::Post,
+        endpoint: UPLOADS_ENDPOINT,
+        query: "",
+        idempotency_key,
+        headers: &[],
+        body: RequestBody::Multipart(&fields),
+        timeout: config.timeouts.single_shot(file_bytes),
+    })
 }
 
-/// Whether an error is the `409 incomplete-upload` resume cue.
-fn is_incomplete_upload_error(err: &ResumableUploadError) -> bool {
+// ---------------------------------------------------------------------------
+// The driver
+// ---------------------------------------------------------------------------
+
+/// Told the id of a new session before the first chunk is sent. An error stops
+/// the upload there; the session stays.
+pub(crate) type SessionCallback<'a> =
+    dyn Fn(&str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> + 'a;
+
+/// What is being uploaded where, apart from the bytes themselves.
+struct Job<'a> {
+    target: &'a str,
+    content_type: Option<&'a str>,
+    threshold_bytes: Option<u64>,
+    chunk_bytes: Option<u64>,
+    idempotency_key: Option<&'a str>,
+    on_progress: Option<&'a (dyn Fn(UploadProgress) + Send + Sync)>,
+    on_session_created: Option<&'a SessionCallback<'a>>,
+}
+
+/// The outcome of continuing a session.
+enum Resumed {
+    /// The upload finished.
+    Finished(ResumableUploadResult),
+    /// The gateway no longer has the session, or it ended without storing the
+    /// bytes. The error says which; a caller that can upload afresh need not
+    /// treat it as one.
+    SessionLost(ResumableUploadError),
+}
+
+/// What a single-shot upload answered for the one file it carried.
+enum SingleShot {
+    Stored {
+        uri: String,
+        sha256: String,
+        bytes: u64,
+        charged_usd_micros: Option<u64>,
+    },
+    /// The same bytes are already being stored; the attempt has the outcome.
+    Accepted { attempt_id: String },
+}
+
+/// What a session `complete` answered.
+enum Completion {
+    Stored(CompleteAnswer),
+    /// `409 incomplete-upload`: the gateway is missing chunks the client took
+    /// for delivered. The cue to read the session and send them again.
+    Incomplete(ClientError),
+}
+
+/// The 2xx body of a session `complete`: the stored file, or the attempt that
+/// will have it.
+#[derive(Deserialize)]
+struct CompleteAnswer {
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    attempt_id: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default, deserialize_with = "crate::client::types::lenient")]
+    charged_usd_micros: Option<u64>,
+}
+
+impl CompleteAnswer {
+    /// The stored file as `(uri, sha256, bytes)`, when the answer names one
+    /// in full. The digest is part of it: it is how a caller tells that the
+    /// session stored the bytes it meant to store.
+    fn stored(&self) -> Option<(&str, &str, u64)> {
+        let uri = self.uri.as_deref().filter(|uri| !uri.is_empty())?;
+        let sha256 = self.sha256.as_deref().filter(|digest| !digest.is_empty())?;
+        Some((uri, sha256, self.bytes?))
+    }
+}
+
+impl Answer for CompleteAnswer {
+    fn usable(&self) -> bool {
+        self.stored().is_some() || self.attempt_id.as_deref().is_some_and(|id| !id.is_empty())
+    }
+}
+
+// A chunk is read into memory before it is sent, and the chunks still missing
+// are listed before the first one is. What the gateway answers decides both, so
+// both have a ceiling far above any real session.
+const MAX_CHUNK_BYTES: u64 = 1_073_741_824;
+const MAX_CHUNK_COUNT: u32 = 1_000_000;
+
+/// What the driver sent, or a session was opened for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sent {
+    /// Lowercase hex.
+    sha256: String,
+    bytes: u64,
+}
+
+/// A session and the chunk grid the gateway laid over the file.
+struct Session {
+    id: String,
+    endpoint: String,
+    file: Sent,
+    chunk_bytes: u64,
+    chunk_count: u32,
+    /// Where the file is, when the session had finished before this upload
+    /// came to it.
+    stored_at: Option<String>,
+}
+
+impl Session {
+    /// The session over the grid the gateway reported, or `None` when that
+    /// grid cannot be the grid of the file. Reading chunks off an impossible
+    /// grid would send bytes from the wrong offsets.
+    fn new(id: &str, file: Sent, chunk_bytes: u64, chunk_count: u32) -> Option<Self> {
+        if chunk_bytes == 0 || chunk_bytes > MAX_CHUNK_BYTES || chunk_count > MAX_CHUNK_COUNT {
+            return None;
+        }
+        if file.bytes.div_ceil(chunk_bytes) != u64::from(chunk_count) {
+            return None;
+        }
+        Some(Self {
+            id: id.to_string(),
+            endpoint: session_endpoint(id),
+            file,
+            chunk_bytes,
+            chunk_count,
+            stored_at: None,
+        })
+    }
+
+    /// The chunks still to be sent, or `None` when the answer lists a chunk
+    /// the grid does not have, or one twice.
+    ///
+    /// What the gateway lists as missing is the source of truth, `received`
+    /// only a progress signal. An answer that leaves `missing` out (a new
+    /// session, or a gateway that does not report it) falls back to the gap
+    /// derived from `received`.
+    fn still_to_send(&self, received: &[u32], missing: Option<Vec<u32>>) -> Option<Vec<u32>> {
+        let received = self.distinct(received)?;
+        match missing {
+            Some(missing) => self.distinct(&missing).map(|_| missing),
+            None => Some(
+                (0..self.chunk_count)
+                    .filter(|index| !received.contains(index))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn distinct(&self, indices: &[u32]) -> Option<HashSet<u32>> {
+        let mut seen = HashSet::new();
+        indices
+            .iter()
+            .all(|index| *index < self.chunk_count && seen.insert(*index))
+            .then_some(seen)
+    }
+
+    /// Whether a status is one of this session: a session keeps the size, the
+    /// digest and the grid it was opened with.
+    fn is_described_by(&self, status: &UploadSessionStatus) -> bool {
+        status.total_bytes == self.file.bytes
+            && status.sha256.eq_ignore_ascii_case(&self.file.sha256)
+            && status.chunk_bytes == self.chunk_bytes
+            && status.chunk_count == self.chunk_count
+    }
+
+    /// The offset and length of chunk `index`; the last chunk is the
+    /// remainder. `None` for an index outside the grid.
+    fn chunk(&self, index: u32) -> Option<(u64, u64)> {
+        if index >= self.chunk_count {
+            return None;
+        }
+        let offset = u64::from(index).checked_mul(self.chunk_bytes)?;
+        let len = self.file.bytes.checked_sub(offset)?.min(self.chunk_bytes);
+        Some((offset, len))
+    }
+
+    /// The bytes the gateway already holds when `missing` is what it lacks.
+    fn bytes_held(&self, missing: &[u32]) -> u64 {
+        let lacking = missing
+            .iter()
+            .filter_map(|index| self.chunk(*index))
+            .fold(0u64, |sum, (_, len)| sum.saturating_add(len));
+        self.file.bytes.saturating_sub(lacking)
+    }
+
+    fn place(&self) -> Place<'_> {
+        Place {
+            session_id: Some(&self.id),
+            attempt_id: None,
+        }
+    }
+}
+
+fn session_endpoint(session_id: &str) -> String {
+    format!("{SESSIONS_ENDPOINT}/{}", encode_path_segment(session_id))
+}
+
+/// One upload: the gateway, the job, and the retry budget its requests share.
+struct Driver<'a> {
+    config: &'a NamespaceConfig<'a>,
+    job: Job<'a>,
+    retry: Retry<'a>,
+}
+
+impl Driver<'_> {
+    /// Upload `source` from the start, single-shot or chunked by its size.
+    /// With `expected_sha256` the source is hashed before the first request,
+    /// and a source with another digest is not sent.
+    fn upload(
+        &self,
+        mut source: Source<'_>,
+        expected_sha256: Option<&str>,
+    ) -> Result<ResumableUploadResult, ResumableUploadError> {
+        if self.retry.cancelled() {
+            return Err(Kind::Cancelled.into());
+        }
+        let threshold = self
+            .job
+            .threshold_bytes
+            .unwrap_or(DEFAULT_RESUMABLE_THRESHOLD_BYTES);
+        if source.len() <= threshold {
+            return self.single_shot(&mut source, expected_sha256);
+        }
+
+        let total_bytes = source.len();
+        let file = Sent {
+            sha256: hex::encode(source.sha256().map_err(Kind::Source)?),
+            bytes: total_bytes,
+        };
+        // The digest a session is opened for is the one just taken, so it is
+        // held against the caller's before a session exists.
+        expect_digest(&file.sha256, expected_sha256)?;
+        if self.retry.cancelled() {
+            return Err(Kind::Cancelled.into());
+        }
+        let (session_id, response) = match self.create_session(&file)? {
+            Created::Deduplicated(stored) => {
+                return self.receipt_of(
+                    &file,
+                    ResumableUploadResult {
+                        uri: stored.uri,
+                        sha256: stored.sha256,
+                        bytes: stored.bytes,
+                        charged_usd_micros: stored.charged_usd_micros,
+                        deduplicated: true,
+                        session_id: None,
+                    },
+                );
+            }
+            Created::Session { id, response } => (id, response),
+        };
+        // The id is handed over the moment the session exists, before any
+        // chunk is sent, so a host can persist it and resume even if the
+        // process dies before this call returns.
+        let place = Place {
+            session_id: Some(&session_id),
+            attempt_id: None,
+        };
+        if let Some(callback) = self.job.on_session_created {
+            callback(&session_id)
+                .map_err(|error| interrupted_at(Kind::SessionCallback(error), place))?;
+        }
+        // The rest of the answer is read once the caller knows the session: a
+        // grid that cannot be used does not lose the id.
+        let created: UploadSessionCreated = decode(&response, SESSIONS_ENDPOINT)
+            .map_err(|error| interrupted_at(Kind::Http(error), place))?;
+        let (session, missing) =
+            Session::new(&session_id, file, created.chunk_bytes, created.chunk_count)
+                .and_then(|session| {
+                    let missing = session.still_to_send(&created.received, None)?;
+                    Some((session, missing))
+                })
+                .ok_or_else(|| {
+                    interrupted_at(unusable(response.status, SESSIONS_ENDPOINT), place)
+                })?;
+        // Progress counts every byte the gateway holds, so it starts from
+        // whatever the create response reports as already received.
+        let mut sent = session.bytes_held(&missing);
+        self.send_chunks(&session, &mut source, &missing, &mut sent)?;
+        self.complete(&session, &mut source, &mut sent)
+    }
+
+    /// Continue the session `session_id` with `source`, whose digest is
+    /// `expected_sha256` when the caller knows it.
+    fn resume(
+        &self,
+        mut source: Source<'_>,
+        session_id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Resumed, ResumableUploadError> {
+        let place = Place {
+            session_id: Some(session_id),
+            attempt_id: None,
+        };
+        // Nothing has been done with the session yet, so no way this first
+        // read can end is a reason to delete it.
+        let (http_status, status) = match self.read_session(session_id) {
+            Ok(read) => read,
+            Err(Stopped::Cancelled) => return Err(error_at(Kind::Cancelled, place)),
+            Err(Stopped::Refused(ClientError::Http(error))) => {
+                // Either the gateway no longer has the session, or it refused
+                // the request and the session is still the one to continue.
+                let gone = ends_session(&error, None);
+                let error = error_at(Kind::Http(ClientError::Http(error)), place);
+                return if gone {
+                    Ok(Resumed::SessionLost(error))
+                } else {
+                    Err(error)
+                };
+            }
+            Err(Stopped::Refused(error) | Stopped::Exhausted(error)) => {
+                return Err(interrupted_at(Kind::Http(error), place));
+            }
+        };
+
+        // A session that ended without storing the bytes has nothing left to
+        // continue; the caller decides whether to start over.
+        let lost = match status.state.as_str() {
+            "failed" => Some("the session failed its integrity check"),
+            "expired" => Some("the session has expired"),
+            _ => None,
+        };
+        if let Some(reason) = lost {
+            return Ok(Resumed::SessionLost(error_at(
+                Kind::Failed(reason.to_string()),
+                place,
+            )));
+        }
+
+        // The size, and the digest when the caller knows it, are compared
+        // before anything is sent or returned: a source that differs is not
+        // the file this session belongs to. Its chunks would be cut at the
+        // wrong offsets, completing the session would store and charge the
+        // other file, and a finished session would answer with the URI of
+        // other content. The content itself is not hashed again here; the
+        // gateway checks the whole-file hash when the session completes.
+        if source.len() != status.total_bytes {
+            return Err(error_at(
+                Kind::SourceMismatch(format!(
+                    "it is {} bytes and the session was opened for {}",
+                    source.len(),
+                    status.total_bytes
+                )),
+                place,
+            ));
+        }
+        if expected_sha256.is_some_and(|digest| !digest.eq_ignore_ascii_case(&status.sha256)) {
+            return Err(error_at(
+                Kind::SourceMismatch(
+                    "its SHA-256 is not the one the session was opened for".to_string(),
+                ),
+                place,
+            ));
+        }
+
+        let file = Sent {
+            sha256: status.sha256,
+            bytes: status.total_bytes,
+        };
+        let (mut session, missing) =
+            Session::new(session_id, file, status.chunk_bytes, status.chunk_count)
+                .and_then(|session| {
+                    let missing = session.still_to_send(&status.received, status.missing)?;
+                    Some((session, missing))
+                })
+                .ok_or_else(|| {
+                    interrupted_at(unusable(http_status, &session_endpoint(session_id)), place)
+                })?;
+        // Progress counts every byte the gateway holds, so a resumed upload
+        // starts from what earlier tries delivered.
+        let mut sent = session.bytes_held(&missing);
+        // Only an open session takes chunks. One past that point just needs
+        // its completion asked for again, which answers with the stored file
+        // (and its charge, which the status does not name) or the attempt that
+        // will have it.
+        if status.state == "open" {
+            self.send_chunks(&session, &mut source, &missing, &mut sent)?;
+        }
+        if status.state == "completed" {
+            session.stored_at = status.uri.filter(|uri| !uri.is_empty());
+        }
+        let finished = match self.complete(&session, &mut source, &mut sent) {
+            // A gateway that does not answer for a finished session again has
+            // still said where the file is. What storing it cost stays unsaid.
+            Err(ResumableUploadError {
+                kind: Kind::Http(ClientError::Http(_)),
+                ..
+            }) if session.stored_at.is_some() => self.receipt_of(
+                &session.file,
+                ResumableUploadResult {
+                    uri: session.stored_at.clone().unwrap_or_default(),
+                    sha256: session.file.sha256.clone(),
+                    bytes: session.file.bytes,
+                    charged_usd_micros: None,
+                    deduplicated: false,
+                    session_id: Some(session.id.clone()),
+                },
+            ),
+            finished => finished,
+        };
+        finished.map(Resumed::Finished)
+    }
+
+    // -- single-shot ---------------------------------------------------------
+
+    /// One multipart `POST /poe/uploads` carrying the whole source.
+    fn single_shot(
+        &self,
+        source: &mut Source<'_>,
+        expected_sha256: Option<&str>,
+    ) -> Result<ResumableUploadResult, ResumableUploadError> {
+        let total_bytes = source.len();
+        let bytes = source.read(0, total_bytes).map_err(Kind::Source)?;
+        // The buffer that is hashed is the one that is sent, so a file that
+        // changes after this line cannot change what is stored.
+        let file = Sent {
+            sha256: hex::encode(sha256_bytes(bytes)),
+            bytes: total_bytes,
+        };
+        expect_digest(&file.sha256, expected_sha256)?;
+        let files = [UploadFile {
+            bytes,
+            content_type: self.job.content_type.unwrap_or(OCTET_STREAM),
+        }];
+        let answer = self
+            .retry
+            .run(|| {
+                let response = match post_uploads(
+                    self.config,
+                    self.job.target,
+                    &files,
+                    self.job.idempotency_key,
+                ) {
+                    Ok(response) => response,
+                    Err(error) => return again_or_stop(error).map_error(Kind::Http),
+                };
+                let parsed: UploadsResponse = match decode(&response, UPLOADS_ENDPOINT) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Attempt::Stop(Kind::Http(error)),
+                };
+                // The request carried one file, so its entry is the answer.
+                match parsed.uploads.into_iter().find(|entry| entry.idx() == 0) {
+                    Some(UploadEntry::Success {
+                        uri,
+                        sha256,
+                        bytes,
+                        charged_usd_micros,
+                        ..
+                    }) => Attempt::Done(SingleShot::Stored {
+                        uri,
+                        sha256,
+                        bytes,
+                        charged_usd_micros,
+                    }),
+                    Some(UploadEntry::Accepted { attempt_id, .. }) => {
+                        Attempt::Done(SingleShot::Accepted { attempt_id })
+                    }
+                    Some(UploadEntry::Failure { error, .. })
+                        if error.code == UPLOAD_CODE_SERVICE_UNAVAILABLE =>
+                    {
+                        Attempt::Again {
+                            error: Kind::UploadRejected(error),
+                            retry_after: None,
+                        }
+                    }
+                    Some(UploadEntry::Failure { error, .. }) => {
+                        Attempt::Stop(Kind::UploadRejected(error))
+                    }
+                    None => Attempt::Stop(unusable(response.status, UPLOADS_ENDPOINT)),
+                }
+            })
+            .map_err(|stopped| match stopped {
+                Stopped::Cancelled => ResumableUploadError::from(Kind::Cancelled),
+                Stopped::Refused(kind) | Stopped::Exhausted(kind) => kind.into(),
+            })?;
+
+        let result = match answer {
+            SingleShot::Stored {
+                uri,
+                sha256,
+                bytes,
+                charged_usd_micros,
+            } => ResumableUploadResult {
+                uri,
+                sha256,
+                bytes,
+                charged_usd_micros,
+                deduplicated: false,
+                session_id: None,
+            },
+            SingleShot::Accepted { attempt_id } => {
+                stored_result(self.follow_attempt(&attempt_id, None)?, None)
+            }
+        };
+        let result = self.receipt_of(&file, result)?;
+        // One request, so one tick: a progress sink converges the same way it
+        // does on the chunked path.
+        self.report_progress(UploadProgress {
+            bytes_sent: total_bytes,
+            total_bytes,
+            chunk_index: 0,
+            chunks_total: 1,
+        });
+        Ok(result)
+    }
+
+    // -- sessions ------------------------------------------------------------
+
+    /// `POST /poe/uploads/sessions`. Sent once: a create that did not get
+    /// through may still have opened a session, and a second one would open
+    /// another.
+    fn create_session(&self, file: &Sent) -> Result<Created, ResumableUploadError> {
+        let mut body = serde_json::Map::new();
+        body.insert("target".to_string(), self.job.target.into());
+        body.insert("sha256".to_string(), file.sha256.as_str().into());
+        body.insert("total_bytes".to_string(), file.bytes.into());
+        body.insert(
+            "chunk_bytes".to_string(),
+            self.job
+                .chunk_bytes
+                .unwrap_or(DEFAULT_RESUMABLE_CHUNK_BYTES)
+                .into(),
+        );
+        if let Some(content_type) = self.job.content_type {
+            body.insert("content_type".to_string(), content_type.into());
+        }
+        let body = serde_json::Value::Object(body).to_string();
+        let response = self
+            .config
+            .send_raw(&Request {
+                method: HttpMethod::Post,
+                endpoint: SESSIONS_ENDPOINT,
+                query: "",
+                idempotency_key: None,
+                headers: &[],
+                body: RequestBody::Json(&body),
+                timeout: self.config.timeouts.request,
+            })
+            .map_err(Kind::Http)?;
+
+        if !(200..300).contains(&response.status) {
+            return Err(match http_error(&response) {
+                // The account cannot pay for these bytes: its own case, so a
+                // caller can send the user to top up.
+                ClientError::Http(error) if response.status == 402 => {
+                    Kind::InsufficientFunds(error)
+                }
+                error => Kind::Http(error),
+            }
+            .into());
+        }
+        // The answer itself says that the gateway already holds these bytes and
+        // opened no session; any other success is a fresh session.
+        let deduplicated = serde_json::from_slice::<serde_json::Value>(&response.body)
+            .is_ok_and(|answer| answer["deduplicated"] == true);
+        if deduplicated {
+            let stored: UploadSessionDeduplicated =
+                decode(&response, SESSIONS_ENDPOINT).map_err(Kind::Http)?;
+            return Ok(Created::Deduplicated(stored));
+        }
+        let OpenedSession { session_id } =
+            decode(&response, SESSIONS_ENDPOINT).map_err(Kind::Http)?;
+        Ok(Created::Session {
+            id: session_id,
+            response,
+        })
+    }
+
+    /// `GET /poe/uploads/sessions/{sid}`, with the status it was answered
+    /// under for the error a later check of its content may raise.
+    fn read_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(u16, UploadSessionStatus), Stopped<ClientError>> {
+        let endpoint = &session_endpoint(session_id);
+        self.retry.run(|| {
+            Attempt::from(
+                self.config
+                    .send(&Request {
+                        method: HttpMethod::Get,
+                        endpoint,
+                        query: "",
+                        idempotency_key: None,
+                        headers: &[],
+                        body: RequestBody::None,
+                        timeout: self.config.timeouts.request,
+                    })
+                    .and_then(|response| {
+                        let status: UploadSessionStatus = decode(&response, endpoint)?;
+                        // The answer has to be about the session that was asked
+                        // for: what is sent next, and what is returned, is read
+                        // off it.
+                        if status.session_id != session_id {
+                            return Err(ClientError::Malformed(MalformedResponseError {
+                                http_status: response.status,
+                                endpoint: endpoint.clone(),
+                            }));
+                        }
+                        Ok((response.status, status))
+                    }),
+            )
+        })
+    }
+
+    /// Send `indices`, one chunk at a time, in the order given.
+    fn send_chunks(
+        &self,
+        session: &Session,
+        source: &mut Source<'_>,
+        indices: &[u32],
+        sent: &mut u64,
+    ) -> Result<(), ResumableUploadError> {
+        let place = session.place();
+        for &index in indices {
+            if self.retry.cancelled() {
+                return Err(self.discard(Kind::Cancelled, place));
+            }
+            let chunk = match session.chunk(index) {
+                Some((offset, len)) => source.read(offset, len),
+                None => Err(format!("chunk {index} is outside the session's grid")),
+            }
+            .map_err(|detail| interrupted_at(Kind::Source(detail), place))?;
+            self.put_chunk(session, index, chunk)?;
+            *sent = sent
+                .saturating_add(chunk.len() as u64)
+                .min(session.file.bytes);
+            self.report_progress(UploadProgress {
+                bytes_sent: *sent,
+                total_bytes: session.file.bytes,
+                chunk_index: index,
+                chunks_total: session.chunk_count,
+            });
+        }
+        Ok(())
+    }
+
+    /// `PUT /poe/uploads/sessions/{sid}/chunks/{index}`. The gateway takes the
+    /// same bytes for the same index any number of times, so the request is
+    /// repeated freely.
+    fn put_chunk(
+        &self,
+        session: &Session,
+        index: u32,
+        chunk: &[u8],
+    ) -> Result<(), ResumableUploadError> {
+        let endpoint = format!("{}/chunks/{index}", session.endpoint);
+        let headers = [
+            ("content-length".to_string(), chunk.len().to_string()),
+            (
+                "digest".to_string(),
+                format!("sha-256={}", base64_standard(&sha256_bytes(chunk))),
+            ),
+        ];
+        let timeout = self.config.timeouts.chunk_put(chunk.len() as u64);
+        self.retry
+            .run(|| {
+                let response = match self.config.send(&Request {
+                    method: HttpMethod::Put,
+                    endpoint: &endpoint,
+                    query: "",
+                    idempotency_key: None,
+                    headers: &headers,
+                    body: RequestBody::Bytes(chunk),
+                    timeout,
+                }) {
+                    Ok(response) => response,
+                    Err(error) => return again_or_stop(error),
+                };
+                // The acknowledgement must be for this chunk: a 2xx from
+                // something other than the gateway (a proxy's own page) must
+                // not count as a delivered chunk.
+                match decode::<UploadSessionChunkAck>(&response, &endpoint) {
+                    Ok(ack) if ack.index == index => Attempt::Done(()),
+                    Ok(_) => Attempt::Stop(ClientError::Malformed(MalformedResponseError {
+                        http_status: response.status,
+                        endpoint: endpoint.clone(),
+                    })),
+                    Err(error) => Attempt::Stop(error),
+                }
+            })
+            .map_err(|stopped| self.stopped(stopped, session.place()))
+    }
+
+    /// `POST /poe/uploads/sessions/{sid}/complete`, sending again whatever the
+    /// gateway reports missing, then reading the outcome to its end.
+    fn complete(
+        &self,
+        session: &Session,
+        source: &mut Source<'_>,
+        sent: &mut u64,
+    ) -> Result<ResumableUploadResult, ResumableUploadError> {
+        let place = session.place();
+        let endpoint = format!("{}/complete", session.endpoint);
+        let timeout = self.config.timeouts.complete(session.file.bytes);
+        let mut resend_rounds = COMPLETE_RESEND_ROUNDS;
+        loop {
+            let completion = self
+                .retry
+                .run(|| {
+                    let response = match self.config.send_raw(&Request {
+                        method: HttpMethod::Post,
+                        endpoint: &endpoint,
+                        query: "",
+                        idempotency_key: self.job.idempotency_key,
+                        headers: &[],
+                        body: RequestBody::Json("{}"),
+                        timeout,
+                    }) {
+                        Ok(response) => response,
+                        Err(error) => return again_or_stop(error),
+                    };
+                    if (200..300).contains(&response.status) {
+                        return match decode::<CompleteAnswer>(&response, &endpoint) {
+                            Ok(answer) => Attempt::Done(Completion::Stored(answer)),
+                            Err(error) => Attempt::Stop(error),
+                        };
+                    }
+                    let error = http_error(&response);
+                    if is_incomplete_upload(&error) {
+                        return Attempt::Done(Completion::Incomplete(error));
+                    }
+                    again_or_stop(error)
+                })
+                .map_err(|stopped| self.stopped_in(stopped, session))?;
+
+            let incomplete = match completion {
+                Completion::Stored(answer) => return self.finish(session, answer),
+                Completion::Incomplete(error) => error,
+            };
+            if resend_rounds == 0 {
+                // The gaps were sent again and the gateway still reports the
+                // upload incomplete. That is its answer to this request, not
+                // the end of the session: the chunks it holds stay.
+                return Err(error_at(Kind::Http(incomplete), place));
+            }
+            resend_rounds -= 1;
+            let (http_status, status) = self
+                .read_session(&session.id)
+                .map_err(|stopped| self.stopped_in(stopped, session))?;
+            let missing = session
+                .is_described_by(&status)
+                .then_some(status)
+                .and_then(|status| session.still_to_send(&status.received, status.missing))
+                .ok_or_else(|| interrupted_at(unusable(http_status, &session.endpoint), place))?;
+            self.send_chunks(session, source, &missing, sent)?;
+        }
+    }
+
+    /// Turn a `complete` answer into the result, following the attempt when
+    /// the gateway is still storing the file.
+    fn finish(
+        &self,
+        session: &Session,
+        answer: CompleteAnswer,
+    ) -> Result<ResumableUploadResult, ResumableUploadError> {
+        if let Some((uri, sha256, bytes)) = answer.stored() {
+            return self.receipt_of(
+                &session.file,
+                ResumableUploadResult {
+                    uri: uri.to_string(),
+                    sha256: sha256.to_string(),
+                    bytes,
+                    charged_usd_micros: answer.charged_usd_micros,
+                    deduplicated: answer.charged_usd_micros == Some(0),
+                    session_id: Some(session.id.clone()),
+                },
+            );
+        }
+        // `usable` let the answer through, so without a stored file it names
+        // an attempt.
+        let attempt_id = answer.attempt_id.unwrap_or_default();
+        let stored = self.follow_attempt(&attempt_id, Some(&session.id))?;
+        self.receipt_of(&session.file, stored_result(stored, Some(&session.id)))
+    }
+
+    /// Refuse an answer that is not the receipt of the file that was sent: it
+    /// names other content, another length, or no address of the storage it was
+    /// meant for. Published, such an address would make a paid record that
+    /// leads to something else.
+    fn receipt_of(
+        &self,
+        file: &Sent,
+        stored: ResumableUploadResult,
+    ) -> Result<ResumableUploadResult, ResumableUploadError> {
+        let named = if !stored.sha256.eq_ignore_ascii_case(&file.sha256) {
+            format!("the digest {:?}", stored.sha256)
+        } else if stored.bytes != file.bytes {
+            format!("a length of {}", stored.bytes)
+        } else if self.job.target == STORAGE_TARGET_ARWEAVE && !is_arweave_tx_uri(&stored.uri) {
+            format!(
+                "{:?}, not a valid Arweave ar://<43-char txid> uri",
+                stored.uri
+            )
+        } else {
+            return Ok(stored);
+        };
+        Err(error_at(
+            Kind::InvalidReceipt(format!(
+                "for {} ({} bytes) it named {named}",
+                file.sha256, file.bytes
+            )),
+            Place {
+                session_id: stored.session_id.as_deref(),
+                attempt_id: None,
+            },
+        ))
+    }
+
+    // -- attempts ------------------------------------------------------------
+
+    /// Read `GET /poe/uploads/attempts/{attempt_id}` until the gateway has
+    /// stored the bytes (`committed`) or given up (`released`).
+    ///
+    /// Both ways into storage end here: a session `complete` and a
+    /// single-shot upload can each answer "accepted" with an attempt id.
+    fn follow_attempt(
+        &self,
+        attempt_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<UploadAttemptStatus, ResumableUploadError> {
+        let place = Place {
+            session_id,
+            attempt_id: Some(attempt_id),
+        };
+        let endpoint = format!("{ATTEMPTS_ENDPOINT}/{}", encode_path_segment(attempt_id));
+        for _ in 0..ATTEMPT_POLLS {
+            let status: UploadAttemptStatus = self
+                .retry
+                .run(|| {
+                    Attempt::from(
+                        self.config
+                            .send(&Request {
+                                method: HttpMethod::Get,
+                                endpoint: &endpoint,
+                                query: "",
+                                idempotency_key: None,
+                                headers: &[],
+                                body: RequestBody::None,
+                                timeout: self.config.timeouts.request,
+                            })
+                            .and_then(|response| decode(&response, &endpoint)),
+                    )
+                })
+                .map_err(|stopped| self.stopped(stopped, place))?;
+            match status.state.as_str() {
+                "committed" => return Ok(status),
+                // The gateway gave up on the bytes it took. A session they
+                // came through has nothing left to resume, so it goes too.
+                "released" => {
+                    let reason = status.reason.unwrap_or_default();
+                    return Err(self.discard(Kind::Failed(reason), place));
+                }
+                // `reserved`: still in flight.
+                _ => {}
+            }
+            if !self.retry.pause(ATTEMPT_POLL_INTERVAL) {
+                return Err(self.discard(Kind::Cancelled, place));
+            }
+        }
+        Err(error_at(Kind::AttemptPollTimeout, place))
+    }
+
+    // -- failures ------------------------------------------------------------
+
+    /// The error for a request of a session that ended without success. A
+    /// session that finished before is no session to delete, whatever the
+    /// gateway says of a request to complete it again.
+    fn stopped_in(&self, stopped: Stopped<ClientError>, session: &Session) -> ResumableUploadError {
+        match stopped {
+            Stopped::Refused(error @ ClientError::Http(_)) if session.stored_at.is_some() => {
+                error_at(Kind::Http(error), session.place())
+            }
+            stopped => self.stopped(stopped, session.place()),
+        }
+    }
+
+    /// The error for a retried request that ended without success.
+    fn stopped(&self, stopped: Stopped<ClientError>, place: Place<'_>) -> ResumableUploadError {
+        match stopped {
+            Stopped::Cancelled => self.discard(Kind::Cancelled, place),
+            // The gateway said that the session is over. Nothing sent to it
+            // can succeed any more, so it is deleted, and the refusal is
+            // raised as the typed error it is.
+            Stopped::Refused(ClientError::Http(error))
+                if ends_session(&error, place.attempt_id) =>
+            {
+                self.discard(Kind::Http(ClientError::Http(error)), place)
+            }
+            // Any other refusal is about the request, not the session: it
+            // stays, so that nothing is uploaded again once the request is
+            // put right.
+            Stopped::Refused(error @ ClientError::Http(_)) => error_at(Kind::Http(error), place),
+            // Every other end (the retries ran out, the answer was not usable,
+            // the request could not be sent at all) says nothing against the
+            // session, so it stays for a resume.
+            Stopped::Refused(error) | Stopped::Exhausted(error) => {
+                interrupted_at(Kind::Http(error), place)
+            }
+        }
+    }
+
+    /// The error for a failure that makes a session useless: delete the
+    /// session, when the upload has one, and report a delete that failed next
+    /// to the failure itself.
+    fn discard(&self, kind: Kind, place: Place<'_>) -> ResumableUploadError {
+        let abandon_error = place
+            .session_id
+            .and_then(|session_id| abandon_session(self.config, session_id).err())
+            .map(Box::new);
+        ResumableUploadError {
+            abandon_error,
+            ..error_at(kind, place)
+        }
+    }
+
+    fn report_progress(&self, progress: UploadProgress) {
+        if let Some(callback) = self.job.on_progress {
+            callback(progress);
+        }
+    }
+}
+
+/// The disposition of a session create.
+enum Created {
+    /// The gateway already holds the declared bytes: no session, no upload.
+    Deduplicated(UploadSessionDeduplicated),
+    /// A session was opened. The answer also names its chunks.
+    Session {
+        id: String,
+        response: ClientResponse,
+    },
+}
+
+/// The one member a session cannot be continued without.
+#[derive(Deserialize)]
+struct OpenedSession {
+    session_id: String,
+}
+
+impl Answer for OpenedSession {
+    fn usable(&self) -> bool {
+        !self.session_id.is_empty()
+    }
+}
+
+/// Sort a failed request into "send it again" or "give up".
+fn again_or_stop<T>(error: ClientError) -> Attempt<T, ClientError> {
+    Attempt::from(Err(error))
+}
+
+/// Whether an error is the `409 incomplete-upload` cue to send chunks again.
+fn is_incomplete_upload(error: &ClientError) -> bool {
     matches!(
-        err,
-        ResumableUploadError::Http(ClientError::Http(boxed))
-            if boxed.http_status() == 409 && boxed.code() == "incomplete-upload"
+        error,
+        ClientError::Http(error)
+            if error.http_status() == 409 && error.code() == "incomplete-upload"
     )
 }
 
-/// Project a 2xx `complete` body onto a [`ResumableUploadResult`], polling the
-/// attempt endpoint when the body is an `accepted` handle rather than a terminal
-/// outcome.
-fn complete_body_to_result(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    session_id: &str,
-    body: &[u8],
-) -> Result<ResumableUploadResult, ResumableUploadError> {
-    let value: serde_json::Value = parse(body)?;
-    if let Some(uri) = value.get("uri").and_then(serde_json::Value::as_str) {
-        return Ok(ResumableUploadResult {
-            uri: uri.to_string(),
-            sha256: value
-                .get("sha256")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            bytes: value.get("bytes").and_then(serde_json::Value::as_u64),
-            charged_usd_micros: value
-                .get("charged_usd_micros")
-                .and_then(serde_json::Value::as_u64),
-            deduplicated: value
-                .get("charged_usd_micros")
-                .and_then(serde_json::Value::as_u64)
-                == Some(0),
-            session_id: Some(session_id.to_string()),
-        });
-    }
-    if let Some(attempt_id) = value.get("attempt_id").and_then(serde_json::Value::as_str) {
-        return poll_attempt(config, input, session_id, attempt_id);
-    }
-    Err(ResumableUploadError::Protocol(
-        "complete returned neither a uri nor an attempt to poll".into(),
-    ))
-}
-
-/// Poll `GET /poe/uploads/attempts/{attempt_id}` to the terminal outcome.
-///
-/// A `committed` attempt yields the URI + charge; a `released` attempt is a
-/// terminal failure. A still-`reserved` attempt is the only in-flight state: the
-/// helper sleeps [`ATTEMPT_POLL_INTERVAL`] between polls and keeps polling until
-/// the attempt reaches a terminal state or the [`ATTEMPT_POLL_TIMEOUT`] budget
-/// genuinely elapses. A real storage commit stays reserved for seconds, so this
-/// paced wait is what lets a valid accepted upload converge instead of being
-/// rejected by a spin-loop the moment it is declared. Only after the wall-clock
-/// budget is spent does the helper surface a timeout.
-fn poll_attempt(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    session_id: &str,
-    attempt_id: &str,
-) -> Result<ResumableUploadResult, ResumableUploadError> {
-    let url = format!(
-        "{}/poe/uploads/attempts/{}",
-        config.base_url,
-        encode_path_segment(attempt_id)
-    );
-    let headers = json_headers(config.api_key.as_deref(), None);
-    let deadline = std::time::Instant::now() + ATTEMPT_POLL_TIMEOUT;
-    loop {
-        // Honour a cancel before each poll, so a long-reserved attempt does not
-        // keep an upload alive after the caller asked to stop.
-        if is_cancelled(input) {
-            return Err(ResumableUploadError::Cancelled);
-        }
-        let response = send(
-            config.transport,
-            &url,
-            HttpMethod::Get,
-            &headers,
-            &RequestBody::None,
-        )?;
-        let status: UploadAttemptStatus = parse(&response.body)?;
-        match status.state.as_str() {
-            "committed" => {
-                let uri = status.uri.clone().ok_or_else(|| {
-                    ResumableUploadError::Protocol("a committed attempt carried no uri".into())
-                })?;
-                return Ok(ResumableUploadResult {
-                    uri,
-                    sha256: Some(status.sha256),
-                    bytes: Some(status.bytes),
-                    charged_usd_micros: status.charged_usd_micros,
-                    deduplicated: status.charged_usd_micros == Some(0),
-                    session_id: Some(session_id.to_string()),
-                });
-            }
-            "released" => {
-                return Err(ResumableUploadError::Failed(
-                    status
-                        .reason
-                        .unwrap_or_else(|| "the upload attempt was released".to_string()),
-                ));
-            }
-            // Any non-terminal state (`reserved`, or an unknown future state)
-            // keeps the wait alive until the deadline.
-            _ => {}
-        }
-        if std::time::Instant::now() >= deadline {
-            // The attempt never reached a terminal state inside the budget.
-            return Err(ResumableUploadError::Failed(format!(
-                "upload attempt {attempt_id} did not reach a terminal state in time (session {session_id})"
-            )));
-        }
-        // Pace between polls, but keep the wait interruptible: a cancel mid-wait
-        // is honoured within one slice rather than after a full poll interval.
-        if !interruptible_sleep(ATTEMPT_POLL_INTERVAL, input) {
-            return Err(ResumableUploadError::Cancelled);
-        }
-    }
-}
-
-/// Sleep for `total`, polling the caller's cancel predicate every
-/// [`CANCEL_POLL_SLICE`]. Returns `false` the moment cancellation is requested
-/// (the caller turns that into [`ResumableUploadError::Cancelled`]), else `true`
-/// once the full duration has elapsed.
-fn interruptible_sleep(total: std::time::Duration, input: &ResumableUploadInput) -> bool {
-    // No cancel predicate: a plain sleep is correct and avoids needless wakeups.
-    if input.cancel.is_none() {
-        std::thread::sleep(total);
-        return true;
-    }
-    let deadline = std::time::Instant::now() + total;
-    loop {
-        if is_cancelled(input) {
-            return false;
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return true;
-        }
-        std::thread::sleep(CANCEL_POLL_SLICE.min(deadline - now));
-    }
-}
-
-/// Map a terminal status (a resumed session already `completed`/`failed`) onto a
-/// result; `None` when the session is still open and chunks must be sent.
-fn terminal_from_status(
-    config: &NamespaceConfig<'_>,
-    input: &ResumableUploadInput,
-    status: &UploadSessionStatus,
-) -> Result<Option<ResumableUploadResult>, ResumableUploadError> {
-    match status.state.as_str() {
-        "completed" => {
-            let uri = status.uri.clone().ok_or_else(|| {
-                ResumableUploadError::Protocol("a completed session carried no uri".into())
-            })?;
-            Ok(Some(ResumableUploadResult {
-                uri,
-                sha256: Some(status.sha256.clone()),
-                bytes: Some(status.total_bytes),
-                charged_usd_micros: None,
-                deduplicated: false,
-                session_id: Some(status.session_id.clone()),
-            }))
-        }
-        "failed" => Err(ResumableUploadError::Failed(
-            "the resumed session previously failed its integrity check".into(),
-        )),
-        "expired" => Err(ResumableUploadError::Failed(
-            "the resumed session has expired".into(),
-        )),
-        "assembling" => {
-            // A session reserved its attempt; bridge to it for the terminal
-            // outcome rather than re-sending chunks.
-            if let Some(attempt_id) = &status.attempt_id {
-                return poll_attempt(config, input, &status.session_id, attempt_id).map(Some);
-            }
-            Ok(None)
-        }
-        // "open" (or anything else) means chunks still need to flow.
-        _ => Ok(None),
+/// The result for an attempt the gateway committed. A committed attempt
+/// without a URI never gets here: the attempt answer is refused as unusable.
+fn stored_result(stored: UploadAttemptStatus, session_id: Option<&str>) -> ResumableUploadResult {
+    ResumableUploadResult {
+        uri: stored.uri.unwrap_or_default(),
+        sha256: stored.sha256,
+        bytes: stored.bytes,
+        charged_usd_micros: stored.charged_usd_micros,
+        deduplicated: stored.charged_usd_micros == Some(0),
+        session_id: session_id.map(str::to_string),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Source reading + streaming hash
+// The source
 // ---------------------------------------------------------------------------
 
-/// The size of a source in bytes.
-fn source_len(source: &ResumableSource) -> Result<u64, ResumableUploadError> {
-    match source {
-        ResumableSource::Bytes(b) => Ok(b.len() as u64),
-        ResumableSource::Path(path) => std::fs::metadata(path)
-            .map(|m| m.len())
-            .map_err(|e| ResumableUploadError::Source(format!("{}: {e}", path.display()))),
-    }
-}
-
-/// Read an entire source into memory (the single-shot path).
-fn read_source(source: &ResumableSource) -> Result<Vec<u8>, ResumableUploadError> {
-    match source {
-        ResumableSource::Bytes(b) => Ok(b.clone()),
-        ResumableSource::Path(path) => std::fs::read(path)
-            .map_err(|e| ResumableUploadError::Source(format!("{}: {e}", path.display()))),
-    }
-}
-
-/// The number of bytes read per pass when streaming a path source.
+/// The number of bytes read per pass when hashing a file.
 const STREAM_READ_BYTES: usize = 64 * 1024;
 
-/// Compute the whole-file SHA-256 in one bounded-memory streaming pass.
-fn stream_sha256(source: &ResumableSource) -> Result<[u8; 32], ResumableUploadError> {
-    match source {
-        ResumableSource::Bytes(b) => Ok(sha256_bytes(b)),
-        ResumableSource::Path(path) => {
-            use std::io::Read;
-            let file = std::fs::File::open(path)
-                .map_err(|e| ResumableUploadError::Source(format!("{}: {e}", path.display())))?;
-            let mut reader = std::io::BufReader::new(file);
-            let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; STREAM_READ_BYTES];
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| {
-                    ResumableUploadError::Source(format!("{}: {e}", path.display()))
-                })?;
-                if n == 0 {
-                    break;
-                }
-                Digest::update(&mut hasher, &buf[..n]);
-            }
-            Ok(hasher.finalize().into())
-        }
-    }
+/// The bytes being uploaded, opened once for the whole upload.
+enum Source<'a> {
+    /// A blob the caller holds in memory; chunks are slices of it.
+    Memory(&'a [u8]),
+    /// A file, with the size it had when it was opened and the one buffer its
+    /// chunks are read into.
+    File {
+        path: &'a Path,
+        file: std::fs::File,
+        len: u64,
+        buffer: Vec<u8>,
+    },
 }
 
-/// Read one chunk by index from the source, honouring the server's authoritative
-/// chunk size AND the declared whole-file total.
-///
-/// Every read is bounded to `min(chunk_bytes, total_bytes - offset)`, so the
-/// final chunk is exactly the declared remainder. Bounding by `total_bytes` (not
-/// just `chunk_bytes`) is what keeps the index ↔ offset grid honest when the
-/// underlying file grew after the create-time hash: a path read that trusted only
-/// `chunk_bytes` would pull `chunk_bytes` worth into the last chunk from the now-
-/// larger file, contradicting the declared digest. The remainder bound makes the
-/// last chunk a pure function of the declaration regardless of the live file size.
-fn read_chunk(
-    source: &ResumableSource,
-    index: u32,
-    chunk_bytes: u64,
-    total_bytes: u64,
-) -> Result<Vec<u8>, ResumableUploadError> {
-    let offset = u64::from(index) * chunk_bytes;
-    if offset >= total_bytes {
-        return Ok(Vec::new());
-    }
-    // The exact number of bytes this chunk must carry per the declaration.
-    let want = total_bytes.saturating_sub(offset).min(chunk_bytes);
-    let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
-    match source {
-        ResumableSource::Bytes(b) => {
-            let source_len = b.len() as u64;
-            // A resume whose in-memory source is shorter than the server-declared
-            // grid would put `offset` at or past the buffer end; slicing
-            // `b[offset..]` there panics. Reject it as a recoverable error so a
-            // library/CLI never aborts on a too-short source.
-            if offset >= source_len {
-                return Err(ResumableUploadError::SourceTruncated {
-                    index,
-                    offset,
-                    source_len,
-                });
+impl<'a> Source<'a> {
+    fn open(source: &'a ResumableSource) -> Result<Self, String> {
+        match source {
+            ResumableSource::Bytes(bytes) => Ok(Source::Memory(bytes)),
+            ResumableSource::Path(path) => {
+                let describe = |error: std::io::Error| format!("{}: {error}", path.display());
+                let file = std::fs::File::open(path).map_err(describe)?;
+                let len = file.metadata().map_err(describe)?.len();
+                Ok(Source::File {
+                    path,
+                    file,
+                    len,
+                    buffer: Vec::new(),
+                })
             }
-            let end = offset.saturating_add(want);
-            // The declared remainder must fit inside the actual source. A source
-            // truncated below the declared total cannot produce the declared
-            // chunk bytes, so surface that rather than silently sending a short
-            // chunk the server's digest check would reject.
-            if end > source_len {
-                return Err(ResumableUploadError::SourceTruncated {
-                    index,
-                    offset,
-                    source_len,
-                });
-            }
-            Ok(b[offset as usize..end as usize].to_vec())
         }
-        ResumableSource::Path(path) => {
-            use std::io::{Read, Seek, SeekFrom};
-            // Bound the path source against the declared grid the same way: a file
-            // that shrank below the declared total cannot satisfy this chunk, so
-            // reject it rather than seeking past EOF and returning a short read
-            // the server would reject on its digest check.
-            let source_len = std::fs::metadata(path)
-                .map(|m| m.len())
-                .map_err(|e| ResumableUploadError::Source(format!("{}: {e}", path.display())))?;
-            if offset >= source_len || offset.saturating_add(want) > source_len {
-                return Err(ResumableUploadError::SourceTruncated {
-                    index,
-                    offset,
-                    source_len,
-                });
-            }
-            let mut file = std::fs::File::open(path)
-                .map_err(|e| ResumableUploadError::Source(format!("{}: {e}", path.display())))?;
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|e| ResumableUploadError::Source(format!("{}: {e}", path.display())))?;
-            let mut buf = vec![0u8; want_usize];
-            let mut filled = 0usize;
-            // A single read may return fewer bytes than requested; loop to fill
-            // the chunk to its declared length (or stop at EOF for a short read).
-            // The buffer is sized to the declared remainder, so a file that grew
-            // since the hash can never push extra bytes past `want`.
-            loop {
-                let n = file.read(&mut buf[filled..]).map_err(|e| {
-                    ResumableUploadError::Source(format!("{}: {e}", path.display()))
-                })?;
-                if n == 0 {
-                    break;
+    }
+
+    /// The size of the source, as measured when it was opened. This is the
+    /// size an upload declares, so every later read is held to it.
+    fn len(&self) -> u64 {
+        match self {
+            Source::Memory(bytes) => bytes.len() as u64,
+            Source::File { len, .. } => *len,
+        }
+    }
+
+    /// The SHA-256 of the whole source, in one bounded-memory pass.
+    fn sha256(&mut self) -> Result<[u8; 32], String> {
+        match self {
+            Source::Memory(bytes) => Ok(sha256_bytes(bytes)),
+            Source::File {
+                path, file, len, ..
+            } => {
+                let describe = |error: std::io::Error| format!("{}: {error}", path.display());
+                file.seek(SeekFrom::Start(0)).map_err(describe)?;
+                let mut reader = Read::take(&mut *file, *len);
+                let mut hasher = Sha256::new();
+                let mut buffer = vec![0u8; STREAM_READ_BYTES];
+                let mut hashed: u64 = 0;
+                loop {
+                    let read = match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(describe(error)),
+                    };
+                    Digest::update(&mut hasher, &buffer[..read]);
+                    hashed += read as u64;
                 }
-                filled += n;
-                if filled == buf.len() {
-                    break;
+                if hashed != *len {
+                    return Err(format!(
+                        "{}: the file ended after {hashed} of {len} bytes",
+                        path.display()
+                    ));
                 }
+                Ok(hasher.finalize().into())
             }
-            // A file that shrank between the metadata check above and this read
-            // stops the loop early at EOF with fewer than the declared bytes.
-            // Reject it as a recoverable error rather than returning a short chunk
-            // the server would reject on its digest check, keeping parity with the
-            // in-memory bounds checks above.
-            if filled != want_usize {
-                return Err(ResumableUploadError::SourceTruncated {
-                    index,
-                    offset,
-                    source_len: offset.saturating_add(filled as u64),
-                });
+        }
+    }
+
+    /// Exactly `len` bytes from `offset`. A source that no longer has them (a
+    /// file that shrank after it was opened) is an error rather than a short
+    /// chunk, which the gateway would refuse on its digest.
+    fn read(&mut self, offset: u64, len: u64) -> Result<&[u8], String> {
+        match self {
+            Source::Memory(bytes) => usize::try_from(offset)
+                .ok()
+                .zip(usize::try_from(len).ok())
+                .and_then(|(offset, len)| bytes.get(offset..offset.checked_add(len)?))
+                .ok_or_else(|| {
+                    format!(
+                        "the source holds {} bytes, fewer than the {len} wanted at offset {offset}",
+                        bytes.len()
+                    )
+                }),
+            Source::File {
+                path, file, buffer, ..
+            } => {
+                let describe = |error: std::io::Error| format!("{}: {error}", path.display());
+                let wanted = usize::try_from(len)
+                    .map_err(|_| format!("a chunk of {len} bytes does not fit in memory"))?;
+                file.seek(SeekFrom::Start(offset)).map_err(describe)?;
+                buffer.resize(wanted, 0);
+                file.read_exact(buffer).map_err(describe)?;
+                Ok(buffer)
             }
-            Ok(buf)
         }
     }
 }
@@ -1102,21 +1637,27 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// The default completion idempotency key, derived deterministically from the
-/// declared whole-file digest (lowercase hex).
-///
-/// The `resumable-<sha256hex>` shape is shared with the other-language SDKs so a
-/// TypeScript client and a Rust client completing the same content compute an
-/// identical key; the gateway then replays one recorded terminal result for both.
-fn default_idempotency_key(declared_sha256_hex: &str) -> String {
-    format!("resumable-{declared_sha256_hex}")
+/// Hold the digest of a source against the one its caller named, when the
+/// caller named one (hex, either case). Called before the first request of a
+/// fresh upload, so a mismatch has sent nothing.
+fn expect_digest(actual: &str, expected: Option<&str>) -> Result<(), ResumableUploadError> {
+    match expected {
+        Some(expected) if !expected.eq_ignore_ascii_case(actual) => {
+            Err(Kind::SourceMismatch(format!(
+                "its SHA-256 is {actual}, and the caller expected {}",
+                expected.to_ascii_lowercase()
+            ))
+            .into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Standard base64 (RFC 4648, with padding) of a byte slice.
 ///
 /// Hand-rolled rather than pulling a base64 crate into the feature graph: the
-/// only base64 the SDK emits is the per-chunk `Digest` header, and a self-
-/// contained encoder keeps the transport-free build dependency-clean.
+/// only standard base64 the SDK emits is the per-chunk `Digest` header, and a
+/// self-contained encoder keeps the dependency graph small.
 fn base64_standard(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -1141,62 +1682,6 @@ fn base64_standard(bytes: &[u8]) -> String {
     out
 }
 
-/// Parse a JSON body into `T`, mapping a decode failure to the resumable error.
-fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ResumableUploadError> {
-    serde_json::from_slice(body).map_err(|e| ResumableUploadError::Decode(e.to_string()))
-}
-
-/// Lift a funding `402` into the typed variant, carrying the verbatim problem.
-fn funding_error(response: crate::client::transport::ClientResponse) -> ResumableUploadError {
-    match into_http_error(response) {
-        Err(ClientError::Http(boxed)) => ResumableUploadError::InsufficientFunds(boxed),
-        Err(other) => ResumableUploadError::Http(other),
-        // A 402 always maps to an Http error; this arm is unreachable in
-        // practice but keeps the function total.
-        Ok(_) => ResumableUploadError::Protocol("a 402 response parsed as success".into()),
-    }
-}
-
-/// Whether a chunk-PUT HTTP error is the client's fault (terminal) rather than a
-/// transient server/transport hiccup worth retrying.
-fn is_terminal_chunk_error(err: &ResumableUploadError) -> bool {
-    match err {
-        ResumableUploadError::Http(ClientError::Http(boxed)) => {
-            let status = boxed.http_status();
-            // Any definitive client-side 4xx is terminal: a conflicting digest,
-            // a size mismatch, an unauthorised/forbidden caller, an expired or
-            // missing session. 408 (request timeout) and 429 (rate limited) are
-            // worth a retry.
-            (400..500).contains(&status) && status != 408 && status != 429
-        }
-        // A transport/egress failure is transient.
-        ResumableUploadError::Http(_) => false,
-        // Anything else surfaced here is already terminal.
-        _ => true,
-    }
-}
-
-/// Percent-encode a path segment for the characters that occur in a session id /
-/// attempt id (UUIDs are unreserved, but a defensive encoder keeps a non-UUID
-/// caller safe).
-fn encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,161 +1698,65 @@ mod tests {
         assert_eq!(base64_standard(b"foobar"), "Zm9vYmFy");
     }
 
-    #[test]
-    fn base64_standard_round_trips_a_sha256_digest() {
-        let digest = sha256_bytes(b"the quick brown fox");
-        let b64 = base64_standard(&digest);
-        // 32 bytes -> 44 base64 characters (with one '=' pad).
-        assert_eq!(b64.len(), 44);
-        assert!(b64.ends_with('='));
-    }
-
-    #[test]
-    fn read_chunk_slices_in_memory_bytes_with_a_short_final_chunk() {
-        let data: Vec<u8> = (0u8..=255).collect();
-        let total = data.len() as u64;
-        let source = ResumableSource::Bytes(data.clone());
-        let chunk_bytes = 100u64;
-        let c0 = read_chunk(&source, 0, chunk_bytes, total).unwrap();
-        let c1 = read_chunk(&source, 1, chunk_bytes, total).unwrap();
-        let c2 = read_chunk(&source, 2, chunk_bytes, total).unwrap();
-        assert_eq!(c0, &data[0..100]);
-        assert_eq!(c1, &data[100..200]);
-        assert_eq!(c2, &data[200..256]);
-        assert_eq!(c2.len(), 56, "the final chunk is the remainder");
-        // Reassembly equals the original.
-        let mut joined = c0;
-        joined.extend(c1);
-        joined.extend(c2);
-        assert_eq!(joined, data);
-    }
-
-    #[test]
-    fn read_chunk_bounds_the_final_chunk_to_the_declared_total_when_the_file_grew() {
-        // The declared total is 250 bytes (the size hashed at create time). The
-        // file on disk has since grown to 300 bytes. With a 100-byte chunk size,
-        // the final chunk (index 2) must be exactly the declared remainder (50
-        // bytes), NOT a full 100-byte read from the now-larger file. Bounding the
-        // read by total_bytes is what keeps the chunk grid consistent with the
-        // declared digest.
-        let declared_total = 250u64;
-        let chunk_bytes = 100u64;
-        let grown: Vec<u8> = (0u8..=255).chain(0u8..44).collect(); // 300 bytes
-        assert_eq!(grown.len(), 300);
-
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("cw-resumable-grown-{}.bin", std::process::id()));
-        std::fs::write(&path, &grown).unwrap();
-        let source = ResumableSource::Path(path.clone());
-
-        let last = read_chunk(&source, 2, chunk_bytes, declared_total).unwrap();
-        let _ = std::fs::remove_file(&path);
-
-        // The last chunk is exactly the declared remainder: 250 - 200 = 50 bytes,
-        // and those bytes are the original declared tail, not the grown extension.
-        assert_eq!(last.len(), 50, "final chunk is the declared remainder");
-        assert_eq!(last, &grown[200..250]);
-    }
-
-    #[test]
-    fn read_chunk_bytes_source_bounds_final_chunk_to_declared_total() {
-        // The in-memory blob is longer than the declared total (e.g. the caller
-        // passed a buffer that was re-grown after the create-time hash). The final
-        // chunk must still be the declared remainder, never a full chunk read.
-        let declared_total = 150u64;
-        let chunk_bytes = 100u64;
-        let oversized: Vec<u8> = (0u8..200).collect();
-        let source = ResumableSource::Bytes(oversized.clone());
-        let last = read_chunk(&source, 1, chunk_bytes, declared_total).unwrap();
-        assert_eq!(last.len(), 50, "final chunk honours the declared total");
-        assert_eq!(last, &oversized[100..150]);
-    }
-
-    #[test]
-    fn stream_sha256_equals_one_shot_for_in_memory_bytes() {
-        let data = b"resumable-upload-content".to_vec();
-        let streamed = stream_sha256(&ResumableSource::Bytes(data.clone())).unwrap();
-        assert_eq!(streamed, sha256_bytes(&data));
-    }
-
-    #[test]
-    fn read_chunk_too_short_in_memory_resume_source_returns_a_recoverable_error() {
-        // A resume whose declared grid (total 250, 100-byte chunks => index 2 at
-        // offset 200) is served by an in-memory source that is now only 50 bytes:
-        // the offset is past the buffer. The old code sliced `b[200..]` and
-        // PANICKED. The guard must turn this into a recoverable SourceTruncated
-        // error instead, so a library/CLI never aborts on a too-short source.
-        let declared_total = 250u64;
-        let chunk_bytes = 100u64;
-        let too_short: Vec<u8> = (0u8..50).collect();
-        let source = ResumableSource::Bytes(too_short);
-
-        let err = read_chunk(&source, 2, chunk_bytes, declared_total).unwrap_err();
-        match err {
-            ResumableUploadError::SourceTruncated {
-                index,
-                offset,
-                source_len,
-            } => {
-                assert_eq!(index, 2);
-                assert_eq!(offset, 200);
-                assert_eq!(source_len, 50);
-            }
-            other => panic!("expected SourceTruncated, got {other:?}"),
+    fn file_of(bytes: u64) -> Sent {
+        Sent {
+            sha256: "ab".repeat(32),
+            bytes,
         }
     }
 
     #[test]
-    fn read_chunk_partially_short_in_memory_source_returns_a_recoverable_error() {
-        // The offset is inside the buffer but the declared remainder runs past its
-        // end (offset 100, want 50, but only 120 bytes available). Sending a short
-        // chunk would fail the server's digest check, so this is rejected as a
-        // recoverable SourceTruncated rather than silently producing a 20-byte chunk.
-        let declared_total = 150u64;
-        let chunk_bytes = 100u64;
-        let partial: Vec<u8> = (0u8..120).collect();
-        let source = ResumableSource::Bytes(partial);
-
-        let err = read_chunk(&source, 1, chunk_bytes, declared_total).unwrap_err();
-        assert!(
-            matches!(err, ResumableUploadError::SourceTruncated { index: 1, .. }),
-            "expected SourceTruncated for a partially short source, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn read_chunk_too_short_path_resume_source_returns_a_recoverable_error() {
-        // The same guard applies to a path source that shrank below the declared
-        // grid: rather than seeking past EOF and returning a short read, the helper
-        // surfaces a recoverable SourceTruncated error.
-        let declared_total = 250u64;
-        let chunk_bytes = 100u64;
-        let too_short: Vec<u8> = (0u8..50).collect();
-
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("cw-resumable-short-{}.bin", std::process::id()));
-        std::fs::write(&path, &too_short).unwrap();
-        let source = ResumableSource::Path(path.clone());
-
-        let result = read_chunk(&source, 2, chunk_bytes, declared_total);
-        let _ = std::fs::remove_file(&path);
-
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, ResumableUploadError::SourceTruncated { index: 2, .. }),
-            "expected SourceTruncated for a too-short path source, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn default_idempotency_key_matches_the_cross_sdk_scheme() {
-        // The format string MUST be `resumable-<sha256hex>` so a TypeScript client
-        // and a Rust client computing the key for the same content agree.
-        let hex = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef0";
+    fn the_grid_cuts_a_file_into_whole_chunks_and_a_remainder() {
+        let session = Session::new("s", file_of(256), 100, 3).expect("a consistent grid");
+        assert_eq!(session.chunk(0), Some((0, 100)));
+        assert_eq!(session.chunk(1), Some((100, 100)));
+        assert_eq!(session.chunk(2), Some((200, 56)));
         assert_eq!(
-            default_idempotency_key(hex),
-            format!("resumable-{hex}"),
-            "default key must be resumable-<declared sha256 hex>"
+            session.chunk(3),
+            None,
+            "an index past the grid has no chunk"
         );
+        assert_eq!(session.bytes_held(&[]), 256);
+        assert_eq!(session.bytes_held(&[2]), 200);
+        assert_eq!(session.bytes_held(&[0, 1, 2]), 0);
+    }
+
+    #[test]
+    fn memory_chunks_are_slices_and_a_read_past_the_end_is_an_error() {
+        let data: Vec<u8> = (0u8..=255).collect();
+        let mut source = Source::Memory(&data);
+        assert_eq!(source.len(), 256);
+        assert_eq!(source.read(200, 56).unwrap(), &data[200..256]);
+        assert!(source.read(200, 57).is_err());
+        assert!(source.read(300, 1).is_err());
+        assert_eq!(source.sha256().unwrap(), sha256_bytes(&data));
+    }
+
+    #[test]
+    fn a_file_source_hashes_and_reads_what_it_held_when_opened() {
+        let data: Vec<u8> = (0u8..=255).chain(0u8..44).collect();
+        let path = std::env::temp_dir().join(format!(
+            "label309-upload-source-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let spec = ResumableSource::Path(path.clone());
+        let outcome = (|| {
+            let mut source = Source::open(&spec)?;
+            let hash = source.sha256()?;
+            let tail = source.read(200, 100)?.to_vec();
+            // The file shrinks under the open source: the chunk it no longer
+            // holds is an error, not a short read.
+            std::fs::write(&path, &data[..250]).map_err(|e| e.to_string())?;
+            let after_shrink = source.read(200, 100).map(<[u8]>::to_vec);
+            Ok::<_, String>((source.len(), hash, tail, after_shrink))
+        })();
+        let _ = std::fs::remove_file(&path);
+        let (len, hash, tail, after_shrink) = outcome.expect("the file source works");
+        assert_eq!(len, 300);
+        assert_eq!(hash, sha256_bytes(&data));
+        assert_eq!(tail, &data[200..300]);
+        assert!(after_shrink.is_err());
     }
 }

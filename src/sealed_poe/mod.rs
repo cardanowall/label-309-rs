@@ -7,30 +7,45 @@
 //! X-Wing `mlkem768x25519` hybrid) or through an Argon2id-stretched
 //! passphrase. The module layers:
 //!
-//! - [`aead`] — the AEAD primitives: ChaCha20-Poly1305 (RFC 8439) for the
+//! - [`aead`]: the AEAD primitives. ChaCha20-Poly1305 (RFC 8439) for the
 //!   per-slot CEK wrap and the STREAM chunks, plus XChaCha20-Poly1305 as a
 //!   general-purpose primitive (not used by the sealed-PoE content layer).
-//! - [`kem`] — classical X25519 ECDH (RFC 7748, with the all-zero rejection)
+//! - [`kem`]: classical X25519 ECDH (RFC 7748, with the all-zero rejection)
 //!   and the X-Wing hybrid KEM (ML-KEM-768 + X25519).
-//! - [`stream`] — the segmented STREAM content format (chunk machines and
+//! - [`stream`]: the segmented STREAM content format (chunk machines and
 //!   whole-buffer helpers).
-//! - [`transcript`] — the byte-critical shared core: `hashes_hash`, the slots
+//! - [`transcript`]: the byte-critical shared core (`hashes_hash`, the slots
 //!   and passphrase transcripts, the payload-key derivations, and the per-slot
-//!   KEK salts.
-//! - [`wrap`] / [`unwrap`] — the slots path: producer wrap and the recipient
-//!   trial-decrypt with the per-slot MAC fold.
-//! - [`passphrase`] / [`normalize`] — the passphrase path: seal/open with the
-//!   in-ciphertext key commitment, and the pinned passphrase normalization
+//!   KEK salts).
+//! - [`content_hashes`]: the item's content-hash map, with the one judgement
+//!   of the map every function makes first and the comparison of a plaintext
+//!   with the digests it carries.
+//! - [`wrap`] / [`unwrap`]: the slots path, with the producer wrap and the
+//!   recipient trial-decrypt with the per-slot MAC fold.
+//! - [`passphrase`] / [`normalize`]: the passphrase path, with seal/open and
+//!   the in-ciphertext key commitment, and the pinned passphrase normalization
 //!   profile.
-//! - [`envelope`] / [`slots`] / [`errors`] — wire shapes and the typed error
+//! - [`stream_io`]: both paths over `Read`/`Write`, for items too large to
+//!   hold in memory.
+//! - [`envelope`] / [`slots`] / [`errors`]: wire shapes and the typed error
 //!   taxonomy.
+//! - [`testing`]: sealing with caller-supplied secrets, for test vectors
+//!   only.
+//!
+//! Sealing and opening judge their inputs in one pinned order, before any key
+//! work, and both confirm the content: a seal refuses a plaintext that is not
+//! the one the item's `hashes` name, and an open hands out a plaintext only
+//! when it is. Every public seal draws its secrets from the operating-system
+//! CSPRNG.
 //!
 //! Every output here is reproduced byte-for-byte by the TypeScript
 //! (`@cardanowall/sdk-ts`) and Python (`cardanowall-sdk`) SDKs and is pinned
 //! against the shared cross-implementation test vectors.
 
 pub mod aead;
+pub mod content_hashes;
 pub mod envelope;
+pub(crate) mod envelope_size;
 pub mod errors;
 pub mod kem;
 pub mod normalize;
@@ -38,6 +53,7 @@ pub mod passphrase;
 pub mod slots;
 pub mod stream;
 pub mod stream_io;
+pub mod testing;
 pub mod transcript;
 pub mod unwrap;
 pub mod wrap;
@@ -48,18 +64,25 @@ pub use aead::{
 };
 pub use kem::{
     mlkem768x25519_decapsulate, mlkem768x25519_encapsulate, mlkem768x25519_public_key_from_seed,
-    x25519_ecdh, x25519_ecdh_unvalidated, x25519_public_key, KemError, MLKEM768X25519_ENC_LENGTH,
-    MLKEM768X25519_ESEED_LENGTH, MLKEM768X25519_PUBLIC_KEY_LENGTH,
-    MLKEM768X25519_SHARED_SECRET_LENGTH, MLKEM768X25519_SK_SEED_LENGTH,
+    mlkem768x25519_public_key_is_valid, x25519_ecdh, x25519_ecdh_unvalidated, x25519_public_key,
+    KemError, MLKEM768X25519_ENC_LENGTH, MLKEM768X25519_ESEED_LENGTH,
+    MLKEM768X25519_PUBLIC_KEY_LENGTH, MLKEM768X25519_SHARED_SECRET_LENGTH,
+    MLKEM768X25519_SK_SEED_LENGTH,
 };
 
+pub use content_hashes::content_matches_hashes;
 pub use envelope::{sealed_envelope_from_parsed, ParsedEnvelope, ParsedSlot};
-pub use errors::{EciesSealedPoeError, EciesSealedPoeErrorCode};
+pub use errors::{
+    EciesSealedPoeError, EciesSealedPoeErrorCode, SealedOpenFailureReason, SealedStreamError,
+};
 pub use normalize::{normalize_passphrase, MAX_PASSPHRASE_INPUT_BYTES, UNICODE_WHITE_SPACE};
 pub use passphrase::{
-    passphrase_sealed_poe_open, passphrase_sealed_poe_seal, PassphraseOpenArgs,
-    PassphraseOpenResult, PassphraseSealArgs, MAX_PASSPHRASE_SALT_LENGTH,
-    MIN_PASSPHRASE_SALT_LENGTH, PASSPHRASE_COMMITMENT_LENGTH, PASSPHRASE_KDF_ARGON2ID,
+    derive_passphrase_cek, open_with_passphrase_cek, passphrase_sealed_poe_open,
+    passphrase_sealed_poe_seal, DerivePassphraseCekArgs, PassphraseCekOpenArgs,
+    PassphraseCekOpenResult, PassphraseKdf, PassphraseOpenArgs, PassphraseOpenLimits,
+    PassphraseOpenResult, PassphraseParams, PassphraseSealArgs, PassphraseSealedEnvelope,
+    PassphraseSealedPoeOutput, MAX_PASSPHRASE_SALT_LENGTH, MIN_PASSPHRASE_SALT_LENGTH,
+    PASSPHRASE_ARGON2_CEILING, PASSPHRASE_COMMITMENT_LENGTH, PASSPHRASE_KDF_ARGON2ID,
 };
 pub use slots::{
     Mlkem768X25519Slot, SealedEnvelope, SealedPoeOutput, SealedSlots, X25519Slot,
@@ -70,10 +93,8 @@ pub use stream::{
     SEALED_CHUNK_SIZE, TAG_SIZE,
 };
 pub use stream_io::{
-    ecies_sealed_poe_seal_stream, ecies_sealed_poe_seal_stream_with_rng,
-    ecies_sealed_poe_unwrap_stream, passphrase_sealed_poe_open_stream,
-    passphrase_sealed_poe_seal_stream, PassphraseStreamOpenArgs, PassphraseStreamOpenOutcome,
-    PassphraseStreamSealArgs, StreamSealArgs, StreamUnwrapArgs, StreamUnwrapOutcome,
+    passphrase_open_stream, passphrase_seal_stream, seal_stream, unwrap_stream,
+    PassphraseOpenStreamArgs, PassphraseSealStreamArgs, SealStreamArgs, UnwrapStreamArgs,
 };
 pub use transcript::{
     compute_passphrase_hash, compute_slots_hash, item_hashes_hash, passphrase_payload_key,
@@ -87,11 +108,9 @@ pub use transcript::{
 };
 pub use unwrap::{
     ecies_sealed_poe_trial_decrypt, ecies_sealed_poe_unwrap, PrivsAttempted, RecipientKeyBundle,
-    SlotsAttempted, TrialDecryptKeys, TrialDecryptResult, UnwrapFailureReason, UnwrapKeys,
-    UnwrapProbe, UnwrapResult,
+    RecipientSecretKeys, SlotsAttempted, TrialDecryptResult, UnwrapProbe, UnwrapResult,
 };
 pub use wrap::{
-    ecies_sealed_poe_wrap_secure, ecies_sealed_poe_wrap_with_rng, uniform_index_ceiling,
-    RandomSource, SealedKem, WrapArgs, CARDANO_POE_HKDF_INFO_KEK,
+    ecies_sealed_poe_wrap, uniform_index_ceiling, SealedKem, WrapArgs, CARDANO_POE_HKDF_INFO_KEK,
     CARDANO_POE_HKDF_INFO_KEK_MLKEM768X25519, CARDANO_POE_HKDF_INFO_SLOTS_MAC,
 };

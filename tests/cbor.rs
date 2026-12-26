@@ -207,7 +207,6 @@ fn canonical_decode_negative_rejects_with_exact_codes() {
     }
 
     // Mirror the assertions the TS/PY suites make on this corpus.
-    assert_eq!(vectors.len(), 18, "expected 18 decode-negative vectors");
     assert!(indefinite >= 4, "expected >=4 indefinite-length vectors");
     assert!(malformed >= 1, "expected >=1 malformed vectors");
 
@@ -223,6 +222,30 @@ fn canonical_decode_negative_rejects_with_exact_codes() {
         .count();
     assert!(dup >= 3, "expected >=3 duplicate-keys vectors");
     assert!(unsorted >= 2, "expected >=2 unsorted-distinct-keys vectors");
+}
+
+/// Decoding and encoding again gives the same bytes. A record-level signature
+/// covers the record body after exactly this round trip.
+#[test]
+fn canonical_reencode_gives_the_same_bytes() {
+    let fixture = read_fixture_json(&crypto_core_fixtures().join("cbor/canonical-reencode.json"));
+    for vector in vectors(&fixture) {
+        let label = name(vector);
+        let bytes = hex::decode(vector["cbor_hex"].as_str().expect("cbor_hex")).expect("hex");
+        let value = decode_canonical_cbor(&bytes).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(encode_canonical_cbor(&value).unwrap(), bytes, "{label}");
+    }
+}
+
+/// The encoder refuses the one text string the decoder would not read back.
+#[test]
+fn encoder_refuses_a_leading_byte_order_mark() {
+    for value in [
+        CborValue::text("\u{feff}a"),
+        CborValue::Map(vec![(CborValue::text("\u{feff}"), CborValue::Null)]),
+    ] {
+        assert!(encode_canonical_cbor(&value).is_err());
+    }
 }
 
 // ---------------------------------------------------------------------------

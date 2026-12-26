@@ -12,17 +12,19 @@
 //! perform network I/O by construction; the panicking RNG additionally proves
 //! the pinned wrap draws no entropy.
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use cardanowall::hash::sha256;
 use cardanowall::poe_standard::{
-    encode_poe_record, validate_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, PoeRecord,
-    Slot, ValidateResult, ValidatorOptions, ValidatorRole,
+    encode_poe_record, validate_poe_record, EncScheme1, EncodeRecordOptions, EncryptionEnvelope,
+    ItemEntry, PoeRecord, Slot, ValidateResult, ValidatorOptions, ValidatorRole,
 };
+use cardanowall::sealed_poe::testing::{ecies_sealed_poe_wrap_deterministic, FixedSealSecrets};
 use cardanowall::sealed_poe::{
-    ecies_sealed_poe_trial_decrypt, ecies_sealed_poe_wrap_with_rng, sealed_envelope_from_parsed,
-    ParsedEnvelope, ParsedSlot, SealedEnvelope, SealedKem, SealedSlots, TrialDecryptKeys,
-    TrialDecryptResult, WrapArgs,
+    ecies_sealed_poe_trial_decrypt, sealed_envelope_from_parsed, ParsedEnvelope, ParsedSlot,
+    RecipientSecretKeys, SealedEnvelope, SealedKem, SealedSlots, TrialDecryptResult, WrapArgs,
 };
 use cardanowall::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
 
@@ -44,12 +46,6 @@ fn hashes() -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     map.insert("sha2-256".to_string(), sha256(PLAINTEXT).to_vec());
     map
-}
-
-/// All wrap material is pinned and the shuffle is skipped, so a draw from the
-/// RNG would be a contract violation — panic instead of supplying entropy.
-fn no_rng() -> impl FnMut(&mut [u8]) {
-    |_buf: &mut [u8]| panic!("the pinned wrap must not draw randomness")
 }
 
 /// The on-chain record body: canonical CBOR of a one-item record whose item
@@ -96,7 +92,7 @@ fn encode_sealed_record(envelope: &SealedEnvelope) -> Vec<u8> {
         crit: None,
         extensions: Vec::new(),
     };
-    encode_poe_record(&record).expect("canonical record encoding")
+    encode_poe_record(&record, &EncodeRecordOptions::default()).expect("canonical record encoding")
 }
 
 /// Walk the product feed-scan path: structural validation of the bare record
@@ -143,7 +139,7 @@ fn scan_record_bytes(record_bytes: &[u8], secret_key: &[u8]) -> TrialDecryptResu
     ecies_sealed_poe_trial_decrypt(
         &envelope,
         &item_hashes,
-        TrialDecryptKeys::Multi(&keys),
+        RecipientSecretKeys::Multi(&keys),
         None,
     )
     .expect("trial decrypt over a structurally valid envelope")
@@ -157,19 +153,18 @@ fn x25519_record_bytes() -> Vec<u8> {
     let publics = [other.public_key.to_vec(), recipient.public_key.to_vec()];
     let ephemerals = [pattern(0x20, 32), pattern(0x60, 32)];
     let item_hashes = hashes();
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: PLAINTEXT,
-            recipient_public_keys: &publics,
             hashes: &item_hashes,
-            kem: Some(SealedKem::X25519),
-            cek: Some(&cek()),
-            nonce: Some(&pattern(0x10, 24)),
-            ephemeral_secrets: Some(&ephemerals),
-            eseeds: None,
-            skip_shuffle: true,
+            recipient_public_keys: &publics,
+            kem: SealedKem::X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &cek(),
+            nonce: &pattern(0x10, 24),
+            ephemeral_secrets: &ephemerals,
+        },
     )
     .expect("wrap");
     encode_sealed_record(&out.envelope)
@@ -182,19 +177,18 @@ fn hybrid_record_bytes() -> Vec<u8> {
     let publics = [other.public_key.to_vec(), recipient.public_key.to_vec()];
     let eseeds = [pattern(0x21, 64), pattern(0x61, 64)];
     let item_hashes = hashes();
-    let out = ecies_sealed_poe_wrap_with_rng(
+    let out = ecies_sealed_poe_wrap_deterministic(
         WrapArgs {
             plaintext: PLAINTEXT,
-            recipient_public_keys: &publics,
             hashes: &item_hashes,
-            kem: Some(SealedKem::Mlkem768X25519),
-            cek: Some(&cek()),
-            nonce: Some(&pattern(0x30, 24)),
-            ephemeral_secrets: None,
-            eseeds: Some(&eseeds),
-            skip_shuffle: true,
+            recipient_public_keys: &publics,
+            kem: SealedKem::Mlkem768X25519,
         },
-        &mut no_rng(),
+        FixedSealSecrets {
+            cek: &cek(),
+            nonce: &pattern(0x30, 24),
+            ephemeral_secrets: &eseeds,
+        },
     )
     .expect("wrap");
     encode_sealed_record(&out.envelope)
@@ -250,4 +244,43 @@ fn hybrid_non_recipient_seed_scans_to_no_match() {
         scan_record_bytes(&record_bytes, &stranger.secret_seed),
         TrialDecryptResult::NoMatch
     );
+}
+
+/// Records sealed by an independent producer, through its public surface
+/// only: the scan finds the pinned slot and recovers the pinned CEK, for both
+/// KEMs (`cross-service/external-sealed-record.json` and its hybrid twin).
+#[test]
+fn records_of_another_producer_scan_to_the_pinned_slot_and_cek() {
+    for (file, secret_field) in [
+        (
+            "external-sealed-record.json",
+            "recipient_x25519_secret_key_hex",
+        ),
+        (
+            "external-sealed-record-hybrid.json",
+            "recipient_mlkem768x25519_secret_seed_hex",
+        ),
+    ] {
+        let fixture = common::read_fixture_json(
+            &common::label309_conformance()
+                .join("cross-service")
+                .join(file),
+        );
+        let expected = &fixture["expected"];
+        assert_eq!(expected["trial_decrypt_kind"], "match", "{file}");
+        assert_eq!(expected["matched_item_idx"], 0, "{file}");
+
+        let record_bytes = common::hex_of(&fixture["record"], "metadata_cbor_hex");
+        let secret = common::hex_of(&fixture["inputs"], secret_field);
+        let TrialDecryptResult::Match { slot_idx, cek } = scan_record_bytes(&record_bytes, &secret)
+        else {
+            panic!("{file}: the pinned recipient must match");
+        };
+        assert_eq!(slot_idx as u64, expected["matched_slot_idx"], "{file}");
+        assert_eq!(
+            cek.as_slice(),
+            common::hex_of(expected, "recovered_cek_hex"),
+            "{file}"
+        );
+    }
 }

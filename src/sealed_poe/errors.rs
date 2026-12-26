@@ -11,10 +11,14 @@
 //! failures, raw input length errors) carry construction-only names.
 //!
 //! A failed *decryption* (wrong recipient key, a tampered MAC, a tampered
-//! ciphertext, a wrong passphrase) is NOT an error here — it is a structured
-//! non-match returned by the unwrap / open path, never an exception. The codes
+//! ciphertext, a wrong passphrase, content that is not the one the item's
+//! hashes name) is NOT one of these errors: it is a
+//! [`SealedOpenFailureReason`], returned as a non-match by the buffered openers
+//! and carried by a [`SealedStreamError`] from the streaming ones. The codes
 //! below are reserved for malformed input and unsupported-algorithm conditions
 //! the caller can fix.
+
+use std::io;
 
 use thiserror::Error;
 
@@ -30,6 +34,9 @@ pub struct EciesSealedPoeError {
     pub code: EciesSealedPoeErrorCode,
     /// A human-readable description of the specific failure.
     pub message: String,
+    /// For [`EciesSealedPoeErrorCode::InvalidRecipientKey`]: the position of the
+    /// key in the list it came in.
+    pub index: Option<usize>,
 }
 
 impl EciesSealedPoeError {
@@ -38,6 +45,16 @@ impl EciesSealedPoeError {
         Self {
             code,
             message: message.into(),
+            index: None,
+        }
+    }
+
+    /// An `INVALID_RECIPIENT_KEY` naming the position of the refused key.
+    pub(crate) fn invalid_recipient_key(index: usize, message: impl Into<String>) -> Self {
+        Self {
+            code: EciesSealedPoeErrorCode::InvalidRecipientKey,
+            message: message.into(),
+            index: Some(index),
         }
     }
 
@@ -50,21 +67,17 @@ impl EciesSealedPoeError {
 
 /// The closed set of sealed-PoE error codes.
 ///
-/// Every variant corresponds to a named code in the TypeScript and Python
-/// `EciesSealedPoeErrorCode` union. Decrypt verdicts (`WRONG_RECIPIENT_KEY`,
-/// `TAMPERED_HEADER`, `TAMPERED_CIPHERTEXT`) are deliberately absent: they are
-/// non-match results, not errors.
+/// Every variant but [`RngUnavailable`](Self::RngUnavailable) corresponds to a
+/// named code in the TypeScript and Python `EciesSealedPoeErrorCode` union.
+/// The verdicts of an open that depend on keys or content are deliberately
+/// absent: they are a [`SealedOpenFailureReason`], not an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EciesSealedPoeErrorCode {
     /// The recipient/slot count was zero; at least one recipient is required.
     EncSlotsEmpty,
-    /// A required `slots` array was absent from the envelope.
-    EncSlotsRequired,
-    /// A required `slots_mac` field was absent from the envelope.
-    EncSlotsMacRequired,
     /// The `slots_mac` was present but not exactly 32 bytes.
     EncSlotsMacInvalidLength,
-    /// A recipient public key (wrap) or slot `epk` was the wrong length.
+    /// A classical slot's `epk` was not exactly 32 bytes.
     KemEpkLengthMismatch,
     /// A hybrid slot's `kem_ct` was not exactly the 1120-byte X-Wing
     /// ciphertext.
@@ -84,10 +97,11 @@ pub enum EciesSealedPoeErrorCode {
     UnsupportedAeadAlg,
     /// The envelope `kem` was not `x25519` or `mlkem768x25519`.
     UnsupportedKemAlg,
-    /// The parsed envelope shape was structurally invalid.
-    InvalidEnvelopeShape,
-    /// A recipient secret key was the wrong length, or the unwrap-args form
-    /// (single / multi / bundle) was not exactly one non-empty selection.
+    /// A recipient key was unusable: a public key refused at seal time (a wrong
+    /// length for the KEM, a small-order X25519 point, an ML-KEM modulus
+    /// failure), a secret key of the wrong length at open time, or an empty
+    /// list of secret keys. The error's `index` names the key when one key of a
+    /// list is at fault.
     InvalidRecipientKey,
     /// A per-slot `wrap` field was not exactly 48 bytes.
     WrapLengthMismatch,
@@ -110,6 +124,17 @@ pub enum EciesSealedPoeErrorCode {
     /// the ciphertext to the plaintext only through the item's content-hash
     /// claim, so there must be at least one entry to bind.
     EncRequiresContentHash,
+    /// The item's `hashes` map names an algorithm outside the content-hash
+    /// registry. Sealed content is checked against every entry, so an entry
+    /// that cannot be recomputed is refused instead of skipped.
+    UnsupportedHashAlg,
+    /// A digest in the item's `hashes` map is not the length its algorithm
+    /// produces.
+    HashDigestLengthMismatch,
+    /// The plaintext handed to a seal is not the one the item's `hashes` name.
+    /// Refused before the ciphertext is complete: a record sealed over other
+    /// content would never open for its recipients.
+    ContentHashMismatch,
     /// The passphrase KDF identifier was not `argon2id` (the sole registered
     /// passphrase KDF).
     EncPassphraseAlgUnsupported,
@@ -122,9 +147,13 @@ pub enum EciesSealedPoeErrorCode {
     /// KDF work, so a below-floor passphrase envelope is categorically
     /// outside the construction.
     EncPassphraseArgon2ParamsTooLow,
-    /// An Argon2id parameter was outside the wire range `0..2^32-1` (a raw
-    /// caller-input error with no wire counterpart: the wire encoding cannot
-    /// carry such a value as a valid uint).
+    /// The Argon2id parameters exceed the ceiling in force: the reference
+    /// ceiling when sealing, the caller's limits (the reference ceiling by
+    /// default) when opening. Refused before any KDF work, so a record cannot
+    /// make its reader allocate without bound.
+    EncPassphraseParamsExceedPolicy,
+    /// An Argon2id parameter, or a limit given to an open, was outside
+    /// `1..2^32-1` (a raw caller-input error with no wire counterpart).
     InvalidPassphraseParams,
     /// The supplied passphrase normalized to the empty string under the
     /// pinned normalization profile — a whitespace-only or otherwise vacuous
@@ -148,26 +177,8 @@ pub enum EciesSealedPoeErrorCode {
     /// loudly rather than emit a zeroed (globally known) content key.
     ///
     /// This code has no counterpart in the TypeScript / Python SDKs, whose
-    /// host runtimes expose an infallible CSPRNG; it is specific to the Rust
-    /// secure-by-default wrap, which reads the OS RNG directly.
+    /// host runtimes expose an infallible CSPRNG.
     RngUnavailable,
-    /// A read from the plaintext source or a write to the ciphertext sink (or
-    /// the reverse, on unwrap) failed while a streaming seal / unwrap was
-    /// driving the content STREAM over [`std::io::Read`] / [`std::io::Write`].
-    ///
-    /// Specific to the Rust streaming APIs (`ecies_sealed_poe_seal_stream` /
-    /// `ecies_sealed_poe_unwrap_stream`), which thread real I/O: the TypeScript
-    /// and Python streaming surfaces report a source/sink failure through their
-    /// host iteration protocols instead.
-    IoError,
-    /// A streaming seal / unwrap stopped because the caller's `cancel` closure
-    /// returned `true`. A cooperative cancellation, checked once per chunk — not
-    /// a corruption or an input error.
-    ///
-    /// Specific to the Rust streaming APIs, whose cancellation primitive is a
-    /// closure; the TypeScript surface uses an `AbortSignal` and the Python
-    /// surface a cancel callable.
-    Cancelled,
 }
 
 impl EciesSealedPoeErrorCode {
@@ -176,8 +187,6 @@ impl EciesSealedPoeErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::EncSlotsEmpty => "ENC_SLOTS_EMPTY",
-            Self::EncSlotsRequired => "ENC_SLOTS_REQUIRED",
-            Self::EncSlotsMacRequired => "ENC_SLOTS_MAC_REQUIRED",
             Self::EncSlotsMacInvalidLength => "ENC_SLOTS_MAC_INVALID_LENGTH",
             Self::KemEpkLengthMismatch => "KEM_EPK_LENGTH_MISMATCH",
             Self::KemCtLengthMismatch => "KEM_CT_LENGTH_MISMATCH",
@@ -188,25 +197,26 @@ impl EciesSealedPoeErrorCode {
             Self::UnsupportedEnvelopeScheme => "UNSUPPORTED_ENVELOPE_SCHEME",
             Self::UnsupportedAeadAlg => "UNSUPPORTED_AEAD_ALG",
             Self::UnsupportedKemAlg => "UNSUPPORTED_KEM_ALG",
-            Self::InvalidEnvelopeShape => "INVALID_ENVELOPE_SHAPE",
             Self::InvalidRecipientKey => "INVALID_RECIPIENT_KEY",
             Self::WrapLengthMismatch => "WRAP_LENGTH_MISMATCH",
             Self::EncSlotsDuplicateKemMaterial => "ENC_SLOTS_DUPLICATE_KEM_MATERIAL",
             Self::EncSlotsTooMany => "ENC_SLOTS_TOO_MANY",
             Self::EncEnvelopeTooLarge => "ENC_ENVELOPE_TOO_LARGE",
             Self::EncRequiresContentHash => "ENC_REQUIRES_CONTENT_HASH",
+            Self::UnsupportedHashAlg => "UNSUPPORTED_HASH_ALG",
+            Self::HashDigestLengthMismatch => "HASH_DIGEST_LENGTH_MISMATCH",
+            Self::ContentHashMismatch => "CONTENT_HASH_MISMATCH",
             Self::EncPassphraseAlgUnsupported => "ENC_PASSPHRASE_ALG_UNSUPPORTED",
             Self::EncPassphraseSaltTooShort => "ENC_PASSPHRASE_SALT_TOO_SHORT",
             Self::EncPassphraseSaltTooLong => "ENC_PASSPHRASE_SALT_TOO_LONG",
             Self::EncPassphraseArgon2ParamsTooLow => "ENC_PASSPHRASE_ARGON2_PARAMS_TOO_LOW",
+            Self::EncPassphraseParamsExceedPolicy => "ENC_PASSPHRASE_PARAMS_EXCEED_POLICY",
             Self::InvalidPassphraseParams => "INVALID_PASSPHRASE_PARAMS",
             Self::EncPassphraseEmpty => "ENC_PASSPHRASE_EMPTY",
             Self::EncPassphraseUnnormalizable => "ENC_PASSPHRASE_UNNORMALIZABLE",
             Self::PassphraseInputTooLong => "PASSPHRASE_INPUT_TOO_LONG",
             Self::KdfDerivationFailed => "KDF_DERIVATION_FAILED",
             Self::RngUnavailable => "RNG_UNAVAILABLE",
-            Self::IoError => "IO_ERROR",
-            Self::Cancelled => "CANCELLED",
         }
     }
 }
@@ -214,5 +224,84 @@ impl EciesSealedPoeErrorCode {
 impl std::fmt::Display for EciesSealedPoeErrorCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Why a sealed item did not open.
+///
+/// These are diagnostics for the holder of the key or passphrase. A service
+/// answering callers it does not trust gives them one generic failure,
+/// whichever of these fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedOpenFailureReason {
+    /// No slot opens under any supplied key.
+    WrongRecipientKey,
+    /// A slot opens, but the header does not hold together.
+    TamperedHeader,
+    /// The ciphertext is cut, altered or extended, or (on the passphrase path)
+    /// the passphrase is wrong.
+    TamperedCiphertext,
+    /// Everything authenticated, and the plaintext is not the one the item's
+    /// `hashes` name.
+    ContentHashMismatch,
+}
+
+impl SealedOpenFailureReason {
+    /// The stable string for this reason, shared with the TypeScript and Python
+    /// SDKs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WrongRecipientKey => "WRONG_RECIPIENT_KEY",
+            Self::TamperedHeader => "TAMPERED_HEADER",
+            Self::TamperedCiphertext => "TAMPERED_CIPHERTEXT",
+            Self::ContentHashMismatch => "CONTENT_HASH_MISMATCH",
+        }
+    }
+}
+
+impl std::fmt::Display for SealedOpenFailureReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a streaming seal or open stopped before its normal end.
+///
+/// A streaming call that returns `Ok` handled the whole item: a seal wrote the
+/// complete ciphertext of the content its `hashes` name, an open wrote the
+/// complete plaintext and that plaintext matched every hash. Any other end is
+/// one of these, and whatever reached the target before it is not a result:
+/// discard it.
+#[derive(Debug, Error)]
+#[must_use = "a stream that did not end normally has not handled the item"]
+pub enum SealedStreamError {
+    /// The arguments or the envelope were refused. On a seal this includes
+    /// content that is not the one the item's `hashes` name
+    /// (`CONTENT_HASH_MISMATCH`).
+    #[error(transparent)]
+    Refused(#[from] EciesSealedPoeError),
+    /// The item did not open.
+    #[error("the sealed item did not open: {0}")]
+    NotOpened(SealedOpenFailureReason),
+    /// Reading the source failed. The source's own error is kept as it is.
+    #[error("reading the source failed: {0}")]
+    Source(#[source] io::Error),
+    /// Writing the target failed. The target's own error is kept as it is.
+    #[error("writing the target failed: {0}")]
+    Target(#[source] io::Error),
+    /// The caller's `cancel` closure returned `true`. Checked once per chunk.
+    #[error("the stream was cancelled")]
+    Cancelled,
+}
+
+impl SealedStreamError {
+    /// The reason an item did not open, when that is why the stream stopped.
+    #[must_use]
+    pub fn reason(&self) -> Option<SealedOpenFailureReason> {
+        match self {
+            Self::NotOpened(reason) => Some(*reason),
+            _ => None,
+        }
     }
 }

@@ -10,16 +10,9 @@
 //! and Python (`cardanowall-sdk`) SDKs and is pinned against the shared
 //! known-answer-test fixtures.
 
-// SHA-256 and SHA-3 ride the `digest` 0.11 traits (re-exported by `sha2` 0.11 /
-// `sha3` 0.12 / `shake` 0.1). BLAKE2b rides the `digest` 0.10 traits
-// (re-exported by `blake2` 0.10). The two trait generations are deliberately
-// kept apart — they have incompatible `Digest`/`Update` traits, so we import
-// each crate's own `Digest` under a local alias rather than trying to unify
-// them.
 use blake2::digest::consts::U32;
-use blake2::digest::Digest as Blake2Digest;
 use blake2::Blake2b;
-use sha2::{Digest as Sha2Digest, Sha256};
+use sha2::{Digest, Sha256};
 
 /// Wire identifier for the SHA-256 content-hash algorithm.
 ///
@@ -129,12 +122,61 @@ where
     let mut blake = Blake2b256::new();
     for chunk in chunks {
         let bytes = chunk.as_ref();
-        Sha2Digest::update(&mut sha, bytes);
-        Blake2Digest::update(&mut blake, bytes);
+        Digest::update(&mut sha, bytes);
+        Digest::update(&mut blake, bytes);
     }
     DualHashOutput {
         sha256: sha.finalize().into(),
         blake2b256: blake.finalize().into(),
+    }
+}
+
+/// Both content-hash digests of bytes that arrive piece by piece.
+///
+/// For content that is hashed while it is read and never held: feed every
+/// piece to [`update`](DualHasher::update) and take the digests with
+/// [`finish`](DualHasher::finish). The result is that of [`dual_hash`] over
+/// the pieces put together, wherever their boundaries fall.
+///
+/// ```
+/// use cardanowall::hash::{dual_hash, DualHasher};
+/// let mut hasher = DualHasher::new();
+/// hasher.update(b"the quick ");
+/// hasher.update(b"brown fox");
+/// assert_eq!(hasher.finish(), dual_hash(b"the quick brown fox"));
+/// ```
+#[derive(Clone, Default)]
+pub struct DualHasher {
+    sha: Sha256,
+    blake: Blake2b256,
+}
+
+impl DualHasher {
+    /// A hasher that has seen no byte yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed the next piece.
+    pub fn update(&mut self, piece: &[u8]) {
+        Digest::update(&mut self.sha, piece);
+        Digest::update(&mut self.blake, piece);
+    }
+
+    /// The digests of everything fed.
+    #[must_use]
+    pub fn finish(self) -> DualHashOutput {
+        DualHashOutput {
+            sha256: self.sha.finalize().into(),
+            blake2b256: self.blake.finalize().into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for DualHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DualHasher").finish_non_exhaustive()
     }
 }
 

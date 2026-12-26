@@ -19,6 +19,15 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
 use thiserror::Error;
+use zeroize::ZeroizeOnDrop;
+
+// Each cipher keeps its own copy of the key. Wiping it on drop is an optional
+// feature of the cipher crate, so this stops the build if that is ever lost.
+const _: () = {
+    const fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+    wiped_on_drop::<ChaCha20Poly1305>();
+    wiped_on_drop::<XChaCha20Poly1305>();
+};
 
 /// Failure to authenticate an AEAD ciphertext.
 ///
@@ -41,6 +50,29 @@ impl AeadError {
     }
 }
 
+/// Borrow `key` as the 32-byte cipher key without copying the secret.
+///
+/// # Panics
+///
+/// Panics if `key` is not 32 bytes.
+fn key_ref(key: &[u8]) -> &Key {
+    key.try_into().expect("AEAD key must be 32 bytes")
+}
+
+/// Borrow `nonce` as the cipher's fixed-length nonce type `N`.
+///
+/// # Panics
+///
+/// Panics if `nonce` is not exactly the length `N` requires.
+fn nonce_ref<'a, N>(nonce: &'a [u8]) -> &'a N
+where
+    &'a N: TryFrom<&'a [u8]>,
+{
+    nonce
+        .try_into()
+        .unwrap_or_else(|_| panic!("AEAD nonce has the wrong length"))
+}
+
 /// Encrypt with ChaCha20-Poly1305 (RFC 8439, 12-byte nonce).
 ///
 /// Returns `ciphertext ‖ tag`: the ciphertext with the 16-byte Poly1305 tag
@@ -59,10 +91,10 @@ pub fn chacha20_poly1305_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(key_ref(key));
     cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce_ref::<Nonce>(nonce),
             Payload {
                 msg: plaintext,
                 aad,
@@ -91,10 +123,10 @@ pub fn chacha20_poly1305_decrypt(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, AeadError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(key_ref(key));
     cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            nonce_ref::<Nonce>(nonce),
             Payload {
                 msg: ciphertext,
                 aad,
@@ -118,10 +150,10 @@ pub fn xchacha20_poly1305_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(key_ref(key));
     cipher
         .encrypt(
-            XNonce::from_slice(nonce),
+            nonce_ref::<XNonce>(nonce),
             Payload {
                 msg: plaintext,
                 aad,
@@ -150,10 +182,10 @@ pub fn xchacha20_poly1305_decrypt(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, AeadError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(key_ref(key));
     cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce_ref::<XNonce>(nonce),
             Payload {
                 msg: ciphertext,
                 aad,
@@ -218,5 +250,26 @@ mod tests {
     fn error_carries_the_shared_code() {
         let err = chacha20_poly1305_decrypt(&[0u8; 32], &[0u8; 12], b"", &[0u8; 16]).unwrap_err();
         assert_eq!(err.code(), "aead_verification_failed");
+    }
+
+    // A wrong-length key or nonce is caller misuse: it must stop the call, never
+    // be silently truncated or padded into a different key.
+
+    #[test]
+    #[should_panic(expected = "AEAD key must be 32 bytes")]
+    fn a_short_key_panics_instead_of_encrypting() {
+        let _ = chacha20_poly1305_encrypt(&[0u8; 31], &[0u8; 12], b"", b"x");
+    }
+
+    #[test]
+    #[should_panic(expected = "AEAD nonce has the wrong length")]
+    fn a_12_byte_nonce_is_refused_by_the_extended_nonce_cipher() {
+        let _ = xchacha20_poly1305_encrypt(&[0u8; 32], &[0u8; 12], b"", b"x");
+    }
+
+    #[test]
+    #[should_panic(expected = "AEAD nonce has the wrong length")]
+    fn a_24_byte_nonce_is_refused_by_the_rfc_8439_cipher() {
+        let _ = chacha20_poly1305_decrypt(&[0u8; 32], &[0u8; 24], b"", &[0u8; 16]);
     }
 }

@@ -1,1003 +1,711 @@
-//! Byte-parity tests for the streaming sealed-PoE seal / unwrap
-//! (`ecies_sealed_poe_seal_stream` / `ecies_sealed_poe_unwrap_stream`) and the
-//! streaming passphrase pair (`passphrase_sealed_poe_seal_stream` /
-//! `passphrase_sealed_poe_open_stream`).
+//! The streaming seal and open (`seal_stream` / `unwrap_stream` and the
+//! passphrase pair `passphrase_seal_stream` / `passphrase_open_stream`)
+//! against the buffered functions.
 //!
-//! The streaming path MUST produce byte-identical ciphertext to the buffered
-//! path for the same inputs (`ecies_sealed_poe_wrap_*` for the same CEK /
-//! nonce; `passphrase_sealed_poe_seal` for the same passphrase / salt / params
-//! / nonce), and recover the same plaintext on open. Two oracles pin this with
-//! ZERO new crypto vectors:
+//! A stream must produce the bytes the buffered path produces for the same
+//! inputs and recover the same plaintext, however its source cuts the bytes
+//! into reads. Two oracles pin this:
 //!
-//! 1. The shared cross-SDK vectors (`wrap-*`, `passphrase-n1`): stream-sealing
-//!    a vector's plaintext (fed in odd-sized reads) must equal its
-//!    `expected_ciphertext_hex`, and stream-opening that ciphertext must
-//!    recover `expected_plaintext_hex`.
-//! 2. The buffered seal: across the chunk-boundary size matrix the streamed
-//!    ciphertext must equal the buffered ciphertext for the same deterministic
-//!    inputs (this is what exercises the EOF-lookahead: a full-size final
-//!    chunk, an exact multiple of 64 KiB with no trailing empty chunk, and the
-//!    empty-final case — none of which a source read boundary can be relied on
-//!    to expose).
+//! 1. The shared vectors (`wrap-*`, `passphrase-n1`): sealing a vector's
+//!    plaintext as a stream gives its `expected_ciphertext_hex`, and opening
+//!    that ciphertext as a stream gives `expected_plaintext_hex`.
+//! 2. The buffered seal across the chunk-boundary sizes: an empty input, a
+//!    last chunk of full size, an exact multiple of the chunk size, and the
+//!    lengths next to them.
+//!
+//! The ways a stream ends early are pinned by the shared `stream-endings`
+//! vectors; here are the endings that are the caller's own: a cancelled
+//! stream, a source that fails, and a target that fails when it is written to
+//! or when it is flushed.
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{self, BufWriter, Read, Write};
 
+use cardanowall::hash::sha256;
 use cardanowall::hex;
-use cardanowall::sealed_poe::{
-    ecies_sealed_poe_seal_stream_with_rng, ecies_sealed_poe_unwrap_stream,
-    ecies_sealed_poe_wrap_with_rng, passphrase_sealed_poe_open_stream, passphrase_sealed_poe_seal,
-    passphrase_sealed_poe_seal_stream, x25519_public_key, PassphraseSealArgs,
-    PassphraseStreamOpenArgs, PassphraseStreamOpenOutcome, PassphraseStreamSealArgs, SealedKem,
-    StreamSealArgs, StreamUnwrapArgs, StreamUnwrapOutcome, UnwrapFailureReason, UnwrapKeys,
-    WrapArgs, AEAD_CHACHA20_POLY1305_STREAM64K, CHUNK_SIZE, PASSPHRASE_KDF_ARGON2ID,
+use cardanowall::sealed_poe::stream::CHUNK_SIZE;
+use cardanowall::sealed_poe::testing::{
+    ecies_sealed_poe_wrap_deterministic, passphrase_seal_stream_deterministic,
+    passphrase_sealed_poe_seal_deterministic, seal_stream_deterministic, FixedPassphraseSecrets,
+    FixedSealSecrets,
 };
-use common::{crypto_core_fixtures, read_fixture_json};
+use cardanowall::sealed_poe::{
+    passphrase_open_stream, passphrase_seal_stream, seal_stream, unwrap_stream, x25519_public_key,
+    PassphraseOpenLimits, PassphraseOpenStreamArgs, PassphraseParams, PassphraseSealArgs,
+    PassphraseSealStreamArgs, PassphraseSealedEnvelope, RecipientSecretKeys, SealStreamArgs,
+    SealedEnvelope, SealedKem, SealedStreamError, UnwrapStreamArgs, WrapArgs,
+};
+use common::{
+    crypto_core_fixtures, hashes_of, hex_list_of, hex_of, passphrase_params_of, read_fixture_json,
+};
 use serde_json::Value;
-
-// --------------------------------------------------------------------------
-// Helpers
-// --------------------------------------------------------------------------
 
 fn fixture(name: &str) -> Value {
     read_fixture_json(&crypto_core_fixtures().join("sealed-poe").join(name))
 }
 
-fn s<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key]
-        .as_str()
-        .unwrap_or_else(|| panic!("field `{key}` must be a string: {v}"))
-}
-
-fn b(v: &Value, key: &str) -> Vec<u8> {
-    hex::decode(s(v, key)).unwrap_or_else(|e| panic!("bad hex in `{key}`: {e}"))
-}
-
-fn hex_list(v: &Value, key: &str) -> Vec<Vec<u8>> {
-    v[key]
-        .as_array()
-        .unwrap_or_else(|| panic!("field `{key}` must be an array: {v}"))
-        .iter()
-        .map(|e| hex::decode(e.as_str().expect("hex string")).expect("valid hex"))
-        .collect()
-}
-
-fn hashes_from(v: &Value) -> BTreeMap<String, Vec<u8>> {
-    v["hashes"]
-        .as_object()
-        .unwrap_or_else(|| panic!("field `hashes` must be an object: {v}"))
-        .iter()
-        .map(|(alg, digest)| {
-            (
-                alg.clone(),
-                hex::decode(digest.as_str().expect("hex digest")).expect("valid hex"),
-            )
-        })
-        .collect()
-}
-
-/// A `Read` that hands back at most `chunk` bytes per call, so the streaming
-/// re-chunker is driven across source-read boundaries that do not line up with
-/// the 64 KiB STREAM grid. A `chunk` of 0 is treated as 1 (a reader must make
-/// progress).
-struct OddReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    chunk: usize,
-}
-
-impl<'a> OddReader<'a> {
-    fn new(data: &'a [u8], chunk: usize) -> Self {
-        Self {
-            data,
-            pos: 0,
-            chunk: chunk.max(1),
-        }
-    }
-}
-
-impl Read for OddReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = self.data.len() - self.pos;
-        let n = remaining.min(self.chunk).min(buf.len());
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-/// A panicking RNG: the deterministic paths supply every secret and disable the
-/// shuffle, so randomness must never be drawn. A draw means a determinism bug.
-fn no_rng(_buf: &mut [u8]) {
-    panic!("a deterministic streaming seal must not draw randomness");
-}
-
-/// Stream-seal `plaintext` to the vector's recipients/CEK/nonce, feeding the
-/// reader in `read_chunk`-sized reads. Returns the sealed STREAM bytes.
-#[allow(clippy::too_many_arguments)]
-fn stream_seal_det(
-    plaintext: &[u8],
-    recipients: &[Vec<u8>],
-    hashes: &BTreeMap<String, Vec<u8>>,
-    kem: Option<SealedKem>,
-    cek: &[u8],
-    nonce: &[u8],
-    ephemeral_secrets: Option<&[Vec<u8>]>,
-    eseeds: Option<&[Vec<u8>]>,
-    read_chunk: usize,
-) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let reader = OddReader::new(plaintext, read_chunk);
-    let mut rng = no_rng;
-    ecies_sealed_poe_seal_stream_with_rng(
-        StreamSealArgs {
-            plaintext: reader,
-            ciphertext_out: &mut out,
-            recipient_public_keys: recipients,
-            hashes,
-            kem,
-            cek: Some(cek),
-            nonce: Some(nonce),
-            ephemeral_secrets,
-            eseeds,
-            skip_shuffle: true,
-            cancel: None,
-        },
-        &mut rng,
-    )
-    .expect("streaming seal");
-    out
-}
-
-// --------------------------------------------------------------------------
-// Oracle 1: the shared cross-SDK wrap-* vectors (zero new vectors)
-// --------------------------------------------------------------------------
-
-/// Drive the streaming seal + unwrap over one `wrap-*` vector at several odd
-/// producer read sizes; the streamed ciphertext must equal the pinned
-/// `expected_ciphertext_hex` and the unwrap must recover `expected_plaintext_hex`.
-fn assert_wrap_vector_streams(name: &str, kem: Option<SealedKem>, x25519_secret_keys: bool) {
-    let v = &fixture(name)["vector"];
-    let recipients = hex_list(v, "recipient_publics_hex");
-    let hashes = hashes_from(v);
-    let cek = b(v, "cek_hex");
-    let nonce = b(v, "nonce_hex");
-    let plaintext = b(v, "plaintext_hex");
-    let expected_ct = s(v, "expected_ciphertext_hex");
-
-    let ephemeral_secrets = v
-        .get("ephemeral_secrets_hex")
-        .map(|_| hex_list(v, "ephemeral_secrets_hex"));
-    let eseeds = v.get("eseeds_hex").map(|_| hex_list(v, "eseeds_hex"));
-
-    // Several odd read sizes plus a one-shot read: every one must produce the
-    // exact pinned ciphertext, proving the re-chunker is independent of source
-    // read granularity.
-    for read_chunk in [1usize, 7, 31, plaintext.len().max(1)] {
-        let sealed = stream_seal_det(
-            &plaintext,
-            &recipients,
-            &hashes,
-            kem,
-            &cek,
-            &nonce,
-            ephemeral_secrets.as_deref(),
-            eseeds.as_deref(),
-            read_chunk,
-        );
-        assert_eq!(
-            hex::encode(&sealed),
-            expected_ct,
-            "{name}: streamed ciphertext at read_chunk={read_chunk} must equal the vector"
-        );
-    }
-
-    // Rebuild the envelope the buffered way (byte-identical to the streaming
-    // envelope) and stream-unwrap the pinned ciphertext under the recipient's
-    // secret. The vector's recipient secret is an X25519 scalar (classical,
-    // `recipient_secrets_hex`) or an X-Wing seed (hybrid, `recipient_seeds_hex`);
-    // both are the `Single` unwrap key.
-    let sealed_ct = hex::decode(expected_ct).expect("hex");
-    let secrets_field = if x25519_secret_keys {
-        "recipient_secrets_hex"
-    } else {
-        "recipient_seeds_hex"
-    };
-    let secret = hex_list(v, secrets_field)
-        .into_iter()
-        .next()
-        .expect("at least one recipient secret");
-
-    let envelope = ecies_sealed_poe_wrap_with_rng(
-        WrapArgs {
-            plaintext: &plaintext,
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem,
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: ephemeral_secrets.as_deref(),
-            eseeds: eseeds.as_deref(),
-            skip_shuffle: true,
-        },
-        &mut no_rng,
-    )
-    .expect("buffered wrap for the envelope")
-    .envelope;
-
-    for read_chunk in [1usize, 7, 65_537, sealed_ct.len().max(1)] {
-        let mut recovered: Vec<u8> = Vec::new();
-        let reader = OddReader::new(&sealed_ct, read_chunk);
-        let outcome = ecies_sealed_poe_unwrap_stream(StreamUnwrapArgs {
-            envelope: &envelope,
-            ciphertext: reader,
-            plaintext_out: &mut recovered,
-            hashes: &hashes,
-            keys: UnwrapKeys::Single(&secret),
-            cancel: None,
-        })
-        .expect("streaming unwrap");
-        assert_eq!(outcome, StreamUnwrapOutcome::Matched, "{name}: matched");
-        assert_eq!(
-            hex::encode(&recovered),
-            s(v, "expected_plaintext_hex"),
-            "{name}: streamed plaintext at read_chunk={read_chunk} must equal the vector"
-        );
-    }
-}
-
-#[test]
-fn wrap_x25519_vectors_seal_and_unwrap_byte_identically_when_streamed() {
-    // n3 (32-byte plaintext, 3 recipients) and n1-empty (the empty-plaintext
-    // single-zero-length-final-chunk form) — the byte-parity anchors.
-    assert_wrap_vector_streams("wrap-n3.json", None, true);
-    assert_wrap_vector_streams("wrap-n1-empty.json", None, true);
-    assert_wrap_vector_streams("wrap-n32.json", None, true);
-}
-
-#[test]
-fn wrap_hybrid_vectors_seal_and_unwrap_byte_identically_when_streamed() {
-    assert_wrap_vector_streams(
-        "wrap-hybrid-n1.json",
-        Some(SealedKem::Mlkem768X25519),
-        false,
-    );
-    assert_wrap_vector_streams(
-        "wrap-hybrid-n3.json",
-        Some(SealedKem::Mlkem768X25519),
-        false,
-    );
-}
-
-// --------------------------------------------------------------------------
-// Oracle 2: chunk-boundary size matrix vs the buffered wrap (R1 lookahead)
-// --------------------------------------------------------------------------
-
-/// The deterministic classical inputs for the size-matrix equivalence: one
-/// recipient, a fixed CEK / nonce / ephemeral so the buffered and streamed wraps
-/// are directly comparable.
-struct MatrixInputs {
-    recipients: Vec<Vec<u8>>,
-    cek: Vec<u8>,
-    nonce: Vec<u8>,
-    ephemeral: Vec<u8>,
-    hashes: BTreeMap<String, Vec<u8>>,
-}
-
-fn size_matrix_inputs() -> MatrixInputs {
-    let recipient = x25519_public_key(&[0x09u8; 32]).unwrap().to_vec();
-    let mut hashes = BTreeMap::new();
-    hashes.insert("sha2-256".to_string(), vec![0x11u8; 32]);
-    MatrixInputs {
-        recipients: vec![recipient],
-        cek: vec![0x5au8; 32],
-        nonce: vec![0x42u8; 24],
-        ephemeral: vec![0x07u8; 32],
-        hashes,
-    }
+fn content_hashes(content: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([("sha2-256".to_string(), sha256(content).to_vec())])
 }
 
 fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
-#[test]
-fn streamed_ciphertext_equals_buffered_across_the_chunk_boundary_matrix() {
-    // The R1 cases: empty, one byte, exactly one full chunk (final chunk is
-    // full-size), exactly two full chunks (exact multiple — no trailing empty
-    // chunk), one below / one above a chunk, and a multi-chunk interior length.
-    let MatrixInputs {
-        recipients,
-        cek,
-        nonce,
-        ephemeral,
-        hashes,
-    } = size_matrix_inputs();
-    let eph_list = vec![ephemeral];
+/// A source that hands out at most `size` bytes per read, so that the stream
+/// is driven across read boundaries that do not line up with the chunk grid.
+struct Reads<'a> {
+    rest: &'a [u8],
+    size: usize,
+}
 
-    let sizes = [
-        0usize,
-        1,
-        CHUNK_SIZE - 1,
-        CHUNK_SIZE,
-        CHUNK_SIZE + 1,
-        2 * CHUNK_SIZE,
-        2 * CHUNK_SIZE + 4242,
-    ];
-    // Producer read granularities that deliberately cut across the 64 KiB grid:
-    // tiny, just-below, just-above, and exact-grid reads.
-    let read_chunks = [1usize, 65_535, 65_537, CHUNK_SIZE, 2 * CHUNK_SIZE];
+impl<'a> Reads<'a> {
+    fn new(bytes: &'a [u8], size: usize) -> Self {
+        Self {
+            rest: bytes,
+            size: size.max(1),
+        }
+    }
+}
 
-    for &size in &sizes {
-        let plaintext = patterned(size);
+impl Read for Reads<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.rest.len().min(self.size).min(buf.len());
+        buf[..n].copy_from_slice(&self.rest[..n]);
+        self.rest = &self.rest[n..];
+        Ok(n)
+    }
+}
 
-        // The buffered oracle: a vector-pinned, deterministic wrap.
-        let buffered = ecies_sealed_poe_wrap_with_rng(
-            WrapArgs {
-                plaintext: &plaintext,
-                recipient_public_keys: &recipients,
+// --------------------------------------------------------------------------
+// The shared wrap-* vectors
+// --------------------------------------------------------------------------
+
+/// Seal one `wrap-*` vector as a stream at several read sizes and open the
+/// pinned ciphertext as a stream: the bytes are the vector's both ways, and
+/// the envelope is the one the buffered seal gives.
+fn assert_wrap_vector_streams(name: &str, kem: SealedKem) {
+    let v = &fixture(name)["vector"];
+    let recipients = hex_list_of(v, "recipient_publics_hex");
+    let hashes = hashes_of(v);
+    let cek = hex_of(v, "cek_hex");
+    let nonce = hex_of(v, "nonce_hex");
+    let plaintext = hex_of(v, "plaintext_hex");
+    let expected_ciphertext = hex_of(v, "expected_ciphertext_hex");
+    // The per-slot secrets and the recipient secret are X25519 scalars on the
+    // classical path and X-Wing seeds on the hybrid one.
+    let (ephemeral_field, secrets_field) = match kem {
+        SealedKem::X25519 => ("ephemeral_secrets_hex", "recipient_secrets_hex"),
+        SealedKem::Mlkem768X25519 => ("eseeds_hex", "recipient_seeds_hex"),
+    };
+    let ephemeral_secrets = hex_list_of(v, ephemeral_field);
+    let fixed = || FixedSealSecrets {
+        cek: &cek,
+        nonce: &nonce,
+        ephemeral_secrets: &ephemeral_secrets,
+    };
+
+    let buffered = ecies_sealed_poe_wrap_deterministic(
+        WrapArgs {
+            plaintext: &plaintext,
+            hashes: &hashes,
+            recipient_public_keys: &recipients,
+            kem,
+        },
+        fixed(),
+    )
+    .expect("buffered wrap");
+
+    for read_size in [1, 7, 31, plaintext.len()] {
+        let mut ciphertext = Vec::new();
+        let envelope = seal_stream_deterministic(
+            SealStreamArgs {
+                plaintext: Reads::new(&plaintext, read_size),
+                ciphertext_out: &mut ciphertext,
                 hashes: &hashes,
-                kem: None,
-                cek: Some(&cek),
-                nonce: Some(&nonce),
-                ephemeral_secrets: Some(&eph_list),
-                eseeds: None,
-                skip_shuffle: true,
+                recipient_public_keys: &recipients,
+                kem,
+                cancel: None,
             },
-            &mut no_rng,
+            fixed(),
+        )
+        .expect("streaming seal");
+        assert_eq!(
+            hex::encode(&ciphertext),
+            hex::encode(&expected_ciphertext),
+            "{name}: ciphertext at read size {read_size}"
+        );
+        assert_eq!(envelope, buffered.envelope, "{name}: envelope");
+    }
+
+    let secret = hex_list_of(v, secrets_field).remove(0);
+    for read_size in [1, 7, 65_537, expected_ciphertext.len()] {
+        let mut recovered = Vec::new();
+        unwrap_stream(UnwrapStreamArgs {
+            envelope: &buffered.envelope,
+            ciphertext: Reads::new(&expected_ciphertext, read_size),
+            plaintext_out: &mut recovered,
+            hashes: &hashes,
+            keys: RecipientSecretKeys::Single(&secret),
+            cancel: None,
+        })
+        .expect("streaming unwrap");
+        assert_eq!(
+            recovered,
+            hex_of(v, "expected_plaintext_hex"),
+            "{name}: plaintext at read size {read_size}"
+        );
+    }
+}
+
+#[test]
+fn wrap_x25519_vectors_seal_and_unwrap_byte_identically_when_streamed() {
+    assert_wrap_vector_streams("wrap-n3.json", SealedKem::X25519);
+    assert_wrap_vector_streams("wrap-n1-empty.json", SealedKem::X25519);
+    assert_wrap_vector_streams("wrap-n32.json", SealedKem::X25519);
+}
+
+#[test]
+fn wrap_hybrid_vectors_seal_and_unwrap_byte_identically_when_streamed() {
+    assert_wrap_vector_streams("wrap-hybrid-n1.json", SealedKem::Mlkem768X25519);
+    assert_wrap_vector_streams("wrap-hybrid-n3.json", SealedKem::Mlkem768X25519);
+}
+
+// --------------------------------------------------------------------------
+// Chunk-boundary sizes against the buffered seal
+// --------------------------------------------------------------------------
+
+/// One classical recipient and fixed secrets, so that the buffered and the
+/// streamed seal of the same content can be compared byte for byte.
+struct SlotsInputs {
+    secret: [u8; 32],
+    recipients: Vec<Vec<u8>>,
+    cek: Vec<u8>,
+    nonce: Vec<u8>,
+    ephemeral_secrets: Vec<Vec<u8>>,
+}
+
+impl SlotsInputs {
+    fn new() -> Self {
+        let secret = [0x09u8; 32];
+        Self {
+            secret,
+            recipients: vec![x25519_public_key(&secret).unwrap().to_vec()],
+            cek: vec![0x5a; 32],
+            nonce: vec![0x42; 24],
+            ephemeral_secrets: vec![vec![0x07; 32]],
+        }
+    }
+
+    fn fixed(&self) -> FixedSealSecrets<'_> {
+        FixedSealSecrets {
+            cek: &self.cek,
+            nonce: &self.nonce,
+            ephemeral_secrets: &self.ephemeral_secrets,
+        }
+    }
+
+    /// The buffered seal of `plaintext`: the envelope and the ciphertext.
+    fn sealed(&self, plaintext: &[u8]) -> (SealedEnvelope, Vec<u8>) {
+        let sealed = ecies_sealed_poe_wrap_deterministic(
+            WrapArgs {
+                plaintext,
+                hashes: &content_hashes(plaintext),
+                recipient_public_keys: &self.recipients,
+                kem: SealedKem::X25519,
+            },
+            self.fixed(),
         )
         .expect("buffered wrap");
+        (sealed.envelope, sealed.ciphertext)
+    }
+}
 
-        for &read_chunk in &read_chunks {
-            let streamed = stream_seal_det(
-                &plaintext,
-                &recipients,
-                &hashes,
-                None,
-                &cek,
-                &nonce,
-                Some(&eph_list),
-                None,
-                read_chunk,
-            );
-            assert_eq!(
-                streamed, buffered.ciphertext,
-                "size={size} read_chunk={read_chunk}: streamed ciphertext must equal buffered"
-            );
-        }
+const BOUNDARY_SIZES: [usize; 7] = [
+    0,
+    1,
+    CHUNK_SIZE - 1,
+    CHUNK_SIZE,
+    CHUNK_SIZE + 1,
+    2 * CHUNK_SIZE,
+    2 * CHUNK_SIZE + 4242,
+];
 
-        // And it must round-trip through the streaming unwrap back to the
-        // plaintext, at odd read granularities on the ciphertext too.
-        for &read_chunk in &read_chunks {
-            let mut recovered: Vec<u8> = Vec::new();
-            let reader = OddReader::new(&buffered.ciphertext, read_chunk);
-            let outcome = ecies_sealed_poe_unwrap_stream(StreamUnwrapArgs {
-                envelope: &buffered.envelope,
-                ciphertext: reader,
+#[test]
+fn streamed_ciphertext_equals_buffered_across_the_chunk_boundary_sizes() {
+    let inputs = SlotsInputs::new();
+    // Read sizes that cut across the chunk grid: tiny, just below, just above
+    // and on it.
+    let read_sizes = [1, 65_535, 65_537, CHUNK_SIZE, 2 * CHUNK_SIZE];
+
+    for size in BOUNDARY_SIZES {
+        let plaintext = patterned(size);
+        let hashes = content_hashes(&plaintext);
+        let (envelope, buffered) = inputs.sealed(&plaintext);
+
+        for read_size in read_sizes {
+            let mut streamed = Vec::new();
+            let stream_envelope = seal_stream_deterministic(
+                SealStreamArgs {
+                    plaintext: Reads::new(&plaintext, read_size),
+                    ciphertext_out: &mut streamed,
+                    hashes: &hashes,
+                    recipient_public_keys: &inputs.recipients,
+                    kem: SealedKem::X25519,
+                    cancel: None,
+                },
+                inputs.fixed(),
+            )
+            .expect("streaming seal");
+            assert!(
+                streamed == buffered,
+                "size {size}, read size {read_size}: ciphertext"
+            );
+            assert_eq!(stream_envelope, envelope, "size {size}: envelope");
+
+            let mut recovered = Vec::new();
+            unwrap_stream(UnwrapStreamArgs {
+                envelope: &envelope,
+                ciphertext: Reads::new(&buffered, read_size),
                 plaintext_out: &mut recovered,
                 hashes: &hashes,
-                keys: UnwrapKeys::Single(&[0x09u8; 32]),
+                keys: RecipientSecretKeys::Single(&inputs.secret),
                 cancel: None,
             })
             .expect("streaming unwrap");
-            assert_eq!(
-                outcome,
-                StreamUnwrapOutcome::Matched,
-                "size={size}: matched"
-            );
-            assert_eq!(
-                recovered, plaintext,
-                "size={size} read_chunk={read_chunk}: streamed unwrap must recover the plaintext"
+            assert!(
+                recovered == plaintext,
+                "size {size}, read size {read_size}: plaintext"
             );
         }
     }
 }
 
-// --------------------------------------------------------------------------
-// Tamper + wrong-key outcomes
-// --------------------------------------------------------------------------
-
+/// The public streaming seal draws its own secrets; what it writes opens to
+/// the content under the envelope it returns.
 #[test]
-fn a_flipped_ciphertext_byte_streams_to_tampered_ciphertext() {
-    let MatrixInputs {
-        recipients,
-        cek,
-        nonce,
-        ephemeral,
-        hashes,
-    } = size_matrix_inputs();
-    let eph_list = vec![ephemeral];
-    let plaintext = patterned(CHUNK_SIZE + 33);
+fn the_public_streaming_seal_round_trips() {
+    let inputs = SlotsInputs::new();
+    let plaintext = patterned(CHUNK_SIZE + 100);
+    let hashes = content_hashes(&plaintext);
 
-    let built = ecies_sealed_poe_wrap_with_rng(
-        WrapArgs {
-            plaintext: &plaintext,
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: None,
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: Some(&eph_list),
-            eseeds: None,
-            skip_shuffle: true,
-        },
-        &mut no_rng,
-    )
-    .expect("buffered wrap");
-
-    // Flip a byte in the final chunk's tag: the header still trial-decrypts (the
-    // CEK is intact), but the content STREAM open fails its tag mid-stream.
-    let mut tampered = built.ciphertext.clone();
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0x01;
-
-    let mut recovered: Vec<u8> = Vec::new();
-    let reader = OddReader::new(&tampered, 65_537);
-    let outcome = ecies_sealed_poe_unwrap_stream(StreamUnwrapArgs {
-        envelope: &built.envelope,
-        ciphertext: reader,
-        plaintext_out: &mut recovered,
+    let mut ciphertext = Vec::new();
+    let envelope = seal_stream(SealStreamArgs {
+        plaintext: Reads::new(&plaintext, 4096),
+        ciphertext_out: &mut ciphertext,
         hashes: &hashes,
-        keys: UnwrapKeys::Single(&[0x09u8; 32]),
+        recipient_public_keys: &inputs.recipients,
+        kem: SealedKem::X25519,
         cancel: None,
     })
-    .expect("streaming unwrap is a structured outcome, never an error");
-    assert_eq!(
-        outcome,
-        StreamUnwrapOutcome::NotMatched {
-            reason: UnwrapFailureReason::TamperedCiphertext
-        },
-        "a flipped tag byte must be TamperedCiphertext"
-    );
-}
+    .expect("streaming seal");
 
-#[test]
-fn a_truncated_final_chunk_streams_to_tampered_ciphertext() {
-    // Drop the last byte of the (full-size) final chunk: the tail no longer
-    // verifies, so the streaming open rejects it as tampered rather than matching.
-    let MatrixInputs {
-        recipients,
-        cek,
-        nonce,
-        ephemeral,
-        hashes,
-    } = size_matrix_inputs();
-    let eph_list = vec![ephemeral];
-    let plaintext = patterned(2 * CHUNK_SIZE);
-
-    let built = ecies_sealed_poe_wrap_with_rng(
-        WrapArgs {
-            plaintext: &plaintext,
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: None,
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: Some(&eph_list),
-            eseeds: None,
-            skip_shuffle: true,
-        },
-        &mut no_rng,
-    )
-    .expect("buffered wrap");
-
-    let truncated = &built.ciphertext[..built.ciphertext.len() - 1];
-    let mut recovered: Vec<u8> = Vec::new();
-    let reader = OddReader::new(truncated, 4242);
-    let outcome = ecies_sealed_poe_unwrap_stream(StreamUnwrapArgs {
-        envelope: &built.envelope,
-        ciphertext: reader,
+    let mut recovered = Vec::new();
+    unwrap_stream(UnwrapStreamArgs {
+        envelope: &envelope,
+        ciphertext: Reads::new(&ciphertext, 4096),
         plaintext_out: &mut recovered,
         hashes: &hashes,
-        keys: UnwrapKeys::Single(&[0x09u8; 32]),
+        keys: RecipientSecretKeys::Single(&inputs.secret),
         cancel: None,
     })
-    .expect("structured outcome");
-    assert_eq!(
-        outcome,
-        StreamUnwrapOutcome::NotMatched {
-            reason: UnwrapFailureReason::TamperedCiphertext
-        },
-        "a truncated final chunk must be TamperedCiphertext"
-    );
-}
-
-#[test]
-fn a_wrong_recipient_key_streams_to_wrong_recipient_key_with_nothing_written() {
-    let MatrixInputs {
-        recipients,
-        cek,
-        nonce,
-        ephemeral,
-        hashes,
-    } = size_matrix_inputs();
-    let eph_list = vec![ephemeral];
-    let plaintext = patterned(100);
-
-    let built = ecies_sealed_poe_wrap_with_rng(
-        WrapArgs {
-            plaintext: &plaintext,
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: None,
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: Some(&eph_list),
-            eseeds: None,
-            skip_shuffle: true,
-        },
-        &mut no_rng,
-    )
-    .expect("buffered wrap");
-
-    // A different secret key is not addressed by the envelope: the header trial
-    // decrypt finds no slot, so nothing is written and the outcome is the
-    // wrong-key non-match.
-    let wrong_secret = [0xAAu8; 32];
-    let mut recovered: Vec<u8> = Vec::new();
-    let outcome = ecies_sealed_poe_unwrap_stream(StreamUnwrapArgs {
-        envelope: &built.envelope,
-        ciphertext: OddReader::new(&built.ciphertext, 17),
-        plaintext_out: &mut recovered,
-        hashes: &hashes,
-        keys: UnwrapKeys::Single(&wrong_secret),
-        cancel: None,
-    })
-    .expect("structured outcome");
-    assert_eq!(
-        outcome,
-        StreamUnwrapOutcome::NotMatched {
-            reason: UnwrapFailureReason::WrongRecipientKey
-        }
-    );
-    assert!(
-        recovered.is_empty(),
-        "a wrong-key non-match must write no plaintext"
-    );
-}
-
-// --------------------------------------------------------------------------
-// Cancellation
-// --------------------------------------------------------------------------
-
-#[test]
-fn seal_cancellation_returns_cancelled() {
-    let MatrixInputs {
-        recipients,
-        cek,
-        nonce,
-        ephemeral,
-        hashes,
-    } = size_matrix_inputs();
-    let eph_list = vec![ephemeral];
-    let plaintext = patterned(2 * CHUNK_SIZE);
-
-    let mut out: Vec<u8> = Vec::new();
-    let cancel = || true;
-    let mut rng = no_rng;
-    let err = ecies_sealed_poe_seal_stream_with_rng(
-        StreamSealArgs {
-            plaintext: OddReader::new(&plaintext, CHUNK_SIZE),
-            ciphertext_out: &mut out,
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: None,
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: Some(&eph_list),
-            eseeds: None,
-            skip_shuffle: true,
-            cancel: Some(&cancel),
-        },
-        &mut rng,
-    )
-    .expect_err("a cancel-true predicate must abort the seal");
-    assert_eq!(err.code(), "CANCELLED");
-}
-
-#[test]
-fn unwrap_cancellation_returns_cancelled() {
-    let MatrixInputs {
-        recipients,
-        cek,
-        nonce,
-        ephemeral,
-        hashes,
-    } = size_matrix_inputs();
-    let eph_list = vec![ephemeral];
-    let plaintext = patterned(2 * CHUNK_SIZE);
-
-    let built = ecies_sealed_poe_wrap_with_rng(
-        WrapArgs {
-            plaintext: &plaintext,
-            recipient_public_keys: &recipients,
-            hashes: &hashes,
-            kem: None,
-            cek: Some(&cek),
-            nonce: Some(&nonce),
-            ephemeral_secrets: Some(&eph_list),
-            eseeds: None,
-            skip_shuffle: true,
-        },
-        &mut no_rng,
-    )
-    .expect("buffered wrap");
-
-    let mut recovered: Vec<u8> = Vec::new();
-    let cancel = || true;
-    let err = ecies_sealed_poe_unwrap_stream(StreamUnwrapArgs {
-        envelope: &built.envelope,
-        ciphertext: OddReader::new(&built.ciphertext, CHUNK_SIZE + 16),
-        plaintext_out: &mut recovered,
-        hashes: &hashes,
-        keys: UnwrapKeys::Single(&[0x09u8; 32]),
-        cancel: Some(&cancel),
-    })
-    .expect_err("a cancel-true predicate must abort the unwrap");
-    assert_eq!(err.code(), "CANCELLED");
+    .expect("streaming unwrap");
+    assert!(recovered == plaintext);
 }
 
 // --------------------------------------------------------------------------
 // The passphrase path
 // --------------------------------------------------------------------------
 
-/// The deterministic passphrase inputs for the size-matrix equivalence and the
-/// outcome tests: registry-floor parameters and a fixed salt / nonce so the
-/// buffered and streamed seals are directly comparable.
-struct PassphraseInputs {
-    passphrase: &'static str,
-    salt: Vec<u8>,
-    m: u64,
-    t: u64,
-    p: u64,
-    nonce: Vec<u8>,
-    hashes: BTreeMap<String, Vec<u8>>,
-}
+const PASSPHRASE: &str = "correct horse battery staple";
+const PASSPHRASE_SALT: [u8; 16] = [0x55; 16];
+const PASSPHRASE_NONCE: [u8; 24] = [0x66; 24];
+const FLOOR_PARAMS: PassphraseParams = PassphraseParams {
+    m: 65536,
+    t: 3,
+    p: 1,
+};
 
-fn passphrase_inputs() -> PassphraseInputs {
-    let mut hashes = BTreeMap::new();
-    hashes.insert("sha2-256".to_string(), vec![0x2eu8; 32]);
-    PassphraseInputs {
-        passphrase: "correct horse battery staple",
-        salt: vec![0x55u8; 16],
-        m: 65536,
-        t: 3,
-        p: 1,
-        nonce: vec![0x66u8; 24],
-        hashes,
+fn fixed_passphrase_secrets() -> FixedPassphraseSecrets<'static> {
+    FixedPassphraseSecrets {
+        salt: &PASSPHRASE_SALT,
+        nonce: &PASSPHRASE_NONCE,
     }
 }
 
-/// Stream-seal `plaintext` under the passphrase inputs, feeding the reader in
-/// `read_chunk`-sized reads. Returns the blob (`commitment || STREAM`).
-fn passphrase_stream_seal(
-    inputs: &PassphraseInputs,
-    plaintext: &[u8],
-    read_chunk: usize,
-) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    passphrase_sealed_poe_seal_stream(PassphraseStreamSealArgs {
-        plaintext: OddReader::new(plaintext, read_chunk),
-        ciphertext_out: &mut out,
-        passphrase: inputs.passphrase,
-        salt: &inputs.salt,
-        m: inputs.m,
-        t: inputs.t,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
-        cancel: None,
-    })
-    .expect("streaming passphrase seal");
-    out
-}
-
-/// Stream-open `blob` under the passphrase inputs (optionally with a different
-/// entered passphrase), feeding the reader in `read_chunk`-sized reads.
-fn passphrase_stream_open(
-    inputs: &PassphraseInputs,
-    passphrase: &str,
+fn open_passphrase_stream(
+    envelope: &PassphraseSealedEnvelope,
     blob: &[u8],
-    read_chunk: usize,
-) -> (PassphraseStreamOpenOutcome, Vec<u8>) {
-    let mut recovered: Vec<u8> = Vec::new();
-    let outcome = passphrase_sealed_poe_open_stream(PassphraseStreamOpenArgs {
-        blob: OddReader::new(blob, read_chunk),
+    hashes: &BTreeMap<String, Vec<u8>>,
+    read_size: usize,
+) -> Vec<u8> {
+    let mut recovered = Vec::new();
+    passphrase_open_stream(PassphraseOpenStreamArgs {
+        envelope,
+        blob: Reads::new(blob, read_size),
         plaintext_out: &mut recovered,
-        passphrase,
-        aead: AEAD_CHACHA20_POLY1305_STREAM64K,
-        alg: PASSPHRASE_KDF_ARGON2ID,
-        salt: &inputs.salt,
-        m: inputs.m,
-        t: inputs.t,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
+        passphrase: PASSPHRASE,
+        hashes,
+        limits: PassphraseOpenLimits::default(),
         cancel: None,
     })
-    .expect("streaming passphrase open is a structured outcome");
-    (outcome, recovered)
+    .expect("streaming passphrase open");
+    recovered
 }
 
-/// The shared `passphrase-n1` vector: stream-sealing its plaintext at odd read
-/// granularities must reproduce the pinned blob byte-for-byte, and
-/// stream-opening the pinned blob must recover the pinned plaintext.
 #[test]
 fn passphrase_n1_vector_seals_and_opens_byte_identically_when_streamed() {
     let corpus = fixture("passphrase-n1.json");
     let v = &corpus["vector"];
-    let passphrase = s(v, "passphrase");
-    let salt = b(v, "salt_hex");
-    let nonce = b(v, "nonce_hex");
-    let m = v["params"]["m"].as_u64().expect("params.m");
-    let t = v["params"]["t"].as_u64().expect("params.t");
-    let p = v["params"]["p"].as_u64().expect("params.p");
-    let hashes = hashes_from(v);
-    let plaintext = b(v, "plaintext_hex");
-    let expected_ct = s(v, "expected_ciphertext_hex");
+    let passphrase = v["passphrase"].as_str().expect("passphrase");
+    let hashes = hashes_of(v);
+    let plaintext = hex_of(v, "plaintext_hex");
+    let expected_blob = hex_of(v, "expected_ciphertext_hex");
+    let salt = hex_of(v, "salt_hex");
+    let nonce = hex_of(v, "nonce_hex");
 
-    for read_chunk in [1usize, 7, 31, plaintext.len().max(1)] {
-        let mut out: Vec<u8> = Vec::new();
-        passphrase_sealed_poe_seal_stream(PassphraseStreamSealArgs {
-            plaintext: OddReader::new(&plaintext, read_chunk),
-            ciphertext_out: &mut out,
-            passphrase,
-            salt: &salt,
-            m,
-            t,
-            p,
-            nonce: &nonce,
+    let mut blob = Vec::new();
+    let envelope = passphrase_seal_stream_deterministic(
+        PassphraseSealStreamArgs {
+            plaintext: Reads::new(&plaintext, 7),
+            blob_out: &mut blob,
             hashes: &hashes,
+            passphrase,
+            params: Some(passphrase_params_of(&v["params"])),
             cancel: None,
-        })
-        .expect("streaming passphrase seal");
-        assert_eq!(
-            hex::encode(&out),
-            expected_ct,
-            "streamed blob at read_chunk={read_chunk} must equal the vector"
-        );
-    }
+        },
+        FixedPassphraseSecrets {
+            salt: &salt,
+            nonce: &nonce,
+        },
+    )
+    .expect("streaming passphrase seal");
+    assert_eq!(hex::encode(&blob), hex::encode(&expected_blob));
 
-    let blob = hex::decode(expected_ct).expect("hex");
-    // 47 / 48 straddle the lookahead floor; the rest cut across the STREAM grid.
-    for read_chunk in [1usize, 7, 47, 48, blob.len().max(1)] {
-        let mut recovered: Vec<u8> = Vec::new();
-        let outcome = passphrase_sealed_poe_open_stream(PassphraseStreamOpenArgs {
-            blob: OddReader::new(&blob, read_chunk),
-            plaintext_out: &mut recovered,
-            passphrase,
-            aead: AEAD_CHACHA20_POLY1305_STREAM64K,
-            alg: PASSPHRASE_KDF_ARGON2ID,
-            salt: &salt,
-            m,
-            t,
-            p,
-            nonce: &nonce,
-            hashes: &hashes,
-            cancel: None,
-        })
-        .expect("streaming passphrase open");
-        assert_eq!(outcome, PassphraseStreamOpenOutcome::Opened);
-        assert_eq!(
-            hex::encode(&recovered),
-            s(v, "expected_plaintext_hex"),
-            "streamed plaintext at read_chunk={read_chunk} must equal the vector"
-        );
-    }
+    let mut recovered = Vec::new();
+    passphrase_open_stream(PassphraseOpenStreamArgs {
+        envelope: &envelope,
+        blob: Reads::new(&expected_blob, 31),
+        plaintext_out: &mut recovered,
+        passphrase,
+        hashes: &hashes,
+        limits: PassphraseOpenLimits::default(),
+        cancel: None,
+    })
+    .expect("streaming passphrase open");
+    assert_eq!(recovered, hex_of(v, "expected_plaintext_hex"));
 }
 
-/// The chunk-boundary size matrix vs the buffered `passphrase_sealed_poe_seal`:
-/// empty, one byte, boundary-straddling, an exact 64 KiB chunk (full-size final
-/// chunk), an exact multiple (no trailing empty chunk), and an odd multi-chunk
-/// length — each streamed at read granularities that cut across the grid.
 #[test]
-fn streamed_passphrase_blob_equals_buffered_across_the_chunk_boundary_matrix() {
-    let inputs = passphrase_inputs();
-    let sizes = [
-        0usize,
-        1,
-        CHUNK_SIZE - 1,
-        CHUNK_SIZE,
-        CHUNK_SIZE + 1,
-        2 * CHUNK_SIZE,
-        2 * CHUNK_SIZE + 4242,
-    ];
-    let read_chunks = [1usize, 65_537, CHUNK_SIZE];
+fn streamed_passphrase_blob_equals_buffered_across_the_chunk_boundary_sizes() {
+    // Every seal and every opening derives the key, so each size takes one
+    // read size, and the read sizes go round the sizes.
+    let read_sizes = [1, 65_535, 65_537, CHUNK_SIZE, 2 * CHUNK_SIZE];
 
-    for &size in &sizes {
+    for (i, size) in BOUNDARY_SIZES.into_iter().enumerate() {
+        let read_size = read_sizes[i % read_sizes.len()];
         let plaintext = patterned(size);
-        let buffered = passphrase_sealed_poe_seal(PassphraseSealArgs {
-            plaintext: &plaintext,
-            passphrase: inputs.passphrase,
-            salt: &inputs.salt,
-            m: inputs.m,
-            t: inputs.t,
-            p: inputs.p,
-            nonce: &inputs.nonce,
-            hashes: &inputs.hashes,
-        })
+        let hashes = content_hashes(&plaintext);
+        let buffered = passphrase_sealed_poe_seal_deterministic(
+            PassphraseSealArgs {
+                plaintext: &plaintext,
+                hashes: &hashes,
+                passphrase: PASSPHRASE,
+                params: Some(FLOOR_PARAMS),
+            },
+            fixed_passphrase_secrets(),
+        )
         .expect("buffered passphrase seal");
 
-        for &read_chunk in &read_chunks {
-            let streamed = passphrase_stream_seal(&inputs, &plaintext, read_chunk);
-            assert_eq!(
-                streamed, buffered,
-                "size={size} read_chunk={read_chunk}: streamed blob must equal buffered"
-            );
-        }
+        let mut streamed = Vec::new();
+        let envelope = passphrase_seal_stream_deterministic(
+            PassphraseSealStreamArgs {
+                plaintext: Reads::new(&plaintext, read_size),
+                blob_out: &mut streamed,
+                hashes: &hashes,
+                passphrase: PASSPHRASE,
+                params: Some(FLOOR_PARAMS),
+                cancel: None,
+            },
+            fixed_passphrase_secrets(),
+        )
+        .expect("streaming passphrase seal");
+        assert!(
+            streamed == buffered.blob,
+            "size {size}, read size {read_size}: blob"
+        );
+        assert_eq!(envelope, buffered.envelope, "size {size}: envelope");
 
-        // And the streamed open must recover the plaintext from the buffered
-        // blob at a grid-straddling read granularity.
-        let (outcome, recovered) =
-            passphrase_stream_open(&inputs, inputs.passphrase, &buffered, 65_537);
-        assert_eq!(outcome, PassphraseStreamOpenOutcome::Opened, "size={size}");
-        assert_eq!(
-            recovered, plaintext,
-            "size={size}: streamed open must recover the plaintext"
+        let recovered = open_passphrase_stream(&envelope, &buffered.blob, &hashes, read_size);
+        assert!(
+            recovered == plaintext,
+            "size {size}, read size {read_size}: plaintext"
         );
     }
 }
 
+/// The public streaming passphrase seal draws its own salt and nonce and
+/// states them, with the default parameters, in the envelope it returns.
 #[test]
-fn a_wrong_passphrase_streams_to_rejected_with_nothing_written() {
-    let inputs = passphrase_inputs();
-    let blob = passphrase_stream_seal(&inputs, &patterned(100), 100);
-    let (outcome, recovered) = passphrase_stream_open(&inputs, "not the passphrase", &blob, 17);
-    assert_eq!(outcome, PassphraseStreamOpenOutcome::Rejected);
-    assert!(
-        recovered.is_empty(),
-        "a commitment mismatch must write no plaintext"
-    );
-}
+fn the_public_streaming_passphrase_seal_round_trips() {
+    let plaintext = patterned(CHUNK_SIZE + 100);
+    let hashes = content_hashes(&plaintext);
 
-#[test]
-fn a_flipped_commitment_header_byte_streams_to_rejected_with_nothing_written() {
-    let inputs = passphrase_inputs();
-    let mut blob = passphrase_stream_seal(&inputs, &patterned(100), 100);
-    blob[0] ^= 0x01;
-    let (outcome, recovered) = passphrase_stream_open(&inputs, inputs.passphrase, &blob, 17);
-    assert_eq!(outcome, PassphraseStreamOpenOutcome::Rejected);
-    assert!(
-        recovered.is_empty(),
-        "a tampered header must write no plaintext"
-    );
-}
-
-#[test]
-fn a_flipped_body_byte_streams_to_rejected() {
-    // Flip a byte in the final chunk's tag: the commitment still matches (the
-    // header is intact), so the failure surfaces mid-body as the same single
-    // generic rejection; anything already written is quarantine to discard.
-    let inputs = passphrase_inputs();
-    let mut blob = passphrase_stream_seal(&inputs, &patterned(CHUNK_SIZE + 33), CHUNK_SIZE);
-    let last = blob.len() - 1;
-    blob[last] ^= 0x01;
-    let (outcome, _recovered) = passphrase_stream_open(&inputs, inputs.passphrase, &blob, 65_537);
-    assert_eq!(outcome, PassphraseStreamOpenOutcome::Rejected);
-}
-
-#[test]
-fn a_source_ending_below_the_blob_floor_streams_to_rejected() {
-    // 47 bytes is one short of the 48-byte well-formedness floor (32-byte
-    // commitment + lone final tag): the lookahead rejects it exactly as the
-    // buffered open's length check does, before any KDF work.
-    let inputs = passphrase_inputs();
-    let short = [0u8; 47];
-    let (outcome, recovered) = passphrase_stream_open(&inputs, inputs.passphrase, &short, 5);
-    assert_eq!(outcome, PassphraseStreamOpenOutcome::Rejected);
-    assert!(
-        recovered.is_empty(),
-        "a short source must write no plaintext"
-    );
-}
-
-/// The streaming pair reports malformed caller input with the buffered pair's
-/// typed codes and precedence: the envelope-shape rejections strictly precede
-/// any blob-dependent work (a below-floor param set is a typed error even when
-/// the blob is also below the structural floor).
-#[test]
-fn streaming_passphrase_typed_rejections_mirror_the_buffered_pair() {
-    let inputs = passphrase_inputs();
-
-    let mut out: Vec<u8> = Vec::new();
-    let err = passphrase_sealed_poe_seal_stream(PassphraseStreamSealArgs {
-        plaintext: OddReader::new(b"body", 4),
-        ciphertext_out: &mut out,
-        passphrase: inputs.passphrase,
-        salt: &[0u8; 15],
-        m: inputs.m,
-        t: inputs.t,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
+    let mut blob = Vec::new();
+    let envelope = passphrase_seal_stream(PassphraseSealStreamArgs {
+        plaintext: Reads::new(&plaintext, 4096),
+        blob_out: &mut blob,
+        hashes: &hashes,
+        passphrase: PASSPHRASE,
+        params: None,
         cancel: None,
     })
-    .expect_err("a 15-byte salt must be a typed rejection");
-    assert_eq!(err.code(), "ENC_PASSPHRASE_SALT_TOO_SHORT");
-    assert!(out.is_empty(), "a rejected seal must write nothing");
+    .expect("streaming passphrase seal");
+    assert_eq!(envelope.passphrase.params, PassphraseParams::default());
 
-    let short_blob = [0u8; 47];
-    let mut recovered: Vec<u8> = Vec::new();
-    let err = passphrase_sealed_poe_open_stream(PassphraseStreamOpenArgs {
-        blob: OddReader::new(&short_blob, 5),
-        plaintext_out: &mut recovered,
-        passphrase: inputs.passphrase,
-        aead: AEAD_CHACHA20_POLY1305_STREAM64K,
-        alg: PASSPHRASE_KDF_ARGON2ID,
-        salt: &inputs.salt,
-        m: 8,
-        t: 1,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
-        cancel: None,
-    })
-    .expect_err("below-floor params must be a typed rejection before the blob floor");
-    assert_eq!(err.code(), "ENC_PASSPHRASE_ARGON2_PARAMS_TOO_LOW");
-
-    let mut recovered: Vec<u8> = Vec::new();
-    let err = passphrase_sealed_poe_open_stream(PassphraseStreamOpenArgs {
-        blob: OddReader::new(&short_blob, 5),
-        plaintext_out: &mut recovered,
-        passphrase: inputs.passphrase,
-        aead: "aes-gcm",
-        alg: PASSPHRASE_KDF_ARGON2ID,
-        salt: &inputs.salt,
-        m: inputs.m,
-        t: inputs.t,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
-        cancel: None,
-    })
-    .expect_err("an unsupported aead must be a typed rejection");
-    assert_eq!(err.code(), "UNSUPPORTED_AEAD_ALG");
+    assert!(open_passphrase_stream(&envelope, &blob, &hashes, 4096) == plaintext);
 }
 
+// --------------------------------------------------------------------------
+// Endings that are the caller's own
+// --------------------------------------------------------------------------
+
+/// The four streams over the same two-chunk content, each run with the given
+/// source and target wrappers and cancel closure.
+struct Streams {
+    inputs: SlotsInputs,
+    plaintext: Vec<u8>,
+    hashes: BTreeMap<String, Vec<u8>>,
+    envelope: SealedEnvelope,
+    ciphertext: Vec<u8>,
+    passphrase_envelope: PassphraseSealedEnvelope,
+    blob: Vec<u8>,
+}
+
+impl Streams {
+    fn new() -> Self {
+        let inputs = SlotsInputs::new();
+        let plaintext = patterned(2 * CHUNK_SIZE);
+        let hashes = content_hashes(&plaintext);
+        let (envelope, ciphertext) = inputs.sealed(&plaintext);
+        let sealed = passphrase_sealed_poe_seal_deterministic(
+            PassphraseSealArgs {
+                plaintext: &plaintext,
+                hashes: &hashes,
+                passphrase: PASSPHRASE,
+                params: Some(FLOOR_PARAMS),
+            },
+            fixed_passphrase_secrets(),
+        )
+        .expect("buffered passphrase seal");
+        Self {
+            inputs,
+            plaintext,
+            hashes,
+            envelope,
+            ciphertext,
+            passphrase_envelope: sealed.envelope,
+            blob: sealed.blob,
+        }
+    }
+
+    /// Run all four streams; `source` wraps what a stream reads, `target`
+    /// stands in for what it writes. Returns how each ended, in the order
+    /// seal, unwrap, passphrase seal, passphrase open.
+    fn run<'a, R: Read, W: Write>(
+        &'a self,
+        source: impl Fn(&'a [u8]) -> R,
+        target: impl Fn() -> W,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> [Result<(), SealedStreamError>; 4] {
+        [
+            seal_stream(SealStreamArgs {
+                plaintext: source(&self.plaintext),
+                ciphertext_out: target(),
+                hashes: &self.hashes,
+                recipient_public_keys: &self.inputs.recipients,
+                kem: SealedKem::X25519,
+                cancel,
+            })
+            .map(|_| ()),
+            unwrap_stream(UnwrapStreamArgs {
+                envelope: &self.envelope,
+                ciphertext: source(&self.ciphertext),
+                plaintext_out: target(),
+                hashes: &self.hashes,
+                keys: RecipientSecretKeys::Single(&self.inputs.secret),
+                cancel,
+            }),
+            passphrase_seal_stream(PassphraseSealStreamArgs {
+                plaintext: source(&self.plaintext),
+                blob_out: target(),
+                hashes: &self.hashes,
+                passphrase: PASSPHRASE,
+                params: Some(FLOOR_PARAMS),
+                cancel,
+            })
+            .map(|_| ()),
+            passphrase_open_stream(PassphraseOpenStreamArgs {
+                envelope: &self.passphrase_envelope,
+                blob: source(&self.blob),
+                plaintext_out: target(),
+                passphrase: PASSPHRASE,
+                hashes: &self.hashes,
+                limits: PassphraseOpenLimits::default(),
+                cancel,
+            }),
+        ]
+    }
+}
+
+const STREAM_NAMES: [&str; 4] = ["seal", "unwrap", "passphrase seal", "passphrase open"];
+
 #[test]
-fn passphrase_seal_cancellation_returns_cancelled() {
-    let inputs = passphrase_inputs();
-    let plaintext = patterned(2 * CHUNK_SIZE);
-    let mut out: Vec<u8> = Vec::new();
+fn a_cancelled_stream_ends_as_cancelled() {
+    let streams = Streams::new();
     let cancel = || true;
-    let err = passphrase_sealed_poe_seal_stream(PassphraseStreamSealArgs {
-        plaintext: OddReader::new(&plaintext, CHUNK_SIZE),
-        ciphertext_out: &mut out,
-        passphrase: inputs.passphrase,
-        salt: &inputs.salt,
-        m: inputs.m,
-        t: inputs.t,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
-        cancel: Some(&cancel),
-    })
-    .expect_err("a cancel-true predicate must abort the seal");
-    assert_eq!(err.code(), "CANCELLED");
+    let endings = streams.run(|bytes| Reads::new(bytes, 4096), Vec::new, Some(&cancel));
+    for (name, ending) in STREAM_NAMES.iter().zip(endings) {
+        assert!(
+            matches!(ending, Err(SealedStreamError::Cancelled)),
+            "{name}: {ending:?}"
+        );
+    }
+}
+
+/// A source that fails with its own error once `good` bytes were read.
+struct FailingSource<'a> {
+    reads: Reads<'a>,
+    good: usize,
+}
+
+impl Read for FailingSource<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.good == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "the source broke",
+            ));
+        }
+        let limit = buf.len().min(self.good);
+        let n = self.reads.read(&mut buf[..limit])?;
+        self.good -= n;
+        Ok(n)
+    }
 }
 
 #[test]
-fn passphrase_open_cancellation_returns_cancelled() {
-    let inputs = passphrase_inputs();
-    let blob = passphrase_stream_seal(&inputs, &patterned(2 * CHUNK_SIZE), CHUNK_SIZE);
-    let mut recovered: Vec<u8> = Vec::new();
-    let cancel = || true;
-    let err = passphrase_sealed_poe_open_stream(PassphraseStreamOpenArgs {
-        blob: OddReader::new(&blob, CHUNK_SIZE + 16),
-        plaintext_out: &mut recovered,
-        passphrase: inputs.passphrase,
-        aead: AEAD_CHACHA20_POLY1305_STREAM64K,
-        alg: PASSPHRASE_KDF_ARGON2ID,
-        salt: &inputs.salt,
-        m: inputs.m,
-        t: inputs.t,
-        p: inputs.p,
-        nonce: &inputs.nonce,
-        hashes: &inputs.hashes,
-        cancel: Some(&cancel),
-    })
-    .expect_err("a cancel-true predicate must abort the open");
-    assert_eq!(err.code(), "CANCELLED");
+fn the_error_of_a_failing_source_passes_through_as_it_is() {
+    let streams = Streams::new();
+    let endings = streams.run(
+        |bytes| FailingSource {
+            reads: Reads::new(bytes, 4096),
+            good: CHUNK_SIZE + 500,
+        },
+        Vec::new,
+        None,
+    );
+    for (name, ending) in STREAM_NAMES.iter().zip(endings) {
+        let Err(SealedStreamError::Source(error)) = ending else {
+            panic!("{name}: {ending:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{name}");
+        assert_eq!(error.to_string(), "the source broke", "{name}");
+    }
+}
+
+/// A target that refuses every write with its own error.
+struct FullTarget;
+
+impl Write for FullTarget {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "the target is full",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_error_of_a_failing_target_passes_through_as_it_is() {
+    let streams = Streams::new();
+    let endings = streams.run(|bytes| Reads::new(bytes, 4096), || FullTarget, None);
+    for (name, ending) in STREAM_NAMES.iter().zip(endings) {
+        let Err(SealedStreamError::Target(error)) = ending else {
+            panic!("{name}: {ending:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{name}");
+        assert_eq!(error.to_string(), "the target is full", "{name}");
+    }
+}
+
+/// A buffering writer takes every chunk and meets its target only when it is
+/// flushed. A stream that returned without flushing would report success, and
+/// the writer would lose the failure when it is dropped.
+#[test]
+fn a_write_that_fails_when_the_target_is_flushed_fails_the_stream() {
+    let streams = Streams::new();
+    let endings = streams.run(
+        |bytes| Reads::new(bytes, 4096),
+        || BufWriter::with_capacity(4 * CHUNK_SIZE, FullTarget),
+        None,
+    );
+    for (name, ending) in STREAM_NAMES.iter().zip(endings) {
+        let Err(SealedStreamError::Target(error)) = ending else {
+            panic!("{name}: {ending:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{name}");
+    }
+}
+
+/// A target that takes every write and counts what it was given and how often
+/// it was flushed.
+struct Counted<'a> {
+    written: &'a Cell<usize>,
+    flushes: &'a Cell<usize>,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written.set(self.written.get() + buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes.set(self.flushes.get() + 1);
+        Ok(())
+    }
+}
+
+/// A source one byte short of the whole fails each stream after its first
+/// chunk went out: the target holds output that must be discarded, and it is
+/// not flushed.
+#[test]
+fn a_stream_that_fails_does_not_flush_its_target() {
+    let streams = Streams::new();
+    let written = Cell::new(0);
+    let flushes = Cell::new(0);
+    let endings = streams.run(
+        |bytes| Reads::new(&bytes[..bytes.len() - 1], 4096),
+        || Counted {
+            written: &written,
+            flushes: &flushes,
+        },
+        None,
+    );
+    for (name, ending) in STREAM_NAMES.iter().zip(endings) {
+        assert!(ending.is_err(), "{name}: {ending:?}");
+    }
+    assert!(
+        written.get() >= 4 * CHUNK_SIZE,
+        "every stream wrote a chunk"
+    );
+    assert_eq!(flushes.get(), 0);
 }

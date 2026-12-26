@@ -27,6 +27,13 @@ use thiserror::Error;
 use x25519_dalek::x25519;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+// The expanded ML-KEM secret key is wiped on drop only with an optional feature
+// of its crate, so this stops the build if that is ever lost.
+const _: () = {
+    const fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+    wiped_on_drop::<DecapsulationKey<MlKem768>>();
+};
+
 /// Serialized length of an X-Wing public key: ML-KEM-768 encapsulation key
 /// (1184 bytes) followed by the X25519 public key (32 bytes).
 pub const MLKEM768X25519_PUBLIC_KEY_LENGTH: usize = 1216;
@@ -109,6 +116,15 @@ pub fn x25519_public_key(secret_key: &[u8]) -> Result<[u8; 32], KemError> {
     let scalar =
         to_array32(secret_key).ok_or(KemError::InvalidX25519KeyLength(secret_key.len()))?;
     Ok(x25519(scalar, x25519_dalek::X25519_BASEPOINT_BYTES))
+}
+
+/// Whether a 32-byte X25519 public key is a small-order point, which no key
+/// generation can produce.
+///
+/// Clamping makes every X25519 scalar a multiple of the cofactor, so any scalar
+/// sends a small-order point, and only such a point, to zero.
+pub(crate) fn is_low_order_x25519_public_key(public_key: &[u8; 32]) -> bool {
+    x25519([1u8; 32], *public_key) == [0u8; 32]
 }
 
 /// Perform an X25519 Diffie-Hellman exchange (RFC 7748).
@@ -250,6 +266,22 @@ pub fn mlkem768x25519_encapsulate(
     ss_mlkem.zeroize();
     ss_x25519.zeroize();
     Ok(Mlkem768X25519Encapsulation { enc, ss })
+}
+
+/// Whether `public_key` is an X-Wing (`mlkem768x25519`) public key an
+/// encapsulation accepts: 1216 bytes whose ML-KEM-768 half passes the FIPS 203
+/// encapsulation-key check (every coefficient reduced modulo 3329).
+///
+/// A producer asks this of every recipient before it draws a content key, so a
+/// key that encapsulation would refuse is named up front, with its position.
+#[must_use]
+pub fn mlkem768x25519_public_key_is_valid(public_key: &[u8]) -> bool {
+    if public_key.len() != MLKEM768X25519_PUBLIC_KEY_LENGTH {
+        return false;
+    }
+    let ek_key = <&Array<u8, _>>::try_from(&public_key[..MLKEM_EK_LENGTH])
+        .expect("the ML-KEM encapsulation key slice is exactly 1184 bytes");
+    EncapsulationKey::<MlKem768>::new(ek_key).is_ok()
 }
 
 /// Recompute the 1216-byte X-Wing (`mlkem768x25519`) public key from a 32-byte

@@ -1,8 +1,7 @@
-// Two-phase sealed publishing: prepare determinism, the portable
-// prepared_seal_json_v1 artifact, receipt-validated resume, quote
-// consumption/refresh, the price cap, and the reworked merkle flow.
-// Assertions target request sequences, request bodies, receipts, and record
-// bytes — never log strings.
+// Two-phase sealed publishing: prepare determinism, the portable prepared
+// seals, what a failed submit hands back and how the retry uses it, quote
+// consumption and refresh, the price cap, and the merkle flow. Assertions
+// target request sequences, request bodies, receipts, and record bytes.
 
 use cardanowall::client::{encode_sealed_record, sealed_record, PublishHelperError};
 use cardanowall::seed_derive::derive_x25519_keypair;
@@ -61,12 +60,6 @@ fn quote_response(id: &str, amount: &str, expires_at: &str) -> cardanowall::clie
     }
 }
 
-fn upload_success_body(uri: &str) -> serde_json::Value {
-    serde_json::json!({
-        "uploads": [{ "idx": 0, "ok": true, "uri": uri, "sha256": "00".repeat(32), "bytes": 1 }],
-    })
-}
-
 /// The multipart `file_0` bytes of a captured `/poe/uploads` request.
 fn uploaded_file_bytes(captured: &Captured) -> Vec<u8> {
     match &captured.body {
@@ -101,14 +94,6 @@ fn seal_prepare_with_rng_is_deterministic_and_derivations_are_pinned() {
             hex::encode(cardanowall::hash::sha256(item.ciphertext()))
         );
     }
-    // The per-item upload idempotency key is derived from the fingerprint.
-    for (index, _) in a.items().iter().enumerate() {
-        assert_eq!(
-            a.upload_idempotency_key(index),
-            format!("seal1-{}-{index}", &a.prepared_sha256()[..32])
-        );
-    }
-
     // The secure entry point draws fresh randomness: two prepares of the same
     // input must differ (a repeat would mean a repeated content key).
     let input = SealPrepareInput::new(
@@ -290,6 +275,54 @@ fn prepared_seal_json_rejects_a_float_shaped_scheme_via_serde() {
     ));
 }
 
+/// A restored seal keeps to the bounds of a fresh one: at most 1024 slots and
+/// an envelope of at most 65,536 bytes of canonical CBOR. Above either, the
+/// record would be refused only after the ciphertexts were stored and paid
+/// for, so the seal is refused when it is read. The number of slots is judged
+/// first, before any slot is decoded.
+#[test]
+fn prepared_seal_json_is_refused_above_the_bounds_of_an_envelope() {
+    use cardanowall::client::PreparedSealJsonError;
+    use cardanowall::seed_derive::derive_mlkem768x25519_keypair;
+
+    // The document of a valid seal with its one slot repeated, under the
+    // fingerprint of its own content.
+    let with_slots = |prepared: &PreparedSeal, count: usize| {
+        let mut document: serde_json::Value = serde_json::from_str(&prepared.to_json()).unwrap();
+        let slots = &mut document["items"][0]["envelope"]["slots"];
+        let slot = slots[0].clone();
+        *slots = serde_json::Value::Array(vec![slot; count]);
+        refingerprint(&mut document);
+        document.to_string()
+    };
+    let refusal = |document: &str| match PreparedSeal::from_json(document) {
+        Err(PreparedSealJsonError::Invalid(detail)) => detail,
+        other => panic!("expected a malformed item, got {other:?}"),
+    };
+
+    let classical = deterministic_prepared(&[b"bounded"], 1);
+    let hybrid_key = derive_mlkem768x25519_keypair(&[1; 32]).unwrap().public_key;
+    let hybrid_input = SealPrepareInput::new(
+        vec![SealPrepareItem::new(b"bounded")],
+        vec![hybrid_key.to_vec()],
+    )
+    .with_kem(SealedKemChoice::Mlkem768X25519);
+    let mut rng = counter_rng(0);
+    let hybrid = seal_prepare_with_rng(&hybrid_input, &mut rng).unwrap();
+
+    assert!(refusal(&with_slots(&classical, 1025)).ends_with("must hold at most 1024 slots"));
+    assert!(refusal(&with_slots(&classical, 696)).ends_with("bytes of canonical CBOR"));
+    assert!(refusal(&with_slots(&hybrid, 56)).ends_with("bytes of canonical CBOR"));
+
+    // The largest envelopes that fit are read as they were written.
+    for (prepared, count) in [(&classical, 695), (&hybrid, 55)] {
+        let document = with_slots(prepared, count);
+        let restored = PreparedSeal::from_json(&document).unwrap();
+        assert_eq!(restored.items()[0].envelope().slots.len(), count);
+        assert_eq!(restored.to_json(), document);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure assembly seams
 // ---------------------------------------------------------------------------
@@ -300,9 +333,11 @@ fn prepared_seal_json_rejects_a_float_shaped_scheme_via_serde() {
 #[test]
 fn sealed_record_bytes_are_identical_to_the_direct_construction() {
     use cardanowall::poe_standard::{
-        encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, PoeRecord, Slot,
+        encode_poe_record, EncScheme1, EncodeRecordOptions, EncryptionEnvelope, ItemEntry,
+        PoeRecord, Slot,
     };
-    use cardanowall::sealed_poe::{ecies_sealed_poe_wrap_with_rng, SealedSlots, WrapArgs};
+    use cardanowall::sealed_poe::testing::ecies_sealed_poe_wrap_with_rng;
+    use cardanowall::sealed_poe::{SealedSlots, WrapArgs};
 
     let plaintext: &[u8] = b"byte identity";
     let recipients = x25519_recipients(2);
@@ -321,10 +356,9 @@ fn sealed_record_bytes_are_identical_to_the_direct_construction() {
     let sealed = ecies_sealed_poe_wrap_with_rng(
         WrapArgs {
             plaintext,
-            recipient_public_keys: &recipients,
             hashes: &hashes,
-            kem: Some(cardanowall::sealed_poe::SealedKem::X25519),
-            ..WrapArgs::default()
+            recipient_public_keys: &recipients,
+            kem: cardanowall::sealed_poe::SealedKem::X25519,
         },
         &mut rng,
     )
@@ -357,7 +391,7 @@ fn sealed_record_bytes_are_identical_to_the_direct_construction() {
         }]),
         ..PoeRecord::default()
     };
-    let direct = encode_poe_record(&record).unwrap();
+    let direct = encode_poe_record(&record, &EncodeRecordOptions::default()).unwrap();
     assert_eq!(via_prepared, direct);
 }
 
@@ -366,14 +400,18 @@ fn sealed_record_supports_multi_item_and_validates_uri_count_and_supersedes() {
     use cardanowall::poe_standard::{validate_poe_record, ValidateResult, ValidatorOptions};
 
     let prepared = deterministic_prepared(&[b"one", b"two", b"three"], 2);
-    let uris: Vec<String> = (0..3).map(|i| format!("ar://{}", format!("{i}").repeat(43))).collect();
+    let uris: Vec<String> = (0..3)
+        .map(|i| format!("ar://{}", format!("{i}").repeat(43)))
+        .collect();
     let supersedes = "ab".repeat(32);
 
     let record_bytes =
         encode_sealed_record(&prepared, &uris, Some(supersedes.as_str()), None).unwrap();
     let record = match validate_poe_record(&record_bytes, &ValidatorOptions::default()) {
         ValidateResult::Ok { record, .. } => *record,
-        ValidateResult::Fail { issues } => panic!("multi-item record failed validation: {issues:?}"),
+        ValidateResult::Fail { issues } => {
+            panic!("multi-item record failed validation: {issues:?}")
+        }
     };
     let items = record.items.unwrap();
     assert_eq!(items.len(), 3);
@@ -387,7 +425,10 @@ fn sealed_record_supports_multi_item_and_validates_uri_count_and_supersedes() {
     let err = sealed_record(&prepared, &uris[..2], None).unwrap_err();
     assert!(matches!(
         err,
-        SealPrepareError::UriCountMismatch { expected: 3, got: 2 }
+        SealPrepareError::UriCountMismatch {
+            expected: 3,
+            got: 2
+        }
     ));
     // Supersedes must be a 64-hex transaction hash.
     let err = sealed_record(&prepared, &uris, Some("not-hex")).unwrap_err();
@@ -401,27 +442,35 @@ fn sealed_record_supports_multi_item_and_validates_uri_count_and_supersedes() {
 #[test]
 fn quote_prepared_seal_prices_the_exact_prepared_shape() {
     let prepared = deterministic_prepared(&[b"priced one", b"priced two"], 2);
-    let transport = Box::new(MockTransport::single(StubResponse::json(
-        200,
-        fresh_quote_body("123"),
-    )));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("123")));
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let quote = client
         .poe()
         .quote_prepared_seal(&cardanowall::client::QuotePreparedSealInput::new(&prepared))
         .unwrap();
     assert_eq!(quote.amount, "123");
 
-    let sent: serde_json::Value =
-        serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
-    // Storage side: the exact ciphertext total. Recipient side: one slot per
-    // recipient per item.
-    let ciphertext_total: u64 = prepared.items().iter().map(|i| i.ciphertext().len() as u64).sum();
-    assert_eq!(sent["file_bytes_total"].as_u64().unwrap(), ciphertext_total);
+    let sent: serde_json::Value = serde_json::from_str(mock.first().body.as_json()).unwrap();
+    // Storage side: the exact size of every ciphertext, since storage is
+    // charged per file. Recipient side: one slot per recipient per item.
+    let sizes: Vec<u64> = prepared
+        .items()
+        .iter()
+        .map(|i| i.ciphertext().len() as u64)
+        .collect();
+    assert_eq!(
+        sent["file_bytes_total"].as_u64().unwrap(),
+        sizes.iter().sum::<u64>()
+    );
+    assert_eq!(sent["file_sizes"], serde_json::Value::from(sizes));
     assert_eq!(sent["recipient_count"].as_u64().unwrap(), 4);
     // Record side: an upper bound of the real encoded record with real URIs.
-    let uris: Vec<String> = (0..2).map(|i| format!("ar://{}", format!("{i}").repeat(43))).collect();
-    let actual = encode_sealed_record(&prepared, &uris, None, None).unwrap().len() as u64;
+    let uris: Vec<String> = (0..2)
+        .map(|i| format!("ar://{}", format!("{i}").repeat(43)))
+        .collect();
+    let actual = encode_sealed_record(&prepared, &uris, None, None)
+        .unwrap()
+        .len() as u64;
     assert!(sent["record_bytes"].as_u64().unwrap() >= actual);
 }
 
@@ -430,38 +479,39 @@ fn quote_prepared_seal_prices_the_exact_prepared_shape() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn submit_sealed_uploads_each_item_under_its_deterministic_key_and_publishes() {
+fn submit_sealed_uploads_each_item_and_publishes_without_a_key_of_its_own() {
     let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
     let uri_a = format!("ar://{}", "D".repeat(43));
     let uri_b = format!("ar://{}", "E".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_a)),
-        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::stored_upload(&uri_a),
+        StubResponse::stored_upload(&uri_b),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared))
         .unwrap();
 
-    assert_eq!(mock(ptr).call_count(), 4);
-    // Each upload carries its item's ciphertext under its deterministic key.
+    assert_eq!(mock.call_count(), 4);
+    // Each upload carries its item's ciphertext.
     for index in 0..2 {
-        let upload_req = mock(ptr).nth(1 + index);
+        let upload_req = mock.nth(1 + index);
         assert!(upload_req.url.ends_with("/poe/uploads"));
-        assert_eq!(
-            header(&upload_req, "idempotency-key").as_deref(),
-            Some(prepared.upload_idempotency_key(index).as_str())
-        );
         assert_eq!(
             uploaded_file_bytes(&upload_req),
             prepared.items()[index].ciphertext()
         );
     }
+    // No request carries an idempotency key: the caller supplied none, and
+    // the submit derives none.
+    for index in 0..4 {
+        assert_eq!(header(&mock.nth(index), "idempotency-key"), None);
+    }
     // The publish consumed the internal quote and posted the archived bytes.
-    let publish_req = mock(ptr).nth(3);
+    let publish_req = mock.nth(3);
     let sent: serde_json::Value = serde_json::from_str(publish_req.body.as_json()).unwrap();
     assert_eq!(sent["quote_id"].as_str(), Some(QUOTE_ID));
     assert_eq!(
@@ -484,44 +534,6 @@ fn submit_sealed_uploads_each_item_under_its_deterministic_key_and_publishes() {
     assert_eq!(submission.uploads[1].uri, uri_b);
 }
 
-/// A caller-supplied idempotency key rides the PUBLISH request only. The
-/// uploads carry the deterministic per-item `seal1-` keys so a crash-retry
-/// dedups on content, never on the caller's publish token.
-#[test]
-fn submit_sealed_caller_idempotency_key_lands_on_the_publish_only() {
-    let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
-    let uri_a = format!("ar://{}", "D".repeat(43));
-    let uri_b = format!("ar://{}", "E".repeat(43));
-    let caller_key = "caller-supplied-key-abc123";
-    let transport = Box::new(MockTransport::new(vec![
-        StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_a)),
-        StubResponse::json(200, upload_success_body(&uri_b)),
-        StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
-    client
-        .poe()
-        .submit_sealed(&SubmitSealedInput::new(&prepared).with_idempotency_key(caller_key))
-        .unwrap();
-
-    // Each upload rides its deterministic seal1- key, never the caller's.
-    for index in 0..2 {
-        let upload_req = mock(ptr).nth(1 + index);
-        let key = header(&upload_req, "idempotency-key");
-        assert_eq!(
-            key.as_deref(),
-            Some(prepared.upload_idempotency_key(index).as_str())
-        );
-        assert_ne!(key.as_deref(), Some(caller_key));
-    }
-    // The publish carries exactly the caller's key.
-    assert_eq!(
-        header(&mock(ptr).nth(3), "idempotency-key").as_deref(),
-        Some(caller_key)
-    );
-}
-
 #[test]
 fn submit_sealed_skips_items_covered_by_validated_receipts() {
     let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
@@ -532,21 +544,22 @@ fn submit_sealed_skips_items_covered_by_validated_receipts() {
         uri: uri_a.clone(),
         ciphertext_sha256: cardanowall::hash::sha256(prepared.items()[0].ciphertext()),
         bytes: prepared.items()[0].ciphertext().len() as u64,
+        charged_usd_micros: None,
     };
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::stored_upload(&uri_b),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(vec![receipt.clone()]))
         .unwrap();
 
     // Only the uncovered item was uploaded — and it is the SECOND item.
-    assert_eq!(mock(ptr).call_count(), 3);
-    let upload_req = mock(ptr).nth(1);
+    assert_eq!(mock.call_count(), 3);
+    let upload_req = mock.nth(1);
     assert_eq!(
         uploaded_file_bytes(&upload_req),
         prepared.items()[1].ciphertext()
@@ -573,39 +586,31 @@ fn submit_sealed_places_a_resumed_non_zero_index_receipt_in_its_own_slot() {
         uri: uri_one.clone(),
         ciphertext_sha256: cardanowall::hash::sha256(prepared.items()[1].ciphertext()),
         bytes: prepared.items()[1].ciphertext().len() as u64,
+        charged_usd_micros: None,
     };
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_zero)),
-        StubResponse::json(200, upload_success_body(&uri_two)),
+        StubResponse::stored_upload(&uri_zero),
+        StubResponse::stored_upload(&uri_two),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(vec![receipt.clone()]))
         .unwrap();
 
-    // Only items 0 and 2 upload, each under its own deterministic key; item 1
-    // is served from the receipt.
-    assert_eq!(mock(ptr).call_count(), 4);
-    let upload_zero = mock(ptr).nth(1);
-    let upload_two = mock(ptr).nth(2);
+    // Only items 0 and 2 upload; item 1 is served from the receipt.
+    assert_eq!(mock.call_count(), 4);
+    let upload_zero = mock.nth(1);
+    let upload_two = mock.nth(2);
     assert_eq!(
         uploaded_file_bytes(&upload_zero),
         prepared.items()[0].ciphertext()
     );
     assert_eq!(
-        header(&upload_zero, "idempotency-key").as_deref(),
-        Some(prepared.upload_idempotency_key(0).as_str())
-    );
-    assert_eq!(
         uploaded_file_bytes(&upload_two),
         prepared.items()[2].ciphertext()
-    );
-    assert_eq!(
-        header(&upload_two, "idempotency-key").as_deref(),
-        Some(prepared.upload_idempotency_key(2).as_str())
     );
 
     // The resumed receipt occupies the MIDDLE slot of both the URI list and the
@@ -625,6 +630,7 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
             uri: "ar://x".to_string(),
             ciphertext_sha256: good_digest,
             bytes: prepared.items()[0].ciphertext().len() as u64,
+            charged_usd_micros: None,
         },
         // Digest mismatch.
         UploadReceipt {
@@ -632,6 +638,7 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
             uri: "ar://x".to_string(),
             ciphertext_sha256: [0u8; 32],
             bytes: prepared.items()[0].ciphertext().len() as u64,
+            charged_usd_micros: None,
         },
         // Byte-count mismatch.
         UploadReceipt {
@@ -639,6 +646,7 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
             uri: "ar://x".to_string(),
             ciphertext_sha256: good_digest,
             bytes: 1,
+            charged_usd_micros: None,
         },
         // Empty URI: a receipt that names no stored object is meaningless.
         UploadReceipt {
@@ -646,14 +654,12 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
             uri: String::new(),
             ciphertext_sha256: good_digest,
             bytes: prepared.items()[0].ciphertext().len() as u64,
+            charged_usd_micros: None,
         },
     ];
     for receipt in cases {
-        let transport = Box::new(MockTransport::single(StubResponse::json(
-            200,
-            fresh_quote_body("42"),
-        )));
-        let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("42")));
+        let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
         let err = client
             .poe()
             .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(vec![receipt]))
@@ -664,7 +670,7 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
             PublishHelperError::InvalidUploadReceipt { .. }
         ));
         // The rejection is pre-network: no quote was spent.
-        assert_eq!(mock(ptr).call_count(), 0);
+        assert_eq!(mock.call_count(), 0);
     }
 
     // Two receipts for the SAME item are rejected as a duplicate, also before
@@ -675,34 +681,27 @@ fn submit_sealed_rejects_invalid_receipts_before_any_network() {
         uri: format!("ar://{}", "x".repeat(43)),
         ciphertext_sha256: good_digest,
         bytes: prepared.items()[0].ciphertext().len() as u64,
+        charged_usd_micros: None,
     };
-    let transport = Box::new(MockTransport::single(StubResponse::json(
-        200,
-        fresh_quote_body("42"),
-    )));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("42")));
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
-        .submit_sealed(
-            &SubmitSealedInput::new(&prepared).with_uploaded(vec![valid.clone(), valid]),
-        )
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(vec![valid.clone(), valid]))
         .unwrap_err();
     assert!(err.uploads.is_empty());
     assert!(matches!(
         err.source,
         PublishHelperError::InvalidUploadReceipt { .. }
     ));
-    assert_eq!(mock(ptr).call_count(), 0);
+    assert_eq!(mock.call_count(), 0);
 }
 
 #[test]
 fn submit_sealed_enforces_the_price_cap_before_uploading() {
     let prepared = deterministic_prepared(&[b"capped"], 1);
-    let transport = Box::new(MockTransport::single(StubResponse::json(
-        200,
-        fresh_quote_body("1500000"),
-    )));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("1500000")));
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared).with_max_usd_micros(1_000_000))
@@ -716,7 +715,7 @@ fn submit_sealed_enforces_the_price_cap_before_uploading() {
     ));
     assert!(err.uploads.is_empty());
     // Only the quote was requested; nothing was uploaded or published.
-    assert_eq!(mock(ptr).call_count(), 1);
+    assert_eq!(mock.call_count(), 1);
 }
 
 /// The cap is enforced against a caller-passed FRESH preview quote too: a fresh
@@ -729,8 +728,8 @@ fn submit_sealed_caps_against_a_fresh_caller_preview() {
     let pricey = quote_response("preview-pricey", "1500000", "2100-01-01T00:00:00Z");
     // No stub is queued: a cap breach against a fresh preview must not touch
     // the network at all (an unexpected call would panic on the empty queue).
-    let transport = Box::new(MockTransport::new(vec![]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::new(vec![]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
         .submit_sealed(
@@ -747,7 +746,7 @@ fn submit_sealed_caps_against_a_fresh_caller_preview() {
         } if quoted_usd_micros == "1500000"
     ));
     assert!(err.uploads.is_empty());
-    assert_eq!(mock(ptr).call_count(), 0);
+    assert_eq!(mock.call_count(), 0);
 }
 
 #[test]
@@ -758,34 +757,34 @@ fn submit_sealed_consumes_a_fresh_caller_quote_and_replaces_a_stale_one() {
     // A fresh preview is consumed as the price lock: no quote request goes
     // out, and the publish carries the preview's id.
     let fresh = quote_response("preview-fresh", "42", "2100-01-01T00:00:00Z");
-    let transport = Box::new(MockTransport::new(vec![
-        StubResponse::json(200, upload_success_body(&uri)),
+    let transport = MockTransport::new(vec![
+        StubResponse::stored_upload(&uri),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared).with_quote(&fresh))
         .unwrap();
-    assert_eq!(mock(ptr).call_count(), 2);
-    let sent: serde_json::Value = serde_json::from_str(mock(ptr).nth(1).body.as_json()).unwrap();
+    assert_eq!(mock.call_count(), 2);
+    let sent: serde_json::Value = serde_json::from_str(mock.nth(1).body.as_json()).unwrap();
     assert_eq!(sent["quote_id"].as_str(), Some("preview-fresh"));
     assert_eq!(submission.quote.quote_id, "preview-fresh");
 
     // A stale preview is silently replaced by a fresh internal quote.
     let stale = quote_response("preview-stale", "42", "2000-01-01T00:00:00Z");
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri)),
+        StubResponse::stored_upload(&uri),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared).with_quote(&stale))
         .unwrap();
-    assert_eq!(mock(ptr).call_count(), 3);
-    let sent: serde_json::Value = serde_json::from_str(mock(ptr).nth(2).body.as_json()).unwrap();
+    assert_eq!(mock.call_count(), 3);
+    let sent: serde_json::Value = serde_json::from_str(mock.nth(2).body.as_json()).unwrap();
     assert_eq!(sent["quote_id"].as_str(), Some(QUOTE_ID));
 }
 
@@ -795,29 +794,32 @@ fn submit_sealed_requotes_after_uploads_when_the_lock_expired() {
     let uri = format!("ar://{}", "G".repeat(43));
     // The internal quote arrives already expired, so after the upload the
     // helper re-quotes and publishes against the SECOND lock.
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, quote_body_with("lock-1", "42", "2000-01-01T00:00:00Z")),
-        StubResponse::json(200, upload_success_body(&uri)),
+        StubResponse::stored_upload(&uri),
         StubResponse::json(200, quote_body_with("lock-2", "42", "2100-01-01T00:00:00Z")),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared))
         .unwrap();
-    assert_eq!(mock(ptr).call_count(), 4);
-    let sent: serde_json::Value = serde_json::from_str(mock(ptr).nth(3).body.as_json()).unwrap();
+    assert_eq!(mock.call_count(), 4);
+    let sent: serde_json::Value = serde_json::from_str(mock.nth(3).body.as_json()).unwrap();
     assert_eq!(sent["quote_id"].as_str(), Some("lock-2"));
     assert_eq!(submission.quote.quote_id, "lock-2");
 
     // The refreshed price is re-checked against the cap; a breach carries the
     // completed receipts so the paid upload is not lost.
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, quote_body_with("lock-1", "42", "2000-01-01T00:00:00Z")),
-        StubResponse::json(200, upload_success_body(&uri)),
-        StubResponse::json(200, quote_body_with("lock-2", "9000000", "2100-01-01T00:00:00Z")),
-    ]));
+        StubResponse::stored_upload(&uri),
+        StubResponse::json(
+            200,
+            quote_body_with("lock-2", "9000000", "2100-01-01T00:00:00Z"),
+        ),
+    ]);
     let (client, _) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
@@ -841,11 +843,11 @@ fn submit_sealed_failure_after_upload_carries_receipts_and_resume_completes() {
     let failed_upload = serde_json::json!({
         "uploads": [{ "idx": 0, "ok": false, "error": { "code": "storage-provider-rejected", "detail": "arweave timeout" } }],
     });
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_a)),
+        StubResponse::stored_upload(&uri_a),
         StubResponse::json(200, failed_upload),
-    ]));
+    ]);
     let (client, _) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
@@ -859,19 +861,19 @@ fn submit_sealed_failure_after_upload_carries_receipts_and_resume_completes() {
     // The retry resumes from the carried receipts: item 0 is never
     // re-uploaded, only item 1 flows, and the publish completes.
     let uri_b = format!("ar://{}", "E".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::stored_upload(&uri_b),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(err.uploads))
         .unwrap();
-    assert_eq!(mock(ptr).call_count(), 3);
+    assert_eq!(mock.call_count(), 3);
     assert_eq!(
-        uploaded_file_bytes(&mock(ptr).nth(1)),
+        uploaded_file_bytes(&mock.nth(1)),
         prepared.items()[1].ciphertext()
     );
     assert_eq!(submission.uris, vec![uri_a, uri_b]);
@@ -883,13 +885,16 @@ fn submit_sealed_failure_after_upload_carries_receipts_and_resume_completes() {
 fn submit_sealed_publish_failure_carries_all_receipts() {
     let prepared = deterministic_prepared(&[b"published"], 1);
     let uri = format!("ar://{}", "H".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri)),
-        StubResponse::json(402, problem_body(serde_json::json!({
-            "status": 402, "code": "insufficient-balance",
-        }))),
-    ]));
+        StubResponse::stored_upload(&uri),
+        StubResponse::json(
+            402,
+            problem_body(serde_json::json!({
+                "status": 402, "code": "insufficient-balance",
+            })),
+        ),
+    ]);
     let (client, _) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
@@ -901,7 +906,745 @@ fn submit_sealed_publish_failure_carries_all_receipts() {
 }
 
 // ---------------------------------------------------------------------------
-// The reworked merkle flow (internal quote, leaf_alg, deterministic key)
+// What a failed submit hands back, and how the retry uses it
+// ---------------------------------------------------------------------------
+
+/// The record of a publish request, decoded from its hex.
+fn published_record(captured: &Captured) -> Vec<u8> {
+    let sent: serde_json::Value = serde_json::from_str(captured.body.as_json()).unwrap();
+    hex::decode(sent["record"].as_str().unwrap()).unwrap()
+}
+
+fn unavailable() -> StubResponse {
+    StubResponse::json(
+        503,
+        problem_body(serde_json::json!({ "status": 503, "code": "service-unavailable" })),
+    )
+}
+
+#[test]
+fn a_publish_that_fails_after_the_upload_is_retried_without_uploading_again() {
+    let prepared = deterministic_prepared(&[b"paid for once"], 1);
+    let uri = format!("ar://{}", "H".repeat(43));
+    let (client, first) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri),
+            unavailable(),
+        ]),
+    );
+    let err = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared))
+        .unwrap_err();
+
+    // The publish is sent once; whether it landed is for the caller to judge.
+    assert_eq!(first.call_count(), 3);
+    assert!(matches!(err.source, PublishHelperError::Http(_)));
+    assert_eq!(err.uploads.len(), 1);
+    assert!(err.upload_session.is_none());
+    let record_bytes = err.record_bytes.clone().expect("the record that was sent");
+    assert_eq!(published_record(&first.nth(2)), record_bytes);
+    // The error brings the seal itself, so the retry needs nothing else.
+    let held = err
+        .prepared
+        .as_ref()
+        .and_then(|seal| seal.as_recipient())
+        .unwrap();
+    assert_eq!(held, &prepared);
+
+    let (client, second) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    let submission = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(held).with_uploaded(err.uploads.clone()))
+        .unwrap();
+
+    assert_eq!(
+        second.calls("http://test/api/v1"),
+        ["POST /poe/quote", "POST /poe/publish"],
+        "nothing is uploaded a second time"
+    );
+    // The same record goes out again, byte for byte.
+    assert_eq!(published_record(&second.nth(1)), record_bytes);
+    assert_eq!(submission.record_bytes, record_bytes);
+}
+
+#[test]
+fn a_passphrase_submit_is_retried_from_the_saved_seal_in_another_process() {
+    let prepared = deterministic_passphrase_prepared(&[b"paid for once"]);
+    let uri = format!("ar://{}", "H".repeat(43));
+    let (client, first) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri),
+            unavailable(),
+        ]),
+    );
+    let err = client
+        .poe()
+        .submit_passphrase_sealed(&SubmitPassphraseSealedInput::new(&prepared))
+        .unwrap_err();
+    let record_bytes = err.record_bytes.clone().expect("the record that was sent");
+    assert!(err
+        .prepared
+        .as_ref()
+        .and_then(|seal| seal.as_passphrase())
+        .is_some());
+
+    // What a caller stores to survive a restart: the seal as text, and the
+    // receipts. Neither holds the passphrase.
+    let saved = prepared.to_json();
+    assert!(!saved.contains(PASSPHRASE));
+    let restored = PreparedPassphraseSeal::from_json(&saved).unwrap();
+
+    let (client, second) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    client
+        .poe()
+        .submit_passphrase_sealed(
+            &SubmitPassphraseSealedInput::new(&restored).with_uploaded(err.uploads.clone()),
+        )
+        .unwrap();
+
+    assert_eq!(
+        second.calls("http://test/api/v1"),
+        ["POST /poe/quote", "POST /poe/publish"]
+    );
+    assert_eq!(published_record(&first.nth(2)), record_bytes);
+    assert_eq!(published_record(&second.nth(1)), record_bytes);
+}
+
+#[test]
+fn a_quote_the_user_saw_is_the_cap_when_it_has_to_be_refreshed() {
+    // The caller shows the user a price of 42, and the quote expires before
+    // the submit. The new price is higher: nothing is uploaded or published.
+    let prepared = deterministic_prepared(&[b"priced"], 1);
+    let seen = quote_response("old-quote", "42", "2000-01-01T00:00:00Z");
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![StubResponse::json(200, fresh_quote_body("43"))]),
+    );
+    let err = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_quote(&seen))
+        .unwrap_err();
+
+    match &err.source {
+        PublishHelperError::MaxUsdExceeded {
+            quoted_usd_micros,
+            max_usd_micros,
+        } => {
+            assert_eq!(quoted_usd_micros, "43");
+            assert_eq!(*max_usd_micros, 42);
+        }
+        other => panic!("expected the price-cap error, got {other:?}"),
+    }
+    assert_eq!(mock.calls("http://test/api/v1"), ["POST /poe/quote"]);
+
+    // A refreshed price that is no higher goes through.
+    let uri = format!("ar://{}", "H".repeat(43));
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_quote(&seen))
+        .unwrap();
+    assert_eq!(mock.call_count(), 3);
+}
+
+#[test]
+fn a_caller_quote_whose_amount_is_not_a_number_fails_before_any_request() {
+    let prepared = deterministic_prepared(&[b"priced"], 1);
+    for amount in ["", "4.2", "-1", "42 ", "0x2a"] {
+        let seen = quote_response("some-quote", amount, "2100-01-01T00:00:00Z");
+        for explicit_cap in [None, Some(1_000_000)] {
+            let (client, mock) = client_with(
+                "http://test/api/v1",
+                Some(&bearer_key()),
+                MockTransport::new(vec![]),
+            );
+            let mut input = SubmitSealedInput::new(&prepared).with_quote(&seen);
+            if let Some(cap) = explicit_cap {
+                input = input.with_max_usd_micros(cap);
+            }
+            let err = client.poe().submit_sealed(&input).unwrap_err();
+            assert!(
+                matches!(
+                    err.source,
+                    PublishHelperError::Validation(
+                        cardanowall::client::PublishError::InvalidQuoteAmount
+                    )
+                ),
+                "amount {amount:?}: {:?}",
+                err.source
+            );
+            assert_eq!(mock.call_count(), 0);
+        }
+    }
+}
+
+// -- an unfinished upload session ---------------------------------------------
+
+const SEALED_SESSION: &str = "01956b41-7c00-7000-8000-0000000000bb";
+
+/// The session of a sealed item, as the caller got it from a failed submit.
+fn session_of(prepared: &PreparedSeal, index: usize) -> cardanowall::client::SealedUploadSession {
+    cardanowall::client::SealedUploadSession {
+        item_id: prepared.items()[index].item_id().to_string(),
+        session_id: SEALED_SESSION.to_string(),
+    }
+}
+
+/// The status of an open session over `bytes` in 16-byte chunks, opened for
+/// content with digest `sha256`.
+fn sealed_session_status(
+    state: &str,
+    sha256: &str,
+    bytes: usize,
+    received: &[u32],
+    uri: Option<&str>,
+) -> StubResponse {
+    let chunk_count = bytes.div_ceil(16) as u32;
+    let missing: Vec<u32> = (0..chunk_count).filter(|i| !received.contains(i)).collect();
+    StubResponse::json(
+        200,
+        serde_json::json!({
+            "session_id": SEALED_SESSION,
+            "state": state,
+            "sha256": sha256,
+            "total_bytes": bytes,
+            "chunk_bytes": 16,
+            "chunk_count": chunk_count,
+            "received": received,
+            "missing": missing,
+            "uri": uri,
+        }),
+    )
+}
+
+fn sealed_session_completed(uri: &str, sha256: &str, bytes: usize) -> StubResponse {
+    StubResponse::json(
+        200,
+        serde_json::json!({ "ok": true, "uri": uri, "sha256": sha256, "bytes": bytes }),
+    )
+}
+
+fn sealed_session_path(suffix: &str) -> String {
+    format!("/poe/uploads/sessions/{SEALED_SESSION}{suffix}")
+}
+
+#[test]
+fn an_unfinished_session_is_continued_from_the_chunks_the_gateway_holds() {
+    let prepared = deterministic_prepared(&[b"a ciphertext long enough for several chunks"], 1);
+    let item = &prepared.items()[0];
+    let bytes = item.ciphertext().len();
+    assert!(bytes > 32, "the item spans at least three 16-byte chunks");
+    let uri = format!("ar://{}", "S".repeat(43));
+    let all_but_the_last: Vec<u32> = (0..bytes.div_ceil(16) as u32 - 1).collect();
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            sealed_session_status("open", item.item_id(), bytes, &all_but_the_last, None),
+            StubResponse::json(
+                200,
+                serde_json::json!({ "index": all_but_the_last.len(), "received": [], "remaining": 0 }),
+            ),
+            sealed_session_completed(&uri, item.item_id(), bytes),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    let submission = client
+        .poe()
+        .submit_sealed(
+            &SubmitSealedInput::new(&prepared).with_upload_session(session_of(&prepared, 0)),
+        )
+        .unwrap();
+
+    let last = all_but_the_last.len();
+    assert_eq!(
+        mock.calls("http://test/api/v1"),
+        [
+            "POST /poe/quote".to_string(),
+            format!("GET {}", sealed_session_path("")),
+            format!("PUT {}", sealed_session_path(&format!("/chunks/{last}"))),
+            format!("POST {}", sealed_session_path("/complete")),
+            "POST /poe/publish".to_string(),
+        ],
+        "only the chunk the gateway lacks is sent"
+    );
+    assert_eq!(mock.nth(2).body.as_bytes(), &item.ciphertext()[last * 16..]);
+    assert_eq!(submission.uris, vec![uri]);
+}
+
+#[test]
+fn a_session_the_gateway_no_longer_has_means_the_item_is_uploaded_afresh() {
+    let prepared = deterministic_prepared(&[b"uploaded again from the start"], 1);
+    let uri = format!("ar://{}", "S".repeat(43));
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::json(
+                404,
+                problem_body(serde_json::json!({ "status": 404, "code": "not-found" })),
+            ),
+            StubResponse::stored_upload(&uri),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    let submission = client
+        .poe()
+        .submit_sealed(
+            &SubmitSealedInput::new(&prepared).with_upload_session(session_of(&prepared, 0)),
+        )
+        .unwrap();
+
+    assert_eq!(
+        mock.calls("http://test/api/v1"),
+        [
+            "POST /poe/quote".to_string(),
+            format!("GET {}", sealed_session_path("")),
+            "POST /poe/uploads".to_string(),
+            "POST /poe/publish".to_string(),
+        ]
+    );
+    assert_eq!(
+        uploaded_file_bytes(&mock.nth(2)),
+        prepared.items()[0].ciphertext()
+    );
+    assert_eq!(submission.uris, vec![uri]);
+}
+
+#[test]
+fn a_session_for_an_item_of_another_seal_is_refused_before_any_request() {
+    let prepared = deterministic_prepared(&[b"this seal"], 1);
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![]),
+    );
+    let foreign = cardanowall::client::SealedUploadSession {
+        item_id: "ab".repeat(32),
+        session_id: SEALED_SESSION.to_string(),
+    };
+    let err = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_upload_session(foreign))
+        .unwrap_err();
+    assert!(matches!(
+        err.source,
+        PublishHelperError::InvalidUploadReceipt { .. }
+    ));
+    assert_eq!(mock.call_count(), 0);
+}
+
+#[test]
+fn a_refusal_about_the_account_keeps_the_session_and_the_retry_uploads_nothing() {
+    // Storage is charged when the session completes. The balance does not
+    // cover it: the session stays on the gateway with every chunk, the error
+    // names it, and after a top-up the retry only completes it.
+    let prepared = deterministic_prepared(&[b"stored once, paid for after a top-up"], 1);
+    let item = &prepared.items()[0];
+    let bytes = item.ciphertext().len();
+    let every_chunk: Vec<u32> = (0..bytes.div_ceil(16) as u32).collect();
+    for status in [401u16, 402, 403] {
+        let (client, mock) = client_with(
+            "http://test/api/v1",
+            Some(&bearer_key()),
+            MockTransport::new(vec![
+                StubResponse::json(200, fresh_quote_body("42")),
+                sealed_session_status("open", item.item_id(), bytes, &every_chunk, None),
+                StubResponse::json(
+                    status,
+                    problem_body(serde_json::json!({ "status": status, "code": "refused" })),
+                ),
+            ]),
+        );
+        let err = client
+            .poe()
+            .submit_sealed(
+                &SubmitSealedInput::new(&prepared).with_upload_session(session_of(&prepared, 0)),
+            )
+            .unwrap_err();
+
+        match &err.source {
+            PublishHelperError::Http(ClientError::Http(http)) => {
+                assert_eq!(http.http_status(), status);
+            }
+            other => panic!("expected the typed HTTP error, got {other:?}"),
+        }
+        assert_eq!(err.upload_session, Some(session_of(&prepared, 0)));
+        assert!(err.uploads.is_empty());
+        assert_eq!(mock.call_count(), 3, "no retry and no DELETE");
+
+        let uri = format!("ar://{}", "S".repeat(43));
+        let (client, mock) = client_with(
+            "http://test/api/v1",
+            Some(&bearer_key()),
+            MockTransport::new(vec![
+                StubResponse::json(200, fresh_quote_body("42")),
+                sealed_session_status("open", item.item_id(), bytes, &every_chunk, None),
+                sealed_session_completed(&uri, item.item_id(), bytes),
+                StubResponse::json(202, publish_success_body()),
+            ]),
+        );
+        let mut input = SubmitSealedInput::new(&prepared);
+        input.upload_session = err.upload_session.clone();
+        client.poe().submit_sealed(&input).unwrap();
+        assert_eq!(
+            mock.calls("http://test/api/v1"),
+            [
+                "POST /poe/quote".to_string(),
+                format!("GET {}", sealed_session_path("")),
+                format!("POST {}", sealed_session_path("/complete")),
+                "POST /poe/publish".to_string(),
+            ],
+            "no chunk and no file is sent again"
+        );
+    }
+}
+
+// -- the gateway names the bytes it stored --------------------------------------
+
+#[test]
+fn a_session_of_other_content_of_the_same_size_is_left_alone() {
+    // The session id reached the submit by mistake: it belongs to another
+    // upload of exactly this size. Completing it would store and charge the
+    // other file, and the URI of a finished one points at bytes no recipient
+    // of this record can open. Only its digest tells it apart, so nothing is
+    // sent to it, whether it is still open or already finished.
+    let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
+    let item = &prepared.items()[0];
+    let other_digest = "cd".repeat(32);
+    let bytes = item.ciphertext().len();
+    let finished_uri = format!("ar://{}", "F".repeat(43));
+    for status in [
+        sealed_session_status("open", &other_digest, bytes, &[0], None),
+        sealed_session_status("completed", &other_digest, bytes, &[], Some(&finished_uri)),
+    ] {
+        let seen = std::cell::RefCell::new(Vec::<UploadReceipt>::new());
+        let record = |receipt: &UploadReceipt| {
+            seen.borrow_mut().push(receipt.clone());
+            Ok(())
+        };
+        let (client, mock) = client_with(
+            "http://test/api/v1",
+            Some(&bearer_key()),
+            MockTransport::new(vec![
+                StubResponse::json(200, fresh_quote_body("42")),
+                status,
+            ]),
+        );
+        let err = client
+            .poe()
+            .submit_sealed(
+                &SubmitSealedInput::new(&prepared)
+                    .with_upload_session(session_of(&prepared, 0))
+                    .with_on_uploaded(&record),
+            )
+            .unwrap_err();
+
+        match &err.source {
+            PublishHelperError::Upload(upload) => assert!(matches!(
+                upload.kind,
+                ResumableUploadErrorKind::SourceMismatch(_)
+            )),
+            other => panic!("expected the refused resume, got {other:?}"),
+        }
+        assert!(err.uploads.is_empty(), "no receipt for the item");
+        assert!(
+            err.upload_session.is_none(),
+            "the session is not offered again"
+        );
+        assert!(seen.borrow().is_empty(), "the callback is not told of it");
+        assert_eq!(
+            mock.calls("http://test/api/v1"),
+            [
+                "POST /poe/quote".to_string(),
+                format!("GET {}", sealed_session_path("")),
+            ],
+            "nothing is uploaded, completed or published"
+        );
+    }
+}
+
+#[test]
+fn a_fresh_upload_answered_with_another_digest_is_refused() {
+    // The first item is stored as sent. The answer to the second names bytes
+    // that are not the second item's ciphertext.
+    let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
+    let uri_a = format!("ar://{}", "D".repeat(43));
+    let seen = std::cell::RefCell::new(Vec::<UploadReceipt>::new());
+    let record = |receipt: &UploadReceipt| {
+        seen.borrow_mut().push(receipt.clone());
+        Ok(())
+    };
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri_a),
+            StubResponse::json(
+                200,
+                serde_json::json!({
+                    "uploads": [{
+                        "idx": 0, "ok": true,
+                        "uri": format!("ar://{}", "F".repeat(43)),
+                        "sha256": "cd".repeat(32),
+                        "bytes": prepared.items()[1].ciphertext().len(),
+                    }],
+                }),
+            ),
+        ]),
+    );
+    let err = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_on_uploaded(&record))
+        .unwrap_err();
+
+    assert!(matches!(
+        &err.source,
+        PublishHelperError::Upload(upload)
+            if matches!(upload.kind, ResumableUploadErrorKind::InvalidReceipt(_))
+    ));
+    // The first item's receipt is kept; the refused answer leaves none.
+    assert_eq!(err.uploads.len(), 1);
+    assert_eq!(err.uploads[0].item_id, prepared.items()[0].item_id());
+    assert_eq!(seen.borrow().as_slice(), err.uploads.as_slice());
+    assert!(err.upload_session.is_none());
+    assert_eq!(mock.call_count(), 3, "no publish");
+}
+
+// -- on_uploaded ---------------------------------------------------------------
+
+#[test]
+fn on_uploaded_sees_each_receipt_before_the_next_request() {
+    let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
+    let uri_a = format!("ar://{}", "D".repeat(43));
+    let uri_b = format!("ar://{}", "E".repeat(43));
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri_a),
+            StubResponse::stored_upload(&uri_b),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    // Each receipt, with the requests that had gone out when it arrived.
+    let seen = std::cell::RefCell::new(Vec::<(UploadReceipt, Vec<String>)>::new());
+    let observed = mock.clone();
+    let record = |receipt: &UploadReceipt| {
+        seen.borrow_mut()
+            .push((receipt.clone(), observed.calls("http://test/api/v1")));
+        Ok(())
+    };
+    let submission = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_on_uploaded(&record))
+        .unwrap();
+
+    let seen = seen.into_inner();
+    let receipts: Vec<UploadReceipt> = seen.iter().map(|(receipt, _)| receipt.clone()).collect();
+    assert_eq!(receipts, submission.uploads, "both receipts, in item order");
+    // The first arrives before the second upload starts, the second before
+    // the publish.
+    assert_eq!(seen[0].1, ["POST /poe/quote", "POST /poe/uploads"]);
+    assert_eq!(
+        seen[1].1,
+        ["POST /poe/quote", "POST /poe/uploads", "POST /poe/uploads"]
+    );
+}
+
+#[test]
+fn on_uploaded_is_not_called_for_receipts_the_caller_passed_in() {
+    let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
+    let already = UploadReceipt {
+        item_id: prepared.items()[0].item_id().to_string(),
+        uri: format!("ar://{}", "D".repeat(43)),
+        ciphertext_sha256: cardanowall::hash::sha256(prepared.items()[0].ciphertext()),
+        bytes: prepared.items()[0].ciphertext().len() as u64,
+        charged_usd_micros: None,
+    };
+    let (client, _) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&format!("ar://{}", "E".repeat(43))),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    let seen = std::cell::RefCell::new(Vec::<String>::new());
+    let record = |receipt: &UploadReceipt| {
+        seen.borrow_mut().push(receipt.item_id.clone());
+        Ok(())
+    };
+    client
+        .poe()
+        .submit_sealed(
+            &SubmitSealedInput::new(&prepared)
+                .with_uploaded(vec![already])
+                .with_on_uploaded(&record),
+        )
+        .unwrap();
+    assert_eq!(
+        seen.into_inner(),
+        [prepared.items()[1].item_id().to_string()]
+    );
+}
+
+#[test]
+fn a_failing_on_uploaded_stops_the_submit_and_the_retry_uploads_only_the_rest() {
+    let prepared = deterministic_prepared(&[b"first plaintext", b"second plaintext"], 1);
+    let uri_a = format!("ar://{}", "D".repeat(43));
+    let uri_b = format!("ar://{}", "E".repeat(43));
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri_a),
+        ]),
+    );
+    // The caller's store is down: it cannot record the receipt.
+    let refuse = |_receipt: &UploadReceipt| Err("the receipt store is unavailable".into());
+    let err = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_on_uploaded(&refuse))
+        .unwrap_err();
+
+    match &err.source {
+        PublishHelperError::UploadedCallback(cause) => {
+            assert_eq!(cause.to_string(), "the receipt store is unavailable");
+        }
+        other => panic!("expected the callback's error as the cause, got {other:?}"),
+    }
+    // One upload, no second one, no publish; the receipt is in the error.
+    assert_eq!(
+        mock.calls("http://test/api/v1"),
+        ["POST /poe/quote", "POST /poe/uploads"]
+    );
+    assert_eq!(err.uploads.len(), 1);
+    assert_eq!(err.uploads[0].uri, uri_a);
+    assert!(err.upload_session.is_none());
+
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&uri_b),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    let submission = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(err.uploads.clone()))
+        .unwrap();
+    assert_eq!(mock.call_count(), 3);
+    assert_eq!(
+        uploaded_file_bytes(&mock.nth(1)),
+        prepared.items()[1].ciphertext(),
+        "only the second item is uploaded"
+    );
+    assert_eq!(submission.uris, vec![uri_a, uri_b]);
+}
+
+#[test]
+fn on_uploaded_serves_the_passphrase_submit_the_same_way() {
+    let prepared = deterministic_passphrase_prepared(&[b"first plaintext", b"second plaintext"]);
+    let (client, mock) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![
+            StubResponse::json(200, fresh_quote_body("42")),
+            StubResponse::stored_upload(&format!("ar://{}", "D".repeat(43))),
+            StubResponse::stored_upload(&format!("ar://{}", "E".repeat(43))),
+            StubResponse::json(202, publish_success_body()),
+        ]),
+    );
+    let seen = std::cell::RefCell::new(Vec::<(String, usize)>::new());
+    let observed = mock.clone();
+    let record = |receipt: &UploadReceipt| {
+        seen.borrow_mut()
+            .push((receipt.item_id.clone(), observed.call_count()));
+        Ok(())
+    };
+    client
+        .poe()
+        .submit_passphrase_sealed(
+            &SubmitPassphraseSealedInput::new(&prepared).with_on_uploaded(&record),
+        )
+        .unwrap();
+    assert_eq!(
+        seen.into_inner(),
+        [
+            (prepared.items()[0].item_id().to_string(), 2),
+            (prepared.items()[1].item_id().to_string(), 3),
+        ]
+    );
+}
+
+#[test]
+fn the_error_message_names_only_what_the_error_holds() {
+    let prepared = deterministic_prepared(&[b"priced"], 1);
+    let (client, _) = client_with(
+        "http://test/api/v1",
+        Some(&bearer_key()),
+        MockTransport::new(vec![unavailable()]),
+    );
+    // The quote fails: no upload was made, so there is no receipt, no session
+    // and no record to speak of.
+    let err = client
+        .poe()
+        .submit_sealed(&SubmitSealedInput::new(&prepared))
+        .unwrap_err();
+    assert!(err.uploads.is_empty() && err.upload_session.is_none() && err.record_bytes.is_none());
+    let message = err.to_string();
+    for absent in ["receipt", "session", "record bytes"] {
+        assert!(
+            !message.contains(absent),
+            "{message:?} speaks of a {absent}"
+        );
+    }
+    // Neither the message nor the debug form shows the gateway key.
+    assert!(!message.contains(&bearer_key()));
+    assert!(!format!("{err:?}").contains(&bearer_key()));
+}
+
+// ---------------------------------------------------------------------------
+// The merkle flow (internal quote, leaf_alg)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -910,20 +1653,23 @@ fn publish_merkle_threads_leaf_alg_into_the_uploaded_leaves_list() {
     let ar_uri = format!("ar://{}", "X".repeat(43));
 
     let run = |leaf_alg: Option<&str>| -> (Vec<u8>, Captured) {
-        let transport = Box::new(MockTransport::new(vec![
+        let transport = MockTransport::new(vec![
             StubResponse::json(200, fresh_quote_body("42")),
-            StubResponse::json(200, upload_success_body(&ar_uri)),
+            StubResponse::stored_upload(&ar_uri),
             StubResponse::json(202, publish_success_body()),
-        ]));
-        let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        ]);
+        let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
         let mut input = PublishMerkleInput::new(
-            leaves.iter().map(|l| MerkleLeaf::Bytes(l.to_vec())).collect(),
+            leaves
+                .iter()
+                .map(|l| MerkleLeaf::Bytes(l.to_vec()))
+                .collect(),
         );
         if let Some(alg) = leaf_alg {
             input = input.with_leaf_alg(alg);
         }
         client.poe().publish_merkle(&input).unwrap();
-        let upload_req = mock(ptr).nth(1);
+        let upload_req = mock.nth(1);
         (uploaded_file_bytes(&upload_req), upload_req)
     };
 
@@ -940,17 +1686,10 @@ fn publish_merkle_threads_leaf_alg_into_the_uploaded_leaves_list() {
         leaf_alg_value.and_then(|v| v.as_text().map(str::to_string)),
         Some("sha2-256".to_string())
     );
-    // The upload rode the deterministic content-derived idempotency key.
-    let expected_key = format!(
-        "merkle1-{}",
-        &hex::encode(cardanowall::hash::sha256(&with_alg_bytes))[..32]
-    );
-    assert_eq!(
-        header(&upload_req, "idempotency-key").as_deref(),
-        Some(expected_key.as_str())
-    );
+    // The helper derives no idempotency key for the upload.
+    assert_eq!(header(&upload_req, "idempotency-key"), None);
 
-    // Without leaf_alg: the field is absent, exactly as before the rework.
+    // Without leaf_alg: the field is absent.
     let (without_alg_bytes, _) = run(None);
     let decoded: ciborium::Value = ciborium::from_reader(without_alg_bytes.as_slice()).unwrap();
     let has_leaf_alg = decoded
@@ -963,58 +1702,66 @@ fn publish_merkle_threads_leaf_alg_into_the_uploaded_leaves_list() {
 fn publish_merkle_enforces_the_price_cap_and_requotes_when_stale() {
     let leaves: Vec<[u8; 32]> = (0..2u8).map(|i| cardanowall::hash::sha256(&[i])).collect();
     let merkle_input = || {
-        PublishMerkleInput::new(leaves.iter().map(|l| MerkleLeaf::Bytes(l.to_vec())).collect())
+        PublishMerkleInput::new(
+            leaves
+                .iter()
+                .map(|l| MerkleLeaf::Bytes(l.to_vec()))
+                .collect(),
+        )
     };
 
     // The cap refuses before any upload.
-    let transport = Box::new(MockTransport::single(StubResponse::json(
-        200,
-        fresh_quote_body("1500000"),
-    )));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("1500000")));
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
         .publish_merkle(&merkle_input().with_max_usd_micros(1_000_000))
         .unwrap_err();
     assert!(matches!(err, PublishHelperError::MaxUsdExceeded { .. }));
-    assert_eq!(mock(ptr).call_count(), 1);
+    assert_eq!(mock.call_count(), 1);
 
     // An expired lock is refreshed after the upload; the publish consumes the
     // second quote.
     let ar_uri = format!("ar://{}", "Y".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, quote_body_with("lock-1", "42", "2000-01-01T00:00:00Z")),
-        StubResponse::json(200, upload_success_body(&ar_uri)),
+        StubResponse::stored_upload(&ar_uri),
         StubResponse::json(200, quote_body_with("lock-2", "42", "2100-01-01T00:00:00Z")),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     client.poe().publish_merkle(&merkle_input()).unwrap();
-    assert_eq!(mock(ptr).call_count(), 4);
-    let sent: serde_json::Value = serde_json::from_str(mock(ptr).nth(3).body.as_json()).unwrap();
+    assert_eq!(mock.call_count(), 4);
+    let sent: serde_json::Value = serde_json::from_str(mock.nth(3).body.as_json()).unwrap();
     assert_eq!(sent["quote_id"].as_str(), Some("lock-2"));
 }
 
 /// The merkle re-cap fires against the REFRESHED price: the first lock is stale
 /// so the leaves-list still uploads, but the post-upload requote comes back
-/// above the cap and the publish is refused. The sealed path pins this; the
-/// merkle path's re-cap was previously only exercised under a price that stayed
-/// within the cap.
+/// above the cap and the publish is refused.
 #[test]
 fn publish_merkle_re_caps_after_a_stale_quote_refresh() {
     let leaves: Vec<[u8; 32]> = (0..2u8).map(|i| cardanowall::hash::sha256(&[i])).collect();
     let ar_uri = format!("ar://{}", "Z".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, quote_body_with("lock-1", "42", "2000-01-01T00:00:00Z")),
-        StubResponse::json(200, upload_success_body(&ar_uri)),
-        StubResponse::json(200, quote_body_with("lock-2", "1500000", "2100-01-01T00:00:00Z")),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        StubResponse::stored_upload(&ar_uri),
+        StubResponse::json(
+            200,
+            quote_body_with("lock-2", "1500000", "2100-01-01T00:00:00Z"),
+        ),
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let err = client
         .poe()
         .publish_merkle(
-            &PublishMerkleInput::new(leaves.iter().map(|l| MerkleLeaf::Bytes(l.to_vec())).collect())
-                .with_max_usd_micros(1_000_000),
+            &PublishMerkleInput::new(
+                leaves
+                    .iter()
+                    .map(|l| MerkleLeaf::Bytes(l.to_vec()))
+                    .collect(),
+            )
+            .with_max_usd_micros(1_000_000),
         )
         .unwrap_err();
     assert!(matches!(
@@ -1025,7 +1772,7 @@ fn publish_merkle_re_caps_after_a_stale_quote_refresh() {
         } if quoted_usd_micros == "1500000"
     ));
     // The refusal is post-upload (quote, upload, requote) but pre-publish.
-    assert_eq!(mock(ptr).call_count(), 3);
+    assert_eq!(mock.call_count(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,18 +1786,15 @@ fn publish_merkle_re_caps_after_a_stale_quote_refresh() {
 /// SDK flags rely on.
 #[test]
 fn seal_prepare_cohash_binds_every_digest_into_the_slots_mac() {
-    use cardanowall::sealed_poe::{ecies_sealed_poe_unwrap, UnwrapKeys, UnwrapResult};
+    use cardanowall::sealed_poe::{ecies_sealed_poe_unwrap, RecipientSecretKeys, UnwrapResult};
     use std::collections::BTreeMap;
 
     let plaintext: &[u8] = b"co-hash binding";
     let recipient_secret = derive_x25519_keypair(&[1; 32]).unwrap().secret_key;
-    let input = SealPrepareInput::new(
-        vec![SealPrepareItem::new(plaintext)],
-        x25519_recipients(1),
-    )
-    .with_kem(SealedKemChoice::X25519)
-    .with_hash_alg(SupportedHashAlg::Sha2_256)
-    .with_hash_alg(SupportedHashAlg::Blake2b256);
+    let input = SealPrepareInput::new(vec![SealPrepareItem::new(plaintext)], x25519_recipients(1))
+        .with_kem(SealedKemChoice::X25519)
+        .with_hash_alg(SupportedHashAlg::Sha2_256)
+        .with_hash_alg(SupportedHashAlg::Blake2b256);
     let prepared = cardanowall::client::seal_prepare(&input).unwrap();
 
     let item = &prepared.items()[0];
@@ -1070,7 +1814,7 @@ fn seal_prepare_cohash_binds_every_digest_into_the_slots_mac() {
         item.envelope(),
         item.ciphertext(),
         item.hashes(),
-        UnwrapKeys::Single(&recipient_secret),
+        RecipientSecretKeys::Single(&recipient_secret),
         None,
     )
     .unwrap();
@@ -1087,7 +1831,7 @@ fn seal_prepare_cohash_binds_every_digest_into_the_slots_mac() {
         item.envelope(),
         item.ciphertext(),
         &one_hash,
-        UnwrapKeys::Single(&recipient_secret),
+        RecipientSecretKeys::Single(&recipient_secret),
         None,
     )
     .unwrap();
@@ -1128,21 +1872,143 @@ fn passphrase_seal_prepare_is_deterministic_and_secure_draws_fresh_salts() {
             hex::encode(cardanowall::hash::sha256(item.ciphertext()))
         );
     }
-    // The per-item upload idempotency key is derived from the fingerprint.
-    for (index, _) in a.items().iter().enumerate() {
-        assert_eq!(
-            a.upload_idempotency_key(index),
-            format!("pwseal1-{}-{index}", &a.prepared_sha256()[..32])
-        );
-    }
-
     // The secure entry point draws a fresh salt/nonce per envelope, so two
     // prepares of the same input differ (a repeat would key both records to the
     // same salt).
-    let input = PassphraseSealPrepareInput::new(vec![SealPrepareItem::new(b"pw item zero")], PASSPHRASE);
+    let input =
+        PassphraseSealPrepareInput::new(vec![SealPrepareItem::new(b"pw item zero")], PASSPHRASE);
     let secure_a = passphrase_seal_prepare(&input).unwrap();
     let secure_b = passphrase_seal_prepare(&input).unwrap();
     assert_ne!(secure_a.prepared_sha256(), secure_b.prepared_sha256());
+}
+
+/// Give a prepared seal document the fingerprint of its own content, so that
+/// a changed member is refused for what it is and not for a fingerprint that
+/// no longer fits.
+fn refingerprint(document: &mut serde_json::Value) {
+    let object = document.as_object_mut().unwrap();
+    object.remove("prepared_sha256");
+    let canonical = serde_json::Value::Object(object.clone()).to_string();
+    object.insert(
+        "prepared_sha256".to_string(),
+        hex::encode(cardanowall::hash::sha256(canonical.as_bytes())).into(),
+    );
+}
+
+#[test]
+fn prepared_passphrase_seal_json_round_trips_and_accepts_only_its_exact_form() {
+    use cardanowall::client::PreparedSealJsonError;
+
+    let prepared = deterministic_passphrase_prepared(&[b"kept across a restart"]);
+    let json = prepared.to_json();
+    let restored = PreparedPassphraseSeal::from_json(&json).unwrap();
+    assert_eq!(restored, prepared);
+    assert_eq!(restored.to_json(), json);
+    // The document is public material: it never holds the passphrase.
+    assert!(!json.contains(PASSPHRASE));
+
+    let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+    // The mutations below start from the canonical bytes.
+    assert_eq!(document.to_string(), json);
+
+    // Any other spelling of the same content is refused.
+    assert!(matches!(
+        PreparedPassphraseSeal::from_json(&format!("{json}\n")).unwrap_err(),
+        PreparedSealJsonError::NonCanonical
+    ));
+    // Content that changed after the fingerprint was taken is refused.
+    let mut corrupted = document.clone();
+    corrupted["items"][0]["envelope"]["nonce"] = "A".repeat(32).into();
+    assert!(matches!(
+        PreparedPassphraseSeal::from_json(&corrupted.to_string()).unwrap_err(),
+        PreparedSealJsonError::FingerprintMismatch { .. }
+    ));
+    // A recipient seal is another document, not a variant of this one, and
+    // neither is a later version of this one.
+    let recipient_seal = deterministic_prepared(&[b"for a recipient"], 1).to_json();
+    assert!(PreparedPassphraseSeal::from_json(&recipient_seal).is_err());
+    let mut later_version = document.clone();
+    later_version["version"] = "prepared_passphrase_seal_json_v2".into();
+    assert!(matches!(
+        PreparedPassphraseSeal::from_json(&later_version.to_string()).unwrap_err(),
+        PreparedSealJsonError::UnsupportedVersion(_)
+    ));
+
+    // Members that are wrong in themselves are refused even when the
+    // fingerprint fits them.
+    type Mutation = fn(&mut serde_json::Value);
+    let mutations: [(&str, Mutation); 7] = [
+        ("an unknown top-level member", |d| d["extra"] = true.into()),
+        ("an unknown envelope member", |d| {
+            d["items"][0]["envelope"]["slots"] = serde_json::json!([]);
+        }),
+        ("a salt that is not 16 bytes", |d| {
+            d["items"][0]["envelope"]["passphrase"]["salt"] = "A".repeat(20).into();
+        }),
+        ("a key-derivation algorithm that is not registered", |d| {
+            d["items"][0]["envelope"]["passphrase"]["alg"] = "scrypt".into();
+        }),
+        ("a memory cost below the floor", |d| {
+            d["items"][0]["envelope"]["passphrase"]["params"]["m"] = 8.into();
+        }),
+        ("an item id that is not the hash of the ciphertext", |d| {
+            d["items"][0]["item_id"] = "ab".repeat(32).into();
+        }),
+        ("no items", |d| d["items"] = serde_json::json!([])),
+    ];
+    for (what, mutate) in mutations {
+        let mut changed = document.clone();
+        mutate(&mut changed);
+        refingerprint(&mut changed);
+        assert!(
+            PreparedPassphraseSeal::from_json(&changed.to_string()).is_err(),
+            "{what} must be refused"
+        );
+    }
+    // The helper itself leaves a valid document valid.
+    let mut untouched = document.clone();
+    refingerprint(&mut untouched);
+    assert_eq!(untouched.to_string(), json);
+}
+
+/// A stored passphrase seal is held to the Argon2id ceiling that sealing
+/// enforces. Above it the record would be refused only after the ciphertexts
+/// were uploaded and paid for, so the seal is refused when it is read.
+#[test]
+fn prepared_passphrase_seal_json_is_refused_above_the_argon2id_ceiling() {
+    use cardanowall::client::PreparedSealJsonError;
+    use cardanowall::sealed_poe::PASSPHRASE_ARGON2_CEILING;
+
+    let json = deterministic_passphrase_prepared(&[b"restored under a ceiling"]).to_json();
+    let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let ceiling = PASSPHRASE_ARGON2_CEILING;
+    // The fingerprint fits every document, so a refusal is about the
+    // parameters and nothing else.
+    let with_params = |m: u64, t: u64, p: u64| {
+        let mut changed = document.clone();
+        changed["items"][0]["envelope"]["passphrase"]["params"] =
+            serde_json::json!({ "m": m, "t": t, "p": p });
+        refingerprint(&mut changed);
+        changed.to_string()
+    };
+
+    for (what, m, t, p) in [
+        ("memory", ceiling.m + 1, ceiling.t, ceiling.p),
+        ("iterations", ceiling.m, ceiling.t + 1, ceiling.p),
+        ("parallelism", ceiling.m, ceiling.t, ceiling.p + 1),
+    ] {
+        assert!(
+            matches!(
+                PreparedPassphraseSeal::from_json(&with_params(m, t, p)).unwrap_err(),
+                PreparedSealJsonError::Invalid(_)
+            ),
+            "{what} one above the ceiling must be refused"
+        );
+    }
+
+    let at_ceiling = with_params(ceiling.m, ceiling.t, ceiling.p);
+    let restored = PreparedPassphraseSeal::from_json(&at_ceiling).unwrap();
+    assert_eq!(restored.to_json(), at_ceiling);
 }
 
 /// The record a passphrase prepare assembles carries a passphrase-path `enc`
@@ -1153,17 +2019,15 @@ fn passphrase_seal_prepare_is_deterministic_and_secure_draws_fresh_salts() {
 fn passphrase_sealed_record_is_a_passphrase_envelope_that_opens() {
     use cardanowall::poe_standard::EncryptionEnvelope;
     use cardanowall::sealed_poe::{
-        passphrase_sealed_poe_open, PassphraseOpenArgs, PassphraseOpenResult,
+        passphrase_sealed_poe_open, PassphraseOpenArgs, PassphraseOpenLimits, PassphraseOpenResult,
+        SealedOpenFailureReason,
     };
     use std::collections::BTreeMap;
 
     let plaintext: &[u8] = b"the sealed body";
-    let input = PassphraseSealPrepareInput::new(
-        vec![SealPrepareItem::new(plaintext)],
-        PASSPHRASE,
-    )
-    .with_hash_alg(SupportedHashAlg::Sha2_256)
-    .with_hash_alg(SupportedHashAlg::Blake2b256);
+    let input = PassphraseSealPrepareInput::new(vec![SealPrepareItem::new(plaintext)], PASSPHRASE)
+        .with_hash_alg(SupportedHashAlg::Sha2_256)
+        .with_hash_alg(SupportedHashAlg::Blake2b256);
     let prepared = passphrase_seal_prepare(&input).unwrap();
     let uri = format!("ar://{}", "P".repeat(43));
     let record = passphrase_sealed_record(&prepared, std::slice::from_ref(&uri), None).unwrap();
@@ -1184,24 +2048,26 @@ fn passphrase_sealed_record_is_a_passphrase_envelope_that_opens() {
     assert_eq!(block.alg, "argon2id");
     assert_eq!(block.salt.len(), 16);
     // The default producer params: the registry floors plus RFC 9106 p=4.
-    let param = |name: &str| block.params.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+    let param = |name: &str| {
+        block
+            .params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| *v)
+    };
     assert_eq!(param("m"), Some(65536));
     assert_eq!(param("t"), Some(3));
     assert_eq!(param("p"), Some(4));
 
     // The record opens with the passphrase and the full two-entry hash map.
     let hashes: BTreeMap<String, Vec<u8>> = item.hashes.iter().cloned().collect();
+    let envelope = enc.passphrase_envelope().expect("a passphrase envelope");
     let opened = passphrase_sealed_poe_open(PassphraseOpenArgs {
+        envelope: &envelope,
         blob: prepared.items()[0].ciphertext(),
         passphrase: PASSPHRASE,
-        aead: &enc.aead,
-        alg: &block.alg,
-        salt: &block.salt,
-        m: param("m").unwrap(),
-        t: param("t").unwrap(),
-        p: param("p").unwrap(),
-        nonce: &enc.nonce,
         hashes: &hashes,
+        limits: PassphraseOpenLimits::default(),
     })
     .unwrap();
     assert_eq!(
@@ -1213,41 +2079,51 @@ fn passphrase_sealed_record_is_a_passphrase_envelope_that_opens() {
 
     // A wrong passphrase is the generic rejection.
     let wrong = passphrase_sealed_poe_open(PassphraseOpenArgs {
+        envelope: &envelope,
         blob: prepared.items()[0].ciphertext(),
         passphrase: "wrong passphrase entirely",
-        aead: &enc.aead,
-        alg: &block.alg,
-        salt: &block.salt,
-        m: param("m").unwrap(),
-        t: param("t").unwrap(),
-        p: param("p").unwrap(),
-        nonce: &enc.nonce,
         hashes: &hashes,
+        limits: PassphraseOpenLimits::default(),
     })
     .unwrap();
-    assert_eq!(wrong, PassphraseOpenResult::Rejected);
+    assert_eq!(
+        wrong,
+        PassphraseOpenResult::NotOpened {
+            reason: SealedOpenFailureReason::TamperedCiphertext
+        }
+    );
 }
 
 /// The passphrase quote is measured exactly: `record_bytes` equals the real
 /// encoded record (with real fixed-width URIs), `recipient_count` is zero, and
-/// `file_bytes_total` is the exact ciphertext total. A signer raises the record
+/// `file_sizes` has the exact size of every ciphertext. A signer raises the record
 /// size by exactly the path-1 COSE_Sign1 the signed record carries.
 #[test]
 fn quote_prepared_passphrase_seal_prices_the_exact_shape() {
     let prepared = deterministic_passphrase_prepared(&[b"priced pw one", b"priced pw two"]);
 
     // Unsigned: record_bytes is the EXACT encoded record with real URIs.
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, fresh_quote_body("77"))));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("77")));
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     client
         .poe()
         .quote_prepared_passphrase_seal(&QuotePreparedPassphraseSealInput::new(&prepared))
         .unwrap();
-    let sent: serde_json::Value = serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
-    let ciphertext_total: u64 = prepared.items().iter().map(|i| i.ciphertext().len() as u64).sum();
-    assert_eq!(sent["file_bytes_total"].as_u64().unwrap(), ciphertext_total);
+    let sent: serde_json::Value = serde_json::from_str(mock.first().body.as_json()).unwrap();
+    let sizes: Vec<u64> = prepared
+        .items()
+        .iter()
+        .map(|i| i.ciphertext().len() as u64)
+        .collect();
+    assert_eq!(
+        sent["file_bytes_total"].as_u64().unwrap(),
+        sizes.iter().sum::<u64>()
+    );
+    assert_eq!(sent["file_sizes"], serde_json::Value::from(sizes));
     assert_eq!(sent["recipient_count"].as_u64().unwrap(), 0);
-    let uris: Vec<String> = (0..2).map(|i| format!("ar://{}", format!("{i}").repeat(43))).collect();
+    let uris: Vec<String> = (0..2)
+        .map(|i| format!("ar://{}", format!("{i}").repeat(43)))
+        .collect();
     let unsigned_actual = encode_passphrase_sealed_record(&prepared, &uris, None, None)
         .unwrap()
         .len() as u64;
@@ -1255,15 +2131,15 @@ fn quote_prepared_passphrase_seal_prices_the_exact_shape() {
 
     // Signed: the quote's record_bytes equals the real signed record's length.
     let signer = InMemorySigner::from_seed([0x42; 32]);
-    let transport = Box::new(MockTransport::single(StubResponse::json(200, fresh_quote_body("77"))));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("77")));
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     client
         .poe()
         .quote_prepared_passphrase_seal(
             &QuotePreparedPassphraseSealInput::new(&prepared).with_signer(&signer),
         )
         .unwrap();
-    let sent: serde_json::Value = serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(mock.first().body.as_json()).unwrap();
     let signed_actual = encode_passphrase_sealed_record(&prepared, &uris, None, Some(&signer))
         .unwrap()
         .len() as u64;
@@ -1273,32 +2149,31 @@ fn quote_prepared_passphrase_seal_prices_the_exact_shape() {
 
 #[test]
 fn submit_passphrase_sealed_uploads_each_item_and_publishes_a_passphrase_record() {
-    use cardanowall::poe_standard::{validate_poe_record, EncryptionEnvelope, ValidateResult, ValidatorOptions};
+    use cardanowall::poe_standard::{
+        validate_poe_record, EncryptionEnvelope, ValidateResult, ValidatorOptions,
+    };
 
     let prepared = deterministic_passphrase_prepared(&[b"pw first", b"pw second"]);
     let uri_a = format!("ar://{}", "D".repeat(43));
     let uri_b = format!("ar://{}", "E".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_a)),
-        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::stored_upload(&uri_a),
+        StubResponse::stored_upload(&uri_b),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_passphrase_sealed(&SubmitPassphraseSealedInput::new(&prepared))
         .unwrap();
 
-    assert_eq!(mock(ptr).call_count(), 4);
-    // Each upload carries its item's ciphertext under its deterministic key.
+    assert_eq!(mock.call_count(), 4);
+    // Each upload carries its item's ciphertext, and no idempotency key.
     for index in 0..2 {
-        let upload_req = mock(ptr).nth(1 + index);
+        let upload_req = mock.nth(1 + index);
         assert!(upload_req.url.ends_with("/poe/uploads"));
-        assert_eq!(
-            header(&upload_req, "idempotency-key").as_deref(),
-            Some(prepared.upload_idempotency_key(index).as_str())
-        );
+        assert_eq!(header(&upload_req, "idempotency-key"), None);
         assert_eq!(
             uploaded_file_bytes(&upload_req),
             prepared.items()[index].ciphertext()
@@ -1307,7 +2182,9 @@ fn submit_passphrase_sealed_uploads_each_item_and_publishes_a_passphrase_record(
     // The published record validates and every item is a passphrase envelope.
     let record = match validate_poe_record(&submission.record_bytes, &ValidatorOptions::default()) {
         ValidateResult::Ok { record, .. } => *record,
-        ValidateResult::Fail { issues } => panic!("passphrase record failed validation: {issues:?}"),
+        ValidateResult::Fail { issues } => {
+            panic!("passphrase record failed validation: {issues:?}")
+        }
     };
     for item in record.items.unwrap() {
         let EncryptionEnvelope::Scheme1(enc) = item.enc.unwrap() else {
@@ -1332,13 +2209,14 @@ fn submit_passphrase_sealed_skips_items_covered_by_validated_receipts() {
         uri: uri_a.clone(),
         ciphertext_sha256: cardanowall::hash::sha256(prepared.items()[0].ciphertext()),
         bytes: prepared.items()[0].ciphertext().len() as u64,
+        charged_usd_micros: None,
     };
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::stored_upload(&uri_b),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_passphrase_sealed(
@@ -1347,9 +2225,9 @@ fn submit_passphrase_sealed_skips_items_covered_by_validated_receipts() {
         .unwrap();
 
     // Only the uncovered SECOND item uploaded.
-    assert_eq!(mock(ptr).call_count(), 3);
+    assert_eq!(mock.call_count(), 3);
     assert_eq!(
-        uploaded_file_bytes(&mock(ptr).nth(1)),
+        uploaded_file_bytes(&mock.nth(1)),
         prepared.items()[1].ciphertext()
     );
     assert_eq!(submission.uris, vec![uri_a, uri_b]);
@@ -1389,12 +2267,10 @@ fn submit_sealed_rejects_a_receipt_whose_uri_is_not_an_arweave_txid() {
             uri: bad_uri.clone(),
             ciphertext_sha256: good_digest,
             bytes: prepared.items()[0].ciphertext().len() as u64,
+            charged_usd_micros: None,
         };
-        let transport = Box::new(MockTransport::single(StubResponse::json(
-            200,
-            fresh_quote_body("42"),
-        )));
-        let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("42")));
+        let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
         let err = client
             .poe()
             .submit_sealed(&SubmitSealedInput::new(&prepared).with_uploaded(vec![receipt]))
@@ -1405,7 +2281,7 @@ fn submit_sealed_rejects_a_receipt_whose_uri_is_not_an_arweave_txid() {
             err.source
         );
         // Pre-network: no quote spent, nothing uploaded.
-        assert_eq!(mock(ptr).call_count(), 0, "{bad_uri:?} reached the network");
+        assert_eq!(mock.call_count(), 0, "{bad_uri:?} reached the network");
         assert!(err.uploads.is_empty());
     }
 }
@@ -1420,12 +2296,10 @@ fn submit_passphrase_sealed_rejects_a_receipt_whose_uri_is_not_an_arweave_txid()
             uri: bad_uri.clone(),
             ciphertext_sha256: good_digest,
             bytes: prepared.items()[0].ciphertext().len() as u64,
+            charged_usd_micros: None,
         };
-        let transport = Box::new(MockTransport::single(StubResponse::json(
-            200,
-            fresh_quote_body("42"),
-        )));
-        let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+        let transport = MockTransport::single(StubResponse::json(200, fresh_quote_body("42")));
+        let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
         let err = client
             .poe()
             .submit_passphrase_sealed(
@@ -1437,7 +2311,7 @@ fn submit_passphrase_sealed_rejects_a_receipt_whose_uri_is_not_an_arweave_txid()
             "expected {bad_uri:?} to be rejected, got {:?}",
             err.source
         );
-        assert_eq!(mock(ptr).call_count(), 0, "{bad_uri:?} reached the network");
+        assert_eq!(mock.call_count(), 0, "{bad_uri:?} reached the network");
         assert!(err.uploads.is_empty());
     }
 }
@@ -1479,9 +2353,9 @@ fn assembly_seams_reject_a_uri_outside_the_canonical_fetch_set() {
     assert!(sealed_record(&recipient, &cid, None).is_ok());
 }
 
-/// Regression for the passphrase exact-size quote: it measures the record over
-/// a fixed-width `ar://` placeholder, and Finding 2 constrains every receipt to
-/// exactly that Arweave form, so the price the gateway locks (the quote's
+/// The passphrase exact-size quote measures the record over a fixed-width
+/// `ar://` placeholder, and every receipt is held to exactly that Arweave
+/// form, so the price the gateway locks (the quote's
 /// `record_bytes`) equals the byte length of the record actually published. A
 /// receipt whose URI differed in width would mis-charge — this pins that it
 /// cannot.
@@ -1490,28 +2364,65 @@ fn passphrase_exact_quote_equals_the_published_record_bytes_for_a_real_arweave_r
     let prepared = deterministic_passphrase_prepared(&[b"pw first", b"pw second"]);
     let uri_a = format!("ar://{}", "D".repeat(43));
     let uri_b = format!("ar://{}", "E".repeat(43));
-    let transport = Box::new(MockTransport::new(vec![
+    let transport = MockTransport::new(vec![
         StubResponse::json(200, fresh_quote_body("42")),
-        StubResponse::json(200, upload_success_body(&uri_a)),
-        StubResponse::json(200, upload_success_body(&uri_b)),
+        StubResponse::stored_upload(&uri_a),
+        StubResponse::stored_upload(&uri_b),
         StubResponse::json(202, publish_success_body()),
-    ]));
-    let (client, ptr) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
     let submission = client
         .poe()
         .submit_passphrase_sealed(&SubmitPassphraseSealedInput::new(&prepared))
         .unwrap();
 
     // The quote (first request) carried the placeholder-measured record size.
-    let quote_body: serde_json::Value =
-        serde_json::from_str(mock(ptr).first().body.as_json()).unwrap();
+    let quote_body: serde_json::Value = serde_json::from_str(mock.first().body.as_json()).unwrap();
     let quoted_record_bytes = quote_body["record_bytes"].as_u64().unwrap();
     // The publish (last request) carried the real record over the real URIs.
-    let publish_body: serde_json::Value =
-        serde_json::from_str(mock(ptr).nth(3).body.as_json()).unwrap();
+    let publish_body: serde_json::Value = serde_json::from_str(mock.nth(3).body.as_json()).unwrap();
     let published = hex::decode(publish_body["record"].as_str().unwrap()).unwrap();
 
     // Measured == actual: the exact-size quote is exact, not merely a bound.
     assert_eq!(quoted_record_bytes, published.len() as u64);
     assert_eq!(published, submission.record_bytes);
+}
+
+/// With a signer the record carries a signature, which the quote has to price
+/// before one exists: the size asked for is still the size of the record that
+/// is then published.
+#[test]
+fn a_signed_passphrase_seal_quotes_the_size_of_the_record_it_publishes() {
+    use cardanowall::poe_standard::{validate_poe_record, ValidateResult, ValidatorOptions};
+
+    let prepared = deterministic_passphrase_prepared(&[b"signed pw"]);
+    let uri = format!("ar://{}", "F".repeat(43));
+    let signer = InMemorySigner::from_seed([0x42; 32]);
+    let transport = MockTransport::new(vec![
+        StubResponse::json(200, fresh_quote_body("42")),
+        StubResponse::stored_upload(&uri),
+        StubResponse::json(202, publish_success_body()),
+    ]);
+    let (client, mock) = client_with("http://test/api/v1", Some(&bearer_key()), transport);
+    let submission = client
+        .poe()
+        .submit_passphrase_sealed(&SubmitPassphraseSealedInput::new(&prepared).with_signer(&signer))
+        .unwrap();
+
+    let quote_body: serde_json::Value = serde_json::from_str(mock.first().body.as_json()).unwrap();
+    let publish_body: serde_json::Value = serde_json::from_str(mock.nth(2).body.as_json()).unwrap();
+    let published = hex::decode(publish_body["record"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        quote_body["record_bytes"].as_u64().unwrap(),
+        published.len() as u64
+    );
+    assert_eq!(published, submission.record_bytes);
+
+    // What was published is a valid record that carries the signature.
+    let ValidateResult::Ok { record, .. } =
+        validate_poe_record(&published, &ValidatorOptions::default())
+    else {
+        panic!("the signed passphrase record must validate");
+    };
+    assert_eq!(record.sigs.map(|sigs| sigs.len()), Some(1));
 }

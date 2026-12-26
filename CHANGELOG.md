@@ -9,6 +9,152 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > release. Pre-1.0 versions do not carry the stability guarantees of
 > [Semantic Versioning](https://semver.org/).
 
+## [0.13.0] - 2026-12-26
+
+### Security
+
+- Deeply nested CBOR is an error instead of a stack overflow. An overflow aborts the whole process, and a record small enough to fit in a transaction could cause one in any program that validates records it did not create. The decoders and the encoder accept at most 64 levels of nested arrays and maps, the same bound in all three SDKs, and answer `MALFORMED_CBOR` past it; the transaction walk no longer recurses. Memory is reserved for what the input holds, not for the length it declares.
+- `assemble_cose_sign1` and `assemble_cose_sign1_hashed` verify the signature against the record and the public key, and return `OffHostSignError::SignatureInvalid` when it does not hold. A signer that answered for another key or other bytes used to produce a record signature nobody could verify.
+- A sealed publish compares the digest and the length the gateway names for a stored ciphertext with the ciphertext itself, and the place it names with the form of an Arweave URI. It refuses to publish a record that would point at other bytes or nowhere.
+- An API key or an idempotency key with a space, a control character or a letter outside ASCII is refused by an error that does not contain it.
+- Requests to `localhost`, `127.0.0.0/8` and `::1` never go through a proxy from the environment, which could read the API key.
+- Sealing and opening hold the content against the item's `hashes` themselves. Sealing a content that is not the one the record names is refused with `CONTENT_HASH_MISMATCH` before anything is encrypted, and opening returns no plaintext for one. The comparison used to be left to the caller, so a sender could publish digests of one file and deliver another.
+- A stream seal holds its last chunk back until the whole input was hashed. A file that changed while it was sealed gives a ciphertext without an end, which no reader accepts, and an error.
+- The public sealing functions take no content key, nonce, salt or ephemeral secret any more: these are drawn from the operating system on every call. A repeated one reveals the sealed content. The variants that reproduce published vectors, `ecies_sealed_poe_wrap_with_rng` and `seal_stream_with_rng` (formerly `ecies_sealed_poe_seal_stream_with_rng`), are in `sealed_poe::testing`, together with `RandomSource`.
+- Opening with a passphrase refuses Argon2id parameters above a ceiling (2 GiB of memory, 16 passes, 8 lanes) before it allocates anything, with `ENC_PASSPHRASE_PARAMS_EXCEED_POLICY`. The record chooses these numbers, so a hostile one could exhaust the reader. `PassphraseOpenLimits` changes the ceiling. A saved passphrase seal with such parameters is refused when it is read back.
+- A verification is bounded as a whole. `limits` names seven bounds (`connect_timeout_ms`, `idle_timeout_ms`, `explorer_timeout_ms`, `run_timeout_ms`, `max_fetch_bytes`, `max_total_fetch_bytes` and `max_fetch_attempts`), each with a default. The record decides how many URIs it names, so it used to decide how long a run took and how much it read.
+- Text that comes from a record, a certificate or a server is quoted in every message: control characters and marks that change the direction of text are written as escapes, and long text is cut. A record could rewrite the terminal or the log line that showed it. `quote_for_message` is public.
+- The deny list compares hosts in one canonical form. An IPv4 address written as a number, in hex or octal, or as IPv6 (`::ffff:127.0.0.1`) is the address it stands for, and an entry `localhost` covers every loopback address and every name under it. The list judges names and IP literals: it does not resolve names.
+- A Merkle leaves list with more values than a list of its size can hold is refused as `SCHEMA_MERKLE_LEAVES_MALFORMED` before it is decoded. A gateway could serve one made of one-byte values, and reading it took gigabytes of memory.
+- Every upload draws its multipart boundary at random. It was the same in every request, so a file that contained it was cut there.
+- The pinned transport refuses a URL that names another address. Such a URL is never resolved, and the pin acted on names alone.
+- The `Debug` output of a request, of an upload body and of an explorer leaves out header values, contents and the Blockfrost project id. The copies a run makes of recipient keys and passphrases are wiped when it ends.
+
+### Breaking
+
+- The balance carried by `HttpErrorKind::InsufficientFunds` is `Option<i64>` instead of `Option<u64>`: a balance can be negative, and the unsigned field turned a negative one into `None`.
+- `verifier::decode_tx_witnesses` returns a `Result`. A witness set that is not one well-formed CBOR item is an error, as in the TypeScript and Python SDKs, where an empty list used to hide it.
+- A header map with no canonical encoding is `CoseSign1BuildError::Header`, with the code `MALFORMED_CBOR`. It used to be reported as a missing signer.
+- Sealing refuses a recipient key that fails validation with `INVALID_RECIPIENT_KEY` for both KEMs: an ML-KEM key outside the modulus, and an X25519 key that is a small-order point. The first used to be `KEM_EPK_LENGTH_MISMATCH`; a hybrid key with a small-order X25519 half used to be accepted.
+- `ClientTransport::send` takes a time limit, and `RequestBody` and `MultipartField` borrow their bytes.
+- `Label309ClientConfig` has a `timeouts` field. It implements `Default`, so `..Default::default()` completes a literal.
+- `ResumableUploadError` is a struct: `kind` says what went wrong, `session_id` and `attempt_id` where the upload stood, and `resumable_session()` names a session worth continuing. A failed delete is `abandon_error` and no longer hides the reason the upload stopped. The kinds include `SessionCallback`, for a caller who could not record the session of a sealed upload.
+- The sealed helpers return `Box<SubmitSealedError>`, and `SubmitPassphraseSealedInput` and `QuotePreparedPassphraseSealInput` are aliases of the generic structs.
+- The sealed and Merkle helpers take no `idempotency_key`, and `upload_idempotency_key` is gone. The SDK no longer invents idempotency keys: a key derived from the content made a gateway repeat its first answer for a day, a passing refusal included. The same bytes are stored and paid for once without a key.
+- `signatures` is gone from `PublishInput` and `PublishBatchEntry`, with the `RecordSignature` type. A record carries its signatures itself; no gateway read the field.
+- `UploadSessionStatus::missing` and `expires_at` are `Option`s: a gateway may leave them out. Without the list, the missing chunks are the ones not in `received`.
+- `RecordResource::tx_hash` is an `Option`: a record that is not yet in a transaction has none. `RecordsListInput` has more filters and implements `Default`.
+- `UploadEntry` has an `Accepted` variant. The helpers follow such an upload to the end; code that calls `uploads` itself has to handle it. `ResumableUploadResult::sha256` and `bytes` are always present.
+- `UploadReceipt`, `SubmitSealedInput`, `PublishSealedInput` and `PublishPassphraseSealedInput` have new fields for the retry of a failed publish: `charged_usd_micros`, `record_bytes` and `retry`.
+- `ClientError::Decode` is replaced by `Malformed` and `PoeFailed`. `PublishHelperError`, `PublishError`, `PoeWaitError`, `OffHostSignError`, and `OutboundError` have new variants.
+- `StreamOpenOptions::total_timeout` is replaced by `idle_timeout`, and `NamespaceConfig` no longer exposes its request helpers.
+- `QuoteInput` names the size of each file: `file_sizes: Vec<u64>` takes the place of `file_bytes_total`. For one file write `vec![size]`, for a hash-only record `vec![]`. The total is worked out from the list. The type is no longer `Copy`.
+- `ecies_sealed_poe_wrap_secure` is `ecies_sealed_poe_wrap`, and `WrapArgs::kem` is a `SealedKem`, not an `Option`. `WrapArgs` no longer implements `Default`.
+- The stream functions are `seal_stream`, `unwrap_stream`, `passphrase_seal_stream` and `passphrase_open_stream`. The two that open return `Ok(())` only when the whole item opened and matched its `hashes`, and otherwise a `SealedStreamError` with the reason; `StreamUnwrapOutcome` and `PassphraseStreamOpenOutcome` are gone, so an outcome nobody read can no longer be missed.
+- `UnwrapFailureReason` is `SealedOpenFailureReason`, with a new `ContentHashMismatch`. `UnwrapKeys` and `TrialDecryptKeys` are one type, `RecipientSecretKeys`.
+- The passphrase functions take one `PassphraseSealedEnvelope` instead of separate fields, and `EncScheme1::passphrase_envelope` builds it from a record. `passphrase_sealed_poe_seal` draws the salt and the nonce itself and returns them in the envelope beside the ciphertext. `PassphraseOpenResult::Rejected` is `NotOpened`, with a reason.
+- A name in `hashes` that the registry does not know (`UNSUPPORTED_HASH_ALG`), a digest of the wrong length (`HASH_DIGEST_LENGTH_MISMATCH`) and an empty map (`ENC_REQUIRES_CONTENT_HASH`) are refused on seal, open and trial decryption, before any key work.
+- `encode_poe_record` and `encode_record_body_for_signing` take `EncodeRecordOptions`, validate what they wrote, and return the validator's issues for a record a verifier would reject. The signing helpers do the same. A record with a critical extension is written when the options name it.
+- `PublishHelperError` has an `InvalidRecord` variant.
+- `seal_prepare_with_rng` and `passphrase_seal_prepare_with_rng` moved to `client::testing`. A seal prepared with a given random generator can be opened by whoever can repeat it, so they serve tests and vectors only.
+- `OffHostSignError::RecordNotEncodable` is `InvalidRecord`, and `build_label309_sig_structure` takes `hashed: bool`. The error codes `EncSlotsRequired`, `EncSlotsMacRequired`, `InvalidEnvelopeShape`, `IoError` and `Cancelled` are gone from `EciesSealedPoeErrorCode`: I/O errors and a cancellation are variants of `SealedStreamError`.
+- A key that does not open a sealed item no longer condemns the record. `WRONG_RECIPIENT_KEY`, a passphrase that does not fit, and a credential of the wrong shape end the run as `unverifiable`: they say something about the reader, not about the record. The verdict was `failed`.
+- The arguments of `verify_tx` and `verify_resolved` are checked before the first request, and one that cannot be used is a `VerifierInputError` that names the `field`. Both return `Result<VerifyReport, VerifyRunError>`.
+- The byte ceiling of one fetch is `limits.max_fetch_bytes`; it was `max_fetch_bytes` on the input.
+- A transport given as `fetch_outbound` performs one request and hands out the body as a stream. It never follows a redirect, never retries and enforces no byte limit: the verifier does all three around it, and records one audit row for each request, a followed or refused redirect included.
+- `verify_inclusion_certificate` takes any JSON value and answers with a value for each: a file that is not a certificate has a `rejection` with a `reason` and a `path`, and a failed item has a `reason` from a closed list instead of free text. Fields the format calls optional may be absent.
+- `encode_cose_inclusion_proof` and `encode_ietf_inclusion_proof` recompute the item and refuse one that does not fold to the root. They believed the `verified` member of the file.
+- In the JSON form of a report (`verify_report_to_dict`) a map with a key that is not text is a list of `[key, value]` pairs, and an integer above 2^53 - 1 is its decimal digits as text, metadata labels and the bounds of the validity interval included.
+- `verify_record_bytes(record_body, block_info, input)` is `verify_resolved(&VerifyResolvedInput)`: the input holds the record body (`metadata_cbor`) and the block facts as well, and `BlockInfo` is gone. A confirmation depth is a `u64`, in the report too. `ZeroConfirmationDepthError` is a `VerifierInputError`.
+- `FetchTransport::fetch` takes a `TransportRequest` and returns a `TransportAnswer`: `status`, `location`, `content_range`, `content_length` and a `body` to read. Gone with the former transport: `GatewayFetcher`, `ContentFetchPolicy`, `FetchOutboundOptions`, `FetchOutboundResult`, `fetch_outbound`, `default_transport`, `parse_http_method`, `WrapFetchOutboundConfig`, `RetryConfig`, `Jitter`, `RandomJitter`, `DEFAULT_RETRYABLE_STATUSES`, `DEFAULT_TIMEOUT_MS`, `ReqwestTransport::with_deny_hosts`, `gateway_redirect_allowed`, `KOIOS_MAINNET_URL`, `BLOCKFROST_MAINNET_HOST`, `HttpPurpose::{Https, Webhook}` and `OutboundError::{Exhausted, UnsupportedMethod, WebhookPurposeRejected}`. The bounds of a run are in `VerifyLimits`, `wrap_fetch_outbound` builds the bounded egress the verifier uses, `Clock` lives in `client`, and `ARWEAVE_GATEWAY_DEFAULTS` in `verifier`.
+- The steps of the verifier changed with it. `check_item_content`, `check_merkle_commit` and `decrypt_item` take one `ClaimContext`, and `resolve_cardano_tx` one `ResolveCardanoTxInput`; a `ResolvedTx` names its `sources`. `walk_blob_sources`, `AcquiredBlob`, `BlobWalkEnd`, `SourceDecision`, `MerkleUnavailable`, `provider_mismatch_path`, `VerifyTxInput::threshold` and `VerifyTxInput::has_keyring` are gone, and so is `recompute_item_hashes`: `sealed_poe::content_matches_hashes` does the same. `verify_ipfs_cid_binding` takes the path of the URI, not whether there is one.
+- The numbers of a certificate that cannot be negative (`block_time`, `block_height`, `slot`, `confirmations_at_generation`) are `u64`. `generated_at` and the members of `verification` are optional, and so is `anchor_claim` of a result. `BuildCertificateError` and `CoseInclusionProofError` have other variants: a certificate without a target, or with an anchor or a transaction hash the format does not allow, is not built.
+- `passphrase_params_ceiling` of `ValidatorOptions` is a `sealed_poe::PassphraseParams`, with the same members as the former `Argon2ParamsCeiling`. Its default is `sealed_poe::PASSPHRASE_ARGON2_CEILING`; it was `DEFAULT_PASSPHRASE_PARAMS_CEILING`.
+- The four stream functions have new names: `ecies_sealed_poe_seal_stream` with `StreamSealArgs` is `seal_stream` with `SealStreamArgs`, `ecies_sealed_poe_unwrap_stream` with `StreamUnwrapArgs` is `unwrap_stream` with `UnwrapStreamArgs`, `passphrase_sealed_poe_seal_stream` with `PassphraseStreamSealArgs` is `passphrase_seal_stream` with `PassphraseSealStreamArgs`, and `passphrase_sealed_poe_open_stream` with `PassphraseStreamOpenArgs` is `passphrase_open_stream` with `PassphraseOpenStreamArgs`.
+
+### Changed
+
+- A publish of several files tells the gateway the size of each one when it asks for a price. A gateway that stores small files free of charge applies that to every file, so a bare total, which counts as one file, was priced too high.
+- The parts of a price are described as gateways compute them: `storage_usd_micros` is storage with the operator's margin on it, `service_usd_micros` is the margin on the network fee.
+- The content of an item that is not sealed is hashed while it arrives and is not held, so `limits.max_fetch_bytes` can be raised to any size. A download has no time limit of its own: a slow and steady one succeeds.
+- Several copies of a passphrase-sealed item cost one key derivation for each passphrase, and none before a ciphertext that could be one is in hand.
+
+### Added
+
+- `cbor::MAX_NESTING_DEPTH`.
+- `poe_standard::parse_cid` and `poe_standard::ParsedCid`, the parser behind the validator. `verifier` exports the same function instead of a second parser with rules of its own, which panicked on a CID with a non-ASCII character. `ParsedCid::digest` is a `[u8; 32]`.
+- `cose::detach_cose_sign1` turns the result of a CIP-30 `signData` call into a record signature. It sets the payload to `null` and keeps the signed header bytes exactly as the wallet wrote them.
+- `HttpErrorKind::AccountInArrears`, returned when a gateway refuses a publish because the account owes money from a reversed payment. It carries the negative balance and the top-up URL.
+- `ClientTimeouts`: `request` (60 seconds) and `upload` (330 seconds). Every request has a limit, and one that carries a body gets more time in proportion to its size.
+- A failed sealed publish can be continued. `SubmitSealedError` carries the prepared seal, the receipts of what is stored, the unfinished upload session, and the record bytes; the submit input takes the receipts, the session and the record bytes back, and the one-shot inputs take the error itself (`with_retry`). Bytes that were assembled once are published as they are, so a publish that got through and only lost its answer is not paid for twice. `with_on_uploaded` hands out each receipt before anything else is spent.
+- `PreparedPassphraseSeal::to_json` and `from_json`: a passphrase seal can be saved between the two phases, as a recipient seal already could. The document never holds the passphrase.
+- Filters of the record feed: signer, scheme, and block and time windows.
+- `MalformedResponseError`, returned when a gateway answers with success but without what the call needs.
+- `with_on_upload_session` of `SubmitSealedInput` is told the upload session of a ciphertext that travels in chunks before its first chunk is sent, so a caller who stores it can go on with a long upload after the process was killed. An error it returns stops the upload there and is reported with the session.
+- `CertificateTarget` takes an `index`: of several leaves with one hash, as files with the same content have, it names the one that is meant. Without it the first is certified, as before.
+- `Label309Client::with_clock`, `parse_retry_after`, `DEFAULT_MAX_RETRIES`, and `MAX_RETRY_AFTER_SECONDS`.
+- An upload takes `expected_sha256`. A new upload compares it with the bytes it is about to send, a resume with the digest the session was opened for, and a mismatch is refused with `SourceMismatch` before any content is sent. A file that changed after the caller hashed it is therefore not stored and charged.
+- Upload results carry the charge the gateway names, as `charged_usd_micros`.
+- `derive_passphrase_cek` and `open_with_passphrase_cek` split opening with a passphrase in two, so that several copies of one ciphertext cost one key derivation.
+- `content_matches_hashes`.
+- An `INVALID_RECIPIENT_KEY` error has the `index` of the key in the list.
+- `encode_signed_record_body`, the signed bytes of a record that was already validated.
+- `kdf::argon2id_v13`, the Argon2id call behind the passphrase path.
+- The plaintext of a sealed item reaches the caller through `on_plaintext`: once, after the item was decrypted and matched the `hashes` of the record. It never stands in the report.
+- `download_content` fetches the content a record points to into storage of the caller. It checks the content while it arrives, goes on where a connection broke off or an earlier call ended, passes over a gateway that serves other bytes, and says how it ended. Content of any size is never held in memory.
+- `confirm_inclusion_certificate` holds an inclusion certificate against the chain: the transaction it names must carry its root, for a tree of its size, in a block of its time, on the network of the run. `read_inclusion_certificate` turns any JSON value into a typed certificate or names the first thing that keeps it from being one.
+- `min_explorers`: how many explorers must serve the transaction and agree on its block. `chain_fact_sources` in the report names everyone who stated the chain facts, or says that they are the caller's word.
+- `cancel` ends a verification, a download or a confirmation with `Cancelled`: no further request is made. `on_progress` is called for every piece of content that arrives.
+
+### Fixed
+
+- A record signature whose protected header is not in canonical form verifies. The standard signs the header bytes exactly as published, and some wallets and signing devices write them in another valid form; such an honest signature was reported as `MALFORMED_SIG_COSE_SIGN1`. Labels must still be unique integers or text strings.
+- Structural validation reports every problem of a record at once. A field of the wrong type used to hide all problems with algorithms, lengths, URIs, and signatures anywhere else in the record. An entry or an envelope of the wrong shape is still reported for its shape alone.
+- An `ipfs://` URI is held to the CID profile exactly. A base32 CID with padding, a spare character or set trailing bits, a CID whose numbers are not in their shortest form, and a path after a CIDv0 are `INVALID_URI`; they used to pass.
+- A `merkle[]` entry without `leaf_count` is `SCHEMA_MISSING_REQUIRED`, as in the TypeScript and Python SDKs.
+- A text that canonical CBOR cannot carry is an error instead of a panic, in the `leaf_alg` of an inclusion certificate and in the hash names of a sealed item.
+- The leaves-list decoder refuses a document with a key the format does not define and a `leaf_count` outside 1 to 4294967295, both as `SCHEMA_MERKLE_LEAVES_MALFORMED`.
+- A text string that starts with a byte-order mark is `MALFORMED_CBOR`, as the canonical profile requires, and the encoder refuses to write one.
+- The elements of the label 309 chunk array are judged in the order they stand, so all three SDKs report the same code for an array with more than one defect.
+- The transaction summary accepts the set tag only where the ledger defines a set, counts a map only for the redeemers, and leaves out a `network_id` that is neither 0 nor 1.
+- The verifier reads every transaction encoding the ledger accepts. A transaction carrying indefinite-length CBOR outside the record, which Plutus data and long lists commonly do, was reported as unreadable although its record was sound. The record itself must still be definite-length.
+- `tx_witnesses` and the script count understand sets tagged 258, so the signers of a Conway transaction are listed, and count redeemers in their map form.
+- The transaction summary and signers are read field by field. Deep Plutus data, or one malformed witness, no longer hides the rest.
+- Bytes after the transaction are refused as `MALFORMED_CBOR`.
+- An upload is no longer cut off after 10 seconds. The limit covered sending the body, so a file did not get through an ordinary home connection, and a gateway that needed longer to store a finished upload was reported as a failure.
+- A dropped connection, a timeout, and HTTP 408, 429, and 5xx no longer end an upload. The step is repeated with growing pauses that respect `Retry-After`, and an upload that still fails keeps its session, so it continues from the missing chunks. HTTP 401, 402, and 403 keep the session too.
+- A file whose storage the gateway finishes later is followed to its receipt instead of being reported as a failure.
+- A quote that expired is not replaced by a more expensive one behind the caller's back. The quote passed in is the price cap unless `max_usd_micros` sets another. Before each upload of a sealed publish and again before the publish itself, the cap is compared with what storage was charged so far, plus a forecast for the files still to be stored, plus what the publish will charge; it used to be compared with the total of the new quote, which let the sum go over it. `price_while_storing` gives that sum to a caller who stores content himself, and `price_after_storing` the one after the last file.
+- A quote in another currency than USD is refused with `PublishError::InvalidQuoteAmount` wherever its numbers are compared: with `max_usd_micros`, with a quote passed in, in `price_while_storing` and in `price_after_storing`. Its amounts were read as micro-USD.
+- Waiting for a record gives up after its deadline, also on a connection that keeps sending and never completes an event, replaces a connection that has been silent for 90 seconds, and waits out a gateway that is briefly unavailable.
+- The API key does not appear in the debug form of the client configuration.
+- An upload session is deleted only when the gateway says the session itself is over. Any other refusal, a reused idempotency key included, leaves it in place, and the failure names it.
+- An upload session is used only when its chunks add up to the file. A session that names other chunks than its own size gives, a chunk above 1 GiB or more than 1 000 000 chunks is refused before anything is sent into it, and so is an answer about the session that lists a chunk it does not have.
+- The answer that says an upload is stored must name the digest and the length of what was sent and, on Arweave, a valid address; otherwise the upload ends with `ResumableUploadErrorKind::InvalidReceipt` and returns no address. The caller of the upload helper used to get whatever the gateway named.
+- A page of the record feed that does not say whether more follow (`has_more`), or says so and gives no `next_cursor`, is a `MalformedResponseError`. It was read as the last page, which ended a scan early.
+- `poe().wait` no longer panics on a `timeout` so long that the clock cannot name its end.
+- An answer to a new upload session is read by what it says, not by its HTTP status: only `deduplicated: true` means that the bytes were already stored.
+- A repeated upload request sends the bytes of the first attempt, even when the caller has changed the buffer.
+- Content that the storage provider refuses (`storage-rejected`) ends the upload session: it is deleted and not offered for a resume, which could only end the same way.
+- Sealing refuses what a reader would refuse, more than 1024 slots or more than 65536 bytes of envelope, before anything is encrypted (`ENC_SLOTS_TOO_MANY`, `ENC_ENVELOPE_TOO_LARGE`).
+- The record signature builder signs the hashed form when the unprotected header says `"hashed": true`. It signed the plain form, which no verifier accepts under that header.
+- A saved prepared seal whose envelope goes beyond 1024 slots or 65536 bytes is refused when it is read back. It used to be refused only after its files had been stored and paid for.
+- The stream functions flush their target before they return `Ok`. A write that failed only when a buffer was emptied went unnoticed.
+- The order of `uris` and of gateways no longer changes the verdict. A URI the run declines, such as an `ipfs://` one without `ipfs_gateway_chain`, used to make a record `unverifiable` although another URI had delivered the content.
+- With `cardano_network` set to `preprod` the default explorers are those of preprod. They were those of mainnet, so a preprod record was not found and a mainnet one was reported as preprod. A transaction whose bytes belong to another network is `TX_NOT_FOUND`.
+- A record signature under an algorithm this verifier does not check is `SIGNATURE_UNSUPPORTED` (info) and takes nothing from the record. It was judged by its key first and failed the record.
+- `fetch_content: false` with a keyring leaves sealed items `not_checked`, without an error.
+- `verify_resolved` with `tx_cbor` binds the record body to that transaction. The transaction of another record could stand in the report beside `valid`.
+- A leaves list in the format of a transparency-log checkpoint is `MERKLE_UNSUPPORTED`, no longer a malformed list.
+- The path of an `ipfs://` URI is encoded segment by segment, and a path that would leave its CID is declined.
+- Ciphertext, leaves or credentials that were supplied and not used are named in the report as `OUT_OF_PROFILE_SKIPPED` (info).
+- The confirmation depth is counted from the two heights an explorer states, as the standard defines it. A `num_confirmations` in the answer of a Koios endpoint used to take its place, and endpoints do not count it alike.
+- An explorer that answers with incomplete or contradictory facts, or with those of another transaction, is passed over and the next one is asked.
+- The status of a gateway error is the HTTP status of its answer. The `status` member of the error document was preferred, so a proxy that answered 503 with the document of a refusal made an outage look final.
+- A leaves list of another tree with another number of leaves is `SCHEMA_MERKLE_LEAF_COUNT_MISMATCH`, as in the other SDKs.
+- Every request asks for the content as it is (`accept-encoding: identity`), and the body of an answer in another content encoding is not read. Its compressed bytes were compared with the hash of the content, and an honest gateway was reported as serving something else.
+- An event stream stays open for as long as the gateway sends anything. It was opened anew every 90 seconds, because the limit on silence ended the whole exchange.
+
 ## [0.12.0] - 2026-07-28
 
 ### Breaking
